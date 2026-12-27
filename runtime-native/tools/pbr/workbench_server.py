@@ -25,6 +25,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -90,6 +91,7 @@ def _detect_workbench_version() -> str:
 
 
 WORKBENCH_VERSION = _detect_workbench_version()
+SESSION_TOKEN = secrets.token_urlsafe(32)
 
 
 def _detect_romfs_for_layout() -> Path:
@@ -845,6 +847,11 @@ LIVE_UI_HTML = r"""<!DOCTYPE html>
 <div class="toast" id="toast"></div>
 
 <script>
+const WB_TOKEN = "__WB_TOKEN__";
+function wbFetch(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {}, { 'X-Workbench-Token': WB_TOKEN });
+  return fetch(url, Object.assign({}, opts, { headers }));
+}
 let stateData = null;
 let lastMtime = 0;
 let selectedLayerIdx = 0;
@@ -925,7 +932,7 @@ function showHlAlert(msg) {
 }
 
 async function sendCmd(payload, toastMsg) {
-  const r = await fetch('/api/cmd', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+  const r = await wbFetch('/api/cmd', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
   const j = await r.json();
   if (toastMsg) showToast(toastMsg);
   if (payload.action === 'clear_highlight') showHlAlert('');
@@ -1057,7 +1064,7 @@ function renderIndexBanner() {
 }
 
 async function triggerBuildIndex() {
-  const r = await fetch('/api/build_index', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+  const r = await wbFetch('/api/build_index', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
   const j = await r.json();
   if (j.ok) {
     showToast(tr('已开始后台扫描本机 romfs 建索引（约 45 秒）...', 'Started background romfs index build (~45 s)...'));
@@ -1120,7 +1127,7 @@ function render() {
   let rows = '';
   L.textures.forEach((t, ti) => {
     const thumb = t.has_thumb
-      ? `<img class="thumb" src="/api/thumb/${t.hash}" alt="${t.hash}" />`
+      ? `<img class="thumb" src="/api/thumb/${t.hash}?token=${encodeURIComponent(WB_TOKEN)}" alt="${t.hash}" />`
       : `<div class="thumb" style="display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--muted);">${t.width}×${t.height}</div>`;
     const assetNote = isZh() ? (t.asset_note_zh || '') : (t.asset_note_en || '');
     const roleNote = isZh() ? (t.role_zh || '') : (t.role_en || '');
@@ -1278,7 +1285,7 @@ async function handleFiles(files) {
     alpha: document.getElementById('tAlp').value,
     gloss: document.getElementById('tGls').value,
   };
-  const r = await fetch('/api/import_cc0', {
+  const r = await wbFetch('/api/import_cc0', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
     body: JSON.stringify({
@@ -1305,7 +1312,7 @@ async function handleFiles(files) {
 }
 
 async function clearDraft() {
-  await fetch('/api/clear_draft', { method: 'POST' });
+  await wbFetch('/api/clear_draft', { method: 'POST' });
   showToast(tr('已清空工作台草稿包并通知游戏热重载', 'Cleared draft pack & triggered hot reload'));
   pollState(true);
 }
@@ -1323,7 +1330,7 @@ function toggleValidatorPanel(forceOpen) {
 async function loadPacksForValidator() {
   const sel = document.getElementById('valPackSel');
   try {
-    const r = await fetch('/api/packs');
+    const r = await wbFetch('/api/packs');
     const j = await r.json();
     cachedPacks = j.packs || [];
     if (!cachedPacks.length) {
@@ -1343,7 +1350,7 @@ async function runPackValidation() {
   if (!folder) { showToast(tr('请先选择一个材质包', 'Please select a texture pack first')); return; }
   const area = document.getElementById('valReportArea');
   area.innerHTML = tr('正在执行 6 项 Spec 体检（含 DDS 载荷与像素抽检）...', 'Running 6-point Spec audit (DDS payload & pixel sanity)...');
-  const r = await fetch('/api/validate_pack', {
+  const r = await wbFetch('/api/validate_pack', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({ folder }),
@@ -1401,7 +1408,7 @@ function renderValidationReport(rep) {
 
 async function openDir(pathStr) {
   try {
-    const r = await fetch('/api/open_dir', {
+    const r = await wbFetch('/api/open_dir', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ path: pathStr || '' }),
@@ -1425,7 +1432,7 @@ function openSelectedPackDir() {
 
 async function exportRefKit(layerIdx) {
   showToast(tr('正在从本机 bf2.ard 解码导出全分辨率原版参考套件...', 'Decoding full-res vanilla reference kit from local bf2.ard...'));
-  const r = await fetch('/api/export_ref_kit', {
+  const r = await wbFetch('/api/export_ref_kit', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({ layer_idx: layerIdx }),
@@ -1453,7 +1460,7 @@ async function exportRefKit(layerIdx) {
 
 async function pollState(force = false) {
   try {
-    const r = await fetch('/api/state');
+    const r = await wbFetch('/api/state');
     const j = await r.json();
     const idxChanged = !stateData || stateData.index_building !== j.index_building || stateData.hashes_count !== j.hashes_count;
     if (force || !stateData || j.mtime !== lastMtime || idxChanged) {
@@ -1476,7 +1483,7 @@ applyStaticI18n();
 pollState(true);
 setInterval(() => pollState(false), 1200);
 const _sendCloseBeacon = () => {
-  try { navigator.sendBeacon('/api/client_closed', '{}'); } catch (e) {}
+  try { navigator.sendBeacon('/api/client_closed?token=' + encodeURIComponent(WB_TOKEN), '{}'); } catch (e) {}
 };
 window.addEventListener('pagehide', _sendCloseBeacon);
 window.addEventListener('beforeunload', _sendCloseBeacon);
@@ -1509,6 +1516,35 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         return  # keep console clean
 
+    def _allowed_hosts(self) -> set[str]:
+        port = self.server.server_port
+        hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        bind_host = str(self.server.server_address[0]).strip().lower()
+        if bind_host and bind_host not in ("0.0.0.0", "::"):
+            hosts.add(f"{bind_host}:{port}")
+        return hosts
+
+    def _validate_host_and_origin(self) -> bool:
+        allowed_hosts = self._allowed_hosts()
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in allowed_hosts:
+            return False
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin:
+            allowed_origins = {f"http://{h}" for h in allowed_hosts}
+            if origin not in allowed_origins:
+                return False
+        return True
+
+    def _validate_session_token(self, parsed: urllib.parse.ParseResult) -> bool:
+        provided = (self.headers.get("X-Workbench-Token") or "").strip()
+        if not provided and parsed.query:
+            qs = urllib.parse.parse_qs(parsed.query)
+            vals = qs.get("token")
+            if vals:
+                provided = vals[0].strip()
+        return bool(provided) and secrets.compare_digest(provided, SESSION_TOKEN)
+
     def _send_json(self, obj: dict, status: int = 200) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -1519,16 +1555,28 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self) -> None:
+        if not self._validate_host_and_origin():
+            self._send_json({"ok": False, "error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+            return
+
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
             _cancel_close_timer()
-            raw = LIVE_UI_HTML.replace("__WB_VERSION__", WORKBENCH_VERSION).encode("utf-8")
+            raw = (
+                LIVE_UI_HTML.replace("__WB_VERSION__", WORKBENCH_VERSION)
+                .replace("__WB_TOKEN__", SESSION_TOKEN)
+                .encode("utf-8")
+            )
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+            return
+
+        if parsed.path.startswith("/api/") and not self._validate_session_token(parsed):
+            self._send_json({"ok": False, "error": "Unauthorized"}, status=HTTPStatus.FORBIDDEN)
             return
 
         if parsed.path == "/api/ping":
@@ -1565,6 +1613,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
+        if not self._validate_host_and_origin() or not self._validate_session_token(parsed):
+            self._send_json({"ok": False, "error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+            return
         clen = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(clen) if clen > 0 else b"{}"
         try:
