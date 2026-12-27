@@ -124,6 +124,11 @@ struct BdatTableDump {
 bool load_common_tables(const std::filesystem::path& install_root, const std::vector<BdatTableRequest>& requests,
                         std::vector<BdatTableDump>* out, DataError* error);
 
+// Read an arbitrary file from the player's RomFS (loose file in romfs/ first, then sts.ard).
+// `virtual_path` may omit or include a leading slash (e.g. "ui/image/map01_0000.wilay").
+bool read_romfs_member(const std::filesystem::path& install_root, const std::string& virtual_path,
+                       std::vector<uint8_t>* out, DataError* error);
+
 // Hash helpers used by the supported BDAT format, exposed for the synthetic fixtures.
 uint32_t murmur3(const void* data, std::size_t size);
 uint64_t xxh64(const void* data, std::size_t size);

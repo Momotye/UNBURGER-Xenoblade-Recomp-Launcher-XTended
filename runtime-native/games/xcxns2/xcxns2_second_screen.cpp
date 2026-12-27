@@ -9,6 +9,8 @@
 #include "xcxns2_second_screen.h"
 #include "xcxns2_second_screen_map.h"
 #include "xcxns2_second_screen_state.h"
+#include "xcxns2_character_data.h"
+#include "xcxns2_wilay.h"
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
@@ -32,6 +34,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace nxrt::games::xcxns2::second_screen {
@@ -170,6 +173,11 @@ struct State {
     // Optional swappable background bitmaps keyed by zone_idx (nullptr = checked & absent).
     std::map<int, ID2D1Bitmap*> zone_bitmaps;
     std::string assets_dir_resolved;
+
+    // Switch 2 DE runtime-decoded .wilay textures from sts.ard (Zero-asset rule: read at run time).
+    std::unordered_map<uint64_t, ID2D1Bitmap*> tile_bitmaps;
+    ID2D1Bitmap* font_icon_bmp = nullptr;
+    bool font_icon_attempted = false;
 
     // canvas -> client transform
     float scale = 1.f, off_x = 0.f, off_y = 0.f;
@@ -326,6 +334,12 @@ void clear_zone_bitmaps() {
         if (kv.second) kv.second->Release();
     }
     g.zone_bitmaps.clear();
+    for (auto& kv : g.tile_bitmaps) {
+        if (kv.second) kv.second->Release();
+    }
+    g.tile_bitmaps.clear();
+    release(g.font_icon_bmp);
+    g.font_icon_attempted = false;
 }
 
 ID2D1Bitmap* try_load_bitmap_file(const std::filesystem::path& path) {
@@ -367,6 +381,135 @@ ID2D1Bitmap* zone_bitmap(const ZoneData& zone) {
     }
     g.zone_bitmaps[zone.zone_idx] = bmp;
     return bmp;
+}
+
+ID2D1Bitmap* create_bitmap_from_wilay(const std::string& romfs_path, bool premultiply_alpha) {
+    if (!g.rt) return nullptr;
+    const std::filesystem::path root =
+        g.install_root.empty() ? std::filesystem::current_path() : std::filesystem::path(g.install_root);
+    std::vector<uint8_t> raw;
+    DataError derr;
+    if (!read_romfs_member(root, romfs_path, &raw, &derr)) return nullptr;
+
+    wilay::DecodedImage img;
+    std::string werr;
+    if (!wilay::decode_wilay_image(raw, &img, &werr, true) || !img.valid()) return nullptr;
+
+    if (premultiply_alpha) {
+        for (size_t i = 0; i < img.bgra.size(); i += 4) {
+            const uint32_t a = img.bgra[i + 3];
+            if (a < 255) {
+                img.bgra[i + 0] = static_cast<uint8_t>((img.bgra[i + 0] * a + 127) / 255);
+                img.bgra[i + 1] = static_cast<uint8_t>((img.bgra[i + 1] * a + 127) / 255);
+                img.bgra[i + 2] = static_cast<uint8_t>((img.bgra[i + 2] * a + 127) / 255);
+            }
+        }
+    }
+
+    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                          premultiply_alpha ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE));
+    ID2D1Bitmap* bmp = nullptr;
+    const HRESULT hr = g.rt->CreateBitmap(D2D1::SizeU(img.width, img.height), img.bgra.data(),
+                                          img.width * 4u, &props, &bmp);
+    return SUCCEEDED(hr) ? bmp : nullptr;
+}
+
+ID2D1Bitmap* ensure_font_icon_bmp() {
+    if (!g.font_icon_attempted) {
+        g.font_icon_attempted = true;
+        g.font_icon_bmp = create_bitmap_from_wilay("ui/image/font_icon.wilay", true);
+        if (g.font_icon_bmp) {
+            NXLOG_I(kTag, "loaded Switch 2 DE font_icon.wilay glyphs");
+        }
+    }
+    return g.font_icon_bmp;
+}
+
+void draw_font_icon_cell(int col, int row, float dx, float dy, float dw, float dh, float alpha = 0.92f) {
+    ID2D1Bitmap* bmp = ensure_font_icon_bmp();
+    if (!bmp) return;
+    constexpr float kCellW = 46.f;
+    constexpr float kCellH = 50.f;
+    const D2D1_RECT_F src = D2D1::RectF(col * kCellW, row * kCellH, (col + 1) * kCellW, (row + 1) * kCellH);
+    const D2D1_RECT_F dst = D2D1::RectF(dx, dy, dx + dw, dy + dh);
+    g.rt->DrawBitmap(bmp, dst, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, src);
+}
+
+struct MapTileSource {
+    int map_id = 0;
+    const char* prefix = "";
+    int cols = 0;
+    int rows = 0;
+    float tile_size = 256.f;
+    float origin_mx = 0.f;
+    float origin_my = 0.f;
+};
+
+bool map_tile_source_for_zone(const ZoneData& zone, MapTileSource* out) {
+    if (zone.zone_idx == 10) {
+        *out = MapTileSource{3, "map03", 15, 9, 256.f, 280.f - 1920.f, -94.f - 1152.f};
+        return true;
+    }
+    if (zone.in_nla) {
+        *out = MapTileSource{2, "map02", 16, 16, 256.f, -2765.f - 2048.f, 10632.f - 2048.f};
+        return true;
+    }
+    *out = MapTileSource{1, "map01", 16, 16, 256.f, -2048.f, -2048.f};
+    return true;
+}
+
+bool draw_switch2_map_tiles(const ZoneData& zone, float vp_x, float vp_y, float vp_w, float vp_h) {
+    MapTileSource src{};
+    if (!map_tile_source_for_zone(zone, &src)) return false;
+
+    float vp_mx0 = 0.f, vp_my0 = 0.f, vp_mx1 = 0.f, vp_my1 = 0.f;
+    g.cam.screen_to_map(vp_x, vp_y, vp_x, vp_y, vp_w, vp_h, &vp_mx0, &vp_my0);
+    g.cam.screen_to_map(vp_x + vp_w, vp_y + vp_h, vp_x, vp_y, vp_w, vp_h, &vp_mx1, &vp_my1);
+
+    const float vis_mx0 = std::max(vp_mx0, zone.rect.left - src.tile_size * 0.5f);
+    const float vis_my0 = std::max(vp_my0, zone.rect.top - src.tile_size * 0.5f);
+    const float vis_mx1 = std::min(vp_mx1, zone.rect.left + zone.rect.width + src.tile_size * 0.5f);
+    const float vis_my1 = std::min(vp_my1, zone.rect.top + zone.rect.height + src.tile_size * 0.5f);
+
+    const int tx0 = std::clamp(static_cast<int>(std::floor((vis_mx0 - src.origin_mx) / src.tile_size)), 0, src.cols - 1);
+    const int tx1 = std::clamp(static_cast<int>(std::floor((vis_mx1 - src.origin_mx) / src.tile_size)), 0, src.cols - 1);
+    const int ty0 = std::clamp(static_cast<int>(std::floor((vis_my0 - src.origin_my) / src.tile_size)), 0, src.rows - 1);
+    const int ty1 = std::clamp(static_cast<int>(std::floor((vis_my1 - src.origin_my) / src.tile_size)), 0, src.rows - 1);
+
+    int decoded_this_frame = 0;
+    bool any_drawn = false;
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            const uint64_t key = (static_cast<uint64_t>(src.map_id) << 16) |
+                                 (static_cast<uint64_t>(tx) << 8) | static_cast<uint64_t>(ty);
+            ID2D1Bitmap* bmp = nullptr;
+            auto it = g.tile_bitmaps.find(key);
+            if (it != g.tile_bitmaps.end()) {
+                bmp = it->second;
+            } else if (decoded_this_frame < 4) {
+                char path_buf[64];
+                std::snprintf(path_buf, sizeof(path_buf), "ui/image/%s_%02d%02d.wilay", src.prefix, tx, ty);
+                bmp = create_bitmap_from_wilay(path_buf, false);
+                g.tile_bitmaps[key] = bmp;
+                ++decoded_this_frame;
+            }
+            if (!bmp) continue;
+
+            const float mx0 = src.origin_mx + static_cast<float>(tx) * src.tile_size;
+            const float my0 = src.origin_my + static_cast<float>(ty) * src.tile_size;
+            const float mx1 = mx0 + src.tile_size;
+            const float my1 = my0 + src.tile_size;
+            float sx0 = 0.f, sy0 = 0.f, sx1 = 0.f, sy1 = 0.f;
+            g.cam.map_to_screen(mx0, my0, vp_x, vp_y, vp_w, vp_h, &sx0, &sy0);
+            g.cam.map_to_screen(mx1, my1, vp_x, vp_y, vp_w, vp_h, &sx1, &sy1);
+            // Expand by 0.5px to prevent sub-pixel seams between adjacent tiles.
+            g.rt->DrawBitmap(bmp, D2D1::RectF(sx0 - 0.5f, sy0 - 0.5f, sx1 + 0.5f, sy1 + 0.5f),
+                             0.94f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            any_drawn = true;
+        }
+    }
+    return any_drawn;
 }
 
 void cycle_zone(int delta) {
@@ -678,8 +821,26 @@ void draw_map_viewport(const ZoneData* zone, const D2D1::Matrix3x2F& base, doubl
                         vp_x, vp_y, vp_w, vp_h, &rx1, &ry1);
 
     ID2D1Bitmap* bg_bmp = zone_bitmap(*zone);
+    bool drew_switch2_tiles = false;
     if (bg_bmp) {
         g.rt->DrawBitmap(bg_bmp, D2D1::RectF(rx0, ry0, rx1, ry1), 0.92f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    } else if (current_skin() == Skin::Modern) {
+        fill_rect(rx0, ry0, rx1 - rx0, ry1 - ry0, 0x07121c, 0.96f);
+        drew_switch2_tiles = draw_switch2_map_tiles(*zone, vp_x, vp_y, vp_w, vp_h);
+        if (!drew_switch2_tiles) {
+            const float grid_step = std::max(100.f, zone->rect.width / 8.f);
+            g.brush->SetColor(rgb(0x1b364f, 0.55f));
+            for (float gx = zone->rect.left; gx <= zone->rect.left + zone->rect.width + 0.1f; gx += grid_step) {
+                float sx = 0.f, sy = 0.f;
+                g.cam.map_to_screen(gx, zone->rect.top, vp_x, vp_y, vp_w, vp_h, &sx, &sy);
+                g.rt->DrawLine(D2D1::Point2F(sx, ry0), D2D1::Point2F(sx, ry1), g.brush, 0.8f);
+            }
+            for (float gy = zone->rect.top; gy <= zone->rect.top + zone->rect.height + 0.1f; gy += grid_step) {
+                float sx = 0.f, sy = 0.f;
+                g.cam.map_to_screen(zone->rect.left, gy, vp_x, vp_y, vp_w, vp_h, &sx, &sy);
+                g.rt->DrawLine(D2D1::Point2F(rx0, sy), D2D1::Point2F(rx1, sy), g.brush, 0.8f);
+            }
+        }
     } else {
         // Procedural radar terrain backdrop (zero game assets).
         fill_rect(rx0, ry0, rx1 - rx0, ry1 - ry0, 0x0b1824, 0.95f);
@@ -1133,36 +1294,40 @@ void draw_frame_wiiu(const ZoneData* zone, const D2D1::Matrix3x2F& base, double 
 }
 
 void draw_frame_modern(const ZoneData* zone, const D2D1::Matrix3x2F& base, double t) {
-    // Sleek Switch 2 / DE modern layout on 960x540 canvas
-    fill_rect(0, 0, kCanvasW, kCanvasH, 0x0b1017);
+    // Switch 2 DE modern layout on 960x540 canvas (uses runtime-decoded Switch 2 map tiles & glyphs)
+    fill_rect(0, 0, kCanvasW, kCanvasH, 0x070d14);
 
-    // Floating minimal header strip
-    fill_rect(10, 8, kCanvasW - 20, 34, 0x131b26, 0.96f);
-    stroke_rect(10, 8, kCanvasW - 20, 34, 0x2c3c4f, 1.f);
+    // Floating minimal header strip with Switch 2 cyan accent bar
+    fill_rect(10, 8, kCanvasW - 20, 34, 0x101823, 0.96f);
+    stroke_rect(10, 8, kCanvasW - 20, 34, 0x2c4863, 1.f);
+    fill_rect(10, 8, 3, 34, 0x38d6ff);
     text(L"FRONTIERNAV", g.font_title, 22, 12, 140, 26, 0xf0f6ff);
 
-    // Clean zone selector
-    add_button(ButtonId::ZonePrev, 168, 13, 24, 24, L"<", false, g.catalog.loaded);
-    fill_rect(196, 13, 128, 24, 0x0e151f);
-    stroke_rect(196, 13, 128, 24, 0x2f4359, 1.f);
+    // Clean zone selector with Switch 2 L / R shoulder glyphs
+    const bool has_glyphs = ensure_font_icon_bmp() != nullptr;
+    add_button(ButtonId::ZonePrev, 168, 13, 28, 24, has_glyphs ? L"" : L"<", false, g.catalog.loaded);
+    if (has_glyphs) draw_font_icon_cell(5, 4, 173, 16, 18, 18, g.catalog.loaded ? 0.95f : 0.35f);
+    fill_rect(200, 13, 122, 24, 0x0b121c);
+    stroke_rect(200, 13, 122, 24, 0x2f4d68, 1.f);
     if (zone) {
-        g.brush->SetColor(rgb(0xe8f1fc));
+        g.brush->SetColor(rgb(0xe8f4ff));
         const std::wstring zl = widen(zone->label);
-        g.rt->DrawText(zl.c_str(), static_cast<UINT32>(zl.size()), g.font_glyph, D2D1::RectF(196, 13, 324, 37), g.brush);
+        g.rt->DrawText(zl.c_str(), static_cast<UINT32>(zl.size()), g.font_glyph, D2D1::RectF(200, 13, 322, 37), g.brush);
     }
-    add_button(ButtonId::ZoneNext, 328, 13, 24, 24, L">", false, g.catalog.loaded);
+    add_button(ButtonId::ZoneNext, 326, 13, 28, 24, has_glyphs ? L"" : L">", false, g.catalog.loaded);
+    if (has_glyphs) draw_font_icon_cell(6, 4, 331, 16, 18, 18, g.catalog.loaded ? 0.95f : 0.35f);
 
     // Mode pill bar
     const bool seg_ok = g.live.fnet_unlock_stage >= 2;
     const bool fnet_ok = seg_ok && zone && !zone->in_nla;
-    add_button(ButtonId::ModeView, 374, 13, 62, 24, L"MAP", g.mode == MapMode::ViewMap, true, 0x2962a8);
+    add_button(ButtonId::ModeView, 374, 13, 62, 24, L"MAP", g.mode == MapMode::ViewMap, true, 0x1e6ca8);
     if (seg_ok) {
-        add_button(ButtonId::ModeSeg, 440, 13, 62, 24, L"SEG", g.mode == MapMode::Segment, true, 0x2962a8);
-        add_button(ButtonId::ModeFnet, 506, 13, 66, 24, L"FNET", g.mode == MapMode::FrontierNav, fnet_ok, 0x1e7d67);
+        add_button(ButtonId::ModeSeg, 440, 13, 62, 24, L"SEG", g.mode == MapMode::Segment, true, 0x1e6ca8);
+        add_button(ButtonId::ModeFnet, 506, 13, 66, 24, L"FNET", g.mode == MapMode::FrontierNav, fnet_ok, 0x1b8a72);
     }
 
     // Skin selector pill
-    add_button(ButtonId::CycleSkin, kCanvasW - 216, 13, 108, 24, L"SKIN: MODERN", true, true, 0x2c4259);
+    add_button(ButtonId::CycleSkin, kCanvasW - 216, 13, 108, 24, L"SKIN: MODERN", true, true, 0x264159);
 
     // Live status pill
     uint32_t badge_col = 0x5c7a94;
@@ -1181,10 +1346,12 @@ void draw_frame_modern(const ZoneData* zone, const D2D1::Matrix3x2F& base, doubl
     draw_map_viewport(zone, base, t, RectF{kVpX, kVpY, kVpW, kVpH}, false);
     const float rx = kVpX + kVpW - 44.f;
     const float ry = kVpY + kVpH - 134.f;
-    add_button(ButtonId::ZoomIn, rx, ry, 34, 28, L"+", false, true);
-    add_button(ButtonId::ZoomOut, rx, ry + 32, 34, 28, L"-", false, true);
+    add_button(ButtonId::ZoomIn, rx, ry, 34, 28, has_glyphs ? L"" : L"+", false, true);
+    if (has_glyphs) draw_font_icon_cell(4, 3, rx + 8.f, ry + 5.f, 18, 18, 0.95f);
+    add_button(ButtonId::ZoomOut, rx, ry + 32, 34, 28, has_glyphs ? L"" : L"-", false, true);
+    if (has_glyphs) draw_font_icon_cell(3, 3, rx + 8.f, ry + 37.f, 18, 18, 0.95f);
     add_button(ButtonId::FitZone, rx, ry + 64, 34, 28, L"FIT", false, true);
-    add_button(ButtonId::AutoFollow, rx, ry + 96, 34, 28, L"POS", g.cam.auto_follow, true, 0x1e7d67);
+    add_button(ButtonId::AutoFollow, rx, ry + 96, 34, 28, L"POS", g.cam.auto_follow, true, 0x1b8a72);
 
     draw_inspector(zone, t);
 

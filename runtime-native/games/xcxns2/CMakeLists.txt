@@ -17,6 +17,7 @@ target_compile_features(nxrt_game_xcxns2_data PUBLIC cxx_std_20)
 
 add_library(nxrt_game_xcxns2_core STATIC "${_g}/xcxns2_core.cpp" "${_g}/xcxns2_character.cpp"
                                         "${_g}/xcxns2_character_data.cpp" "${_g}/xcxns2_character_overlay.cpp"
+                                        "${_g}/xcxns2_wilay.cpp"
                                         "${_g}/xcxns2_second_screen_map.cpp" "${_g}/xcxns2_second_screen_state.cpp"
                                         "${_g}/xcxns2_second_screen.cpp")
 # The second screen (Phase 4 MVP) draws its own Win32 window with Direct2D/DirectWrite on its own

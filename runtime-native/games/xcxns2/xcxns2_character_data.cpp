@@ -1085,4 +1085,26 @@ bool load_character_names(const std::filesystem::path& install_root,
     return true;
 }
 
+bool read_romfs_member(const std::filesystem::path& install_root, const std::string& virtual_path,
+                       std::vector<uint8_t>* out, DataError* error) {
+    if (!out) return false;
+    out->clear();
+    if (error) *error = DataError{};
+    std::string rel = virtual_path;
+    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+    if (rel.empty()) {
+        if (error) {
+            error->kind = DataErrorKind::Missing;
+            error->message = "empty romfs path";
+        }
+        return false;
+    }
+    const EffectiveCharacterPaths paths = effective_character_paths(install_root);
+    const std::filesystem::path loose = paths.romfs / std::filesystem::path(rel);
+    if (file_exists(loose)) {
+        return read_file(loose, out, error);
+    }
+    return read_archive_member(paths.romfs, rel, out, error);
+}
+
 }  // namespace nxrt::games::xcxns2
