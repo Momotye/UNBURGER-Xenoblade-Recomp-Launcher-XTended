@@ -5,6 +5,7 @@
 //! Tests never hit the network: they use [`HttpClient`] fakes. The production implementation uses
 //! `ureq` with rustls, so no system OpenSSL is required.
 
+use launcher_core::proton_manager::http::{https_only_agent, validate_trusted_https_url};
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -21,7 +22,10 @@ pub struct UreqHttp;
 
 impl HttpClient for UreqHttp {
     fn get_text(&self, url: &str) -> Result<String, String> {
-        let mut response = ureq::get(url)
+        validate_trusted_https_url(url)?;
+        let agent = https_only_agent();
+        let mut response = agent
+            .get(url)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", USER_AGENT)
             .call()
@@ -33,7 +37,10 @@ impl HttpClient for UreqHttp {
     }
 
     fn download(&self, url: &str, destination: &Path) -> Result<u64, String> {
-        let mut response = ureq::get(url)
+        validate_trusted_https_url(url)?;
+        let agent = https_only_agent();
+        let mut response = agent
+            .get(url)
             .header("Accept", "application/octet-stream")
             .header("User-Agent", USER_AGENT)
             .call()

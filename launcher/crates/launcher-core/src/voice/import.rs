@@ -418,7 +418,7 @@ pub fn install_json_bytes(
 
 /// Official standalone English voice-subtitle JSON, independent of the translation archive.
 pub const UNBURGER_VOICE_URL: &str =
-    "https://raw.githubusercontent.com/rsc-pl/Xenoblade-2-Unburger/refs/heads/master/voice_subtitles/unburger_en.json";
+    "https://raw.githubusercontent.com/rsc-pl/Xenoblade-2-Unburger/994ad437f5ee8c5492f10b9bc4d39a6deb0813e5/voice_subtitles/unburger_en.json";
 /// The only stem the official standalone download may install.
 pub const UNBURGER_VOICE_STEM: &str = "unburger_en";
 

@@ -64,11 +64,12 @@ turn a report or an archive into a code path.
   the destination. A failed checksum aborts without replacing the active runner, payload, upscaler
   file or launcher image.
 - Fixed endpoints are HTTPS constants. The launcher-release index validates HTTPS asset and page
-  URLs, the Xenoblade 2 UNBURGER provider requires its official GitHub release URL prefix, and
-  upscaler URLs are pinned HTTPS constants. The other UNBURGER providers and Proton release
-  selection use the download URL returned by their GitHub API response without a separate host or
-  scheme check. Redirect handling is delegated to the HTTP client's default policy; the transport
-  does not restrict redirects to HTTPS.
+  URLs, the Xenoblade 2 UNBURGER provider requires its official GitHub release URL prefix,
+  upscaler URLs are pinned HTTPS constants, and the standalone voice-subtitle URL is pinned to a
+  commit SHA. Both production HTTP transports (`UreqTransport` and `UreqHttp`) validate that
+  download URLs use HTTPS on a trusted host (`github.com`, `*.github.com`,
+  `*.githubusercontent.com`, `ziglang.org`) and configure `ureq` with `https_only(true)` so
+  redirects cannot downgrade to HTTP.
 - Local path names are checked by the component that owns them: launcher-release asset names must
   be plain relative filenames, Proton versions become guarded directory names, and archive
   extraction rejects unsafe member paths before writing. UNBURGER and Proton release downloads use
