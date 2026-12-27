@@ -104,6 +104,26 @@ bool load_character_catalog(const std::filesystem::path& install_root, Character
 bool load_character_names(const std::filesystem::path& install_root,
                           std::map<uint32_t, std::string>* out, DataError* error);
 
+// Generic read access to numeric columns of tables in the effective common.bdat (the same file and
+// precedence load_character_catalog uses: the enabled UNBURGER loose file first, then sts.ard). The
+// second screen uses it to read its map tables from the player's own game at run time; nothing
+// read here is stored in the runtime's sources.
+struct BdatTableRequest {
+    std::string table;                  // table name, e.g. "SegmentMapInfo"
+    std::vector<std::string> columns;   // column names; a missing column reads as NaN
+};
+
+struct BdatTableDump {
+    std::string table;
+    bool found = false;
+    std::vector<std::string> columns;           // as requested
+    std::vector<uint32_t> row_ids;              // base id + row index
+    std::vector<std::vector<double>> cells;     // [row][column]; NaN when the column is absent
+};
+
+bool load_common_tables(const std::filesystem::path& install_root, const std::vector<BdatTableRequest>& requests,
+                        std::vector<BdatTableDump>* out, DataError* error);
+
 // Hash helpers used by the supported BDAT format, exposed for the synthetic fixtures.
 uint32_t murmur3(const void* data, std::size_t size);
 uint64_t xxh64(const void* data, std::size_t size);

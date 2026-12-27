@@ -39,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -62,6 +63,7 @@
 #include "xcxns2/xcxns2_character.h"
 #include "xcxns2/xcxns2_character_overlay.h"
 #include "xcxns2/xcxns2_game.h"
+#include "xcxns2/xcxns2_second_screen.h"
 #include "xc2_modules.h"
 
 extern "C" {
@@ -319,6 +321,22 @@ int main(int argc, char** argv) {
             // limiter and the F1 overlay, and quits the process when the window is closed.
             if (!nxrt::play::start(play_options)) die("play mode failed to start");
             started_play = true;
+            // The second screen ([xcx] second_screen = 1): its own window and thread, see
+            // games/xcxns2/xcxns2_second_screen.h. The provider runs on that thread; the renderer's
+            // counters are plain 64-bit values, read without a lock for display only.
+            nxrt::games::xcxns2::second_screen::Options screen2;
+            screen2.game_hwnd = nxrt::platform::native_hwnd();
+            const std::string screen2_root = nxrt::config_file_path().empty()
+                                                 ? std::string(".")
+                                                 : std::filesystem::path(nxrt::config_file_path()).parent_path().string();
+            screen2.install_root = screen2_root.c_str();
+            screen2.exefs_dir = exefs.c_str();
+            nxrt::gfx::Renderer* const renderer = gfx_renderer.get();
+            screen2.provider = [renderer](nxrt::games::xcxns2::second_screen::Snapshot& s) {
+                s.game_frames = renderer->stats().frames;
+                s.game_focused = nxrt::platform::focused();
+            };
+            nxrt::games::xcxns2::second_screen::start(screen2);
         }
     }
 
@@ -454,6 +472,7 @@ int main(int argc, char** argv) {
     NXLOG_I("boot", "the entry function returned (x0 = 0x%llx)",
             static_cast<unsigned long long>(context->x[0]));
     nxrt::kernel::main_thread_release();
+    nxrt::games::xcxns2::second_screen::stop();
     if (started_play) nxrt::play::stop();
     if (gfx_mode != "none") nxrt::nvn::shutdown_backend();
     gfx_renderer.reset();

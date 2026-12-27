@@ -24,6 +24,7 @@
 
 #include "play/play_types.h"
 #include "xcxns2_character_overlay.h"
+#include "xcxns2_second_screen.h"
 
 namespace nxrt::games::xcxns2 {
 
@@ -135,6 +136,90 @@ inline constexpr play::GameDefaultChange kXcxChanges[] = {
     {4, "mouse", "menu_cursor", "1", "0"},
 };
 
+// Live second-screen controls exposed in F1 > Gameplay ("Game Enhancements (Live)").
+inline void xcx_second_screen_draw_custom(bool) { second_screen::sync(); }
+
+inline constexpr play::GameToggle kXcxToggles[] = {
+    {
+        "second_screen",
+        "xcx",
+        "second_screen",
+        false,
+        "FrontierNav 副屏窗口 (Wii U GamePad)",
+        "FrontierNav Second Screen (Wii U GamePad)",
+        "在独立窗口 / 副显示器上开启 Wii U GamePad 风格的 FrontierNav 副屏（Phase 3 原型：独立线程 + Direct2D 渲染，默认点击不抢夺主游戏焦点）。"
+        "写入 [xcx] second_screen，实时生效。",
+        "Opens a dedicated second-screen window for Wii U GamePad FrontierNav (Phase 3 prototype: independent Direct2D thread, "
+        "click-without-stealing-focus by default). Writes [xcx] second_screen; applies live.",
+        "FrontierNav 副屏已开启",
+        "FrontierNav second screen on",
+        "FrontierNav 副屏已关闭",
+        "FrontierNav second screen off",
+        false,
+        &xcx_second_screen_draw_custom,
+    },
+};
+
+inline constexpr play::GameChoiceOption kSecondScreenSkinOpts[] = {
+    {"placeholder", "基础占位图（Placeholder）", "Basic Placeholder"},
+    {"wiiu", "Wii U 忠实复刻（854×480）", "Wii U Faithful"},
+    {"modern", "Switch 2 现代风格（Modern）", "Switch 2 Modern"},
+};
+
+inline constexpr play::GameChoiceOption kSecondScreenModeOpts[] = {
+    {"windowed", "窗口模式", "Windowed"},
+    {"borderless", "无边框铺满显示器", "Borderless (fill monitor)"},
+};
+
+inline constexpr play::GameChoiceOption kSecondScreenMonitorOpts[] = {
+    {"0", "自动（优先非主游戏显示器）", "Auto (prefer non-game monitor)"},
+    {"1", "显示器 1", "Monitor 1"},
+    {"2", "显示器 2", "Monitor 2"},
+    {"3", "显示器 3", "Monitor 3"},
+    {"4", "显示器 4", "Monitor 4"},
+};
+
+inline constexpr play::GameChoice kXcxChoices[] = {
+    {
+        "second_screen_skin",
+        "xcx",
+        "second_screen_skin",
+        "second_screen",
+        "副屏界面皮肤",
+        "Second-screen skin",
+        "选择副屏界面主题：基础占位图、Wii U GamePad 忠实布局或 Switch 2 现代风格。写入 [xcx] second_screen_skin，实时生效。",
+        "Choose the second-screen UI theme: Basic Placeholder, Wii U Faithful (854×480 rail layout), or Switch 2 Modern. "
+        "Writes [xcx] second_screen_skin; applies live.",
+        kSecondScreenSkinOpts,
+        static_cast<unsigned>(sizeof kSecondScreenSkinOpts / sizeof kSecondScreenSkinOpts[0]),
+    },
+    {
+        "second_screen_mode",
+        "xcx",
+        "second_screen_mode",
+        "second_screen",
+        "副屏窗口模式",
+        "Second-screen window mode",
+        "选择普通可缩放窗口或无边框铺满目标显示器。写入 [xcx] second_screen_mode，实时生效。",
+        "Choose a resizable titled window or borderless full-monitor placement. Writes [xcx] second_screen_mode; applies live.",
+        kSecondScreenModeOpts,
+        static_cast<unsigned>(sizeof kSecondScreenModeOpts / sizeof kSecondScreenModeOpts[0]),
+    },
+    {
+        "second_screen_monitor",
+        "xcx",
+        "second_screen_monitor",
+        "second_screen",
+        "副屏目标显示器",
+        "Second-screen monitor",
+        "选择副屏所在的显示器（自动模式会优先挑选没有运行主游戏窗口的副显示器）。写入 [xcx] second_screen_monitor，实时生效。",
+        "Selects which monitor hosts the second screen (Auto picks the first monitor not holding the main game window). "
+        "Writes [xcx] second_screen_monitor; applies live.",
+        kSecondScreenMonitorOpts,
+        static_cast<unsigned>(sizeof kSecondScreenMonitorOpts / sizeof kSecondScreenMonitorOpts[0]),
+    },
+};
+
 // The F1 Keyboard tab's rows. Face buttons keep their printed names; the action words follow the
 // game's controls. The groups are the page's headings.
 inline constexpr play::GameActLabel kXcxLabels[] = {
@@ -181,6 +266,10 @@ inline const play::GameDefaults& play_defaults() {
         g.vocabulary = &vocabulary;
         g.changes = kXcxChanges;
         g.change_count = static_cast<unsigned>(sizeof kXcxChanges / sizeof kXcxChanges[0]);
+        g.toggles = kXcxToggles;
+        g.toggle_count = static_cast<unsigned>(sizeof kXcxToggles / sizeof kXcxToggles[0]);
+        g.choices = kXcxChoices;
+        g.choice_count = static_cast<unsigned>(sizeof kXcxChoices / sizeof kXcxChoices[0]);
         g.character_customization = &character_customization();
         return g;
     }();

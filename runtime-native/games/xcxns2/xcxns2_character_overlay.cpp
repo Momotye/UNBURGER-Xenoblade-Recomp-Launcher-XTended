@@ -19,6 +19,7 @@
 #include "xcxns2_character.h"
 #include "xcxns2_character_baseline.h"
 #include "xcxns2_character_data.h"
+#include "xcxns2_second_screen.h"
 
 namespace nxrt::games::xcxns2 {
 namespace {
@@ -299,6 +300,7 @@ bool set_one(int pc_id, int value) {
 bool reset_one(int pc_id) { return set_one(pc_id, kOriginalPercent); }
 
 bool customization_available() {
+    second_screen::sync();
     std::lock_guard<std::recursive_mutex> lock(g_mu);
     if (!g_initialized) character_customization_init();
     return g_initialized && character_hook_installed();

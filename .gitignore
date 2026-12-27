@@ -2,6 +2,7 @@
 /target/
 /launcher/target/
 /runtime-native/build/
+/build-win-runtime/
 /shader-harness/build/
 /shader-harness/**/bin/
 /shader-harness/**/obj/

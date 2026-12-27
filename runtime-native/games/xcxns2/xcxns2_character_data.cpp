@@ -335,6 +335,7 @@ struct Column {
     uint8_t size = 0;
     bool string = false;
     uint32_t offset = 0;
+    uint8_t code = 0;
 };
 
 bool column_shape(uint8_t code, uint8_t* size, bool* string) {
@@ -407,7 +408,7 @@ public:
             }
             uint32_t name_hash = 0;
             if (!read_u32(data, size, string_offset + name_offset, &name_hash)) return false;
-            columns_.push_back(Column{name_hash, width, string, offset});
+            columns_.push_back(Column{name_hash, width, string, offset, data[at]});
             offset += width;
         }
         if (offset != row_length) return false;
@@ -440,6 +441,39 @@ public:
     uint32_t row_id(uint32_t row) const { return base_id_ + row; }
 
     bool has_column(const char* name) const { return find_column(name) != nullptr; }
+
+    // Any non-string cell as a number: unsigned and signed integers of every width, and floats.
+    bool number(uint32_t row, const char* name, double* out) const {
+        const Column* column = find_column(name);
+        if (!column || column->string) return false;
+        const uint8_t* bytes = cell(row, *column);
+        if (!bytes) return false;
+        switch (column->code) {
+            case 4: *out = static_cast<int8_t>(bytes[0]); return true;
+            case 5: *out = static_cast<int16_t>(static_cast<uint16_t>(bytes[0] | (bytes[1] << 8))); return true;
+            case 6: {
+                uint32_t v = 0;
+                std::memcpy(&v, bytes, 4);
+                *out = static_cast<int32_t>(v);
+                return true;
+            }
+            case 8: {
+                float f = 0.f;
+                std::memcpy(&f, bytes, 4);
+                *out = f;
+                return true;
+            }
+            default: break;
+        }
+        if (column->size == 1) *out = bytes[0];
+        else if (column->size == 2) *out = static_cast<uint16_t>(bytes[0] | (bytes[1] << 8));
+        else {
+            uint32_t v = 0;
+            std::memcpy(&v, bytes, 4);
+            *out = v;
+        }
+        return true;
+    }
 
     bool u8(uint32_t row, const char* name, uint8_t* out) const {
         const Column* column = find_column(name);
@@ -946,6 +980,51 @@ bool load_character_catalog(const std::filesystem::path& install_root, Character
               });
     out->avatar_faces = std::move(faces);
     out->loaded = true;
+    return true;
+}
+
+bool load_common_tables(const std::filesystem::path& install_root, const std::vector<BdatTableRequest>& requests,
+                        std::vector<BdatTableDump>* out, DataError* error) {
+    if (!out) return false;
+    out->clear();
+    if (error) *error = DataError{};
+    const EffectiveCharacterPaths paths = effective_character_paths(install_root);
+    const std::filesystem::path unburger_common = paths.mods / "UNBURGER" / "romfs" / "ub" / "common.bdat";
+    ResolvedFile common;
+    if (!resolve_effective_file(paths, paths.unburger_active ? unburger_common : std::filesystem::path(),
+                                {"bdat/common.bdat", "ub/common.bdat"}, &common, error)) {
+        return false;
+    }
+    BdatFile file;
+    if (!file.parse(std::move(common.bytes))) {
+        if (error) {
+            error->kind = DataErrorKind::BadData;
+            error->message = "common.bdat is not a decodable BDAT file";
+        }
+        return false;
+    }
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (const BdatTableRequest& request : requests) {
+        BdatTableDump dump;
+        dump.table = request.table;
+        dump.columns = request.columns;
+        BdatTable table;
+        if (file.table(request.table.c_str(), &table)) {
+            dump.found = true;
+            dump.row_ids.reserve(table.row_count());
+            dump.cells.reserve(table.row_count());
+            for (uint32_t row = 0; row < table.row_count(); ++row) {
+                dump.row_ids.push_back(table.row_id(row));
+                std::vector<double> cells(request.columns.size(), nan);
+                for (std::size_t c = 0; c < request.columns.size(); ++c) {
+                    double v = 0.0;
+                    if (table.number(row, request.columns[c].c_str(), &v)) cells[c] = v;
+                }
+                dump.cells.push_back(std::move(cells));
+            }
+        }
+        out->push_back(std::move(dump));
+    }
     return true;
 }
 
