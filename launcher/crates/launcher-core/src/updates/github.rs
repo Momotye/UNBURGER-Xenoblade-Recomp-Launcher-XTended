@@ -22,11 +22,11 @@ use crate::updates::parse_version;
 
 /// Public GitHub Releases API for the launcher repository.
 pub const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/rsc-pl/UNBURGER-Xenoblade-Recomp-Launcher/releases";
+    "https://api.github.com/repos/Momotye/UNBURGER-Xenoblade-Recomp-Launcher-XTended/releases";
 
 /// Human-facing releases page, used when a build cannot replace itself automatically.
 pub const GITHUB_RELEASES_PAGE: &str =
-    "https://github.com/rsc-pl/UNBURGER-Xenoblade-Recomp-Launcher/releases";
+    "https://github.com/Momotye/UNBURGER-Xenoblade-Recomp-Launcher-XTended/releases";
 
 /// GitHub does not publish a release channel, so every non-draft, non-prerelease entry is treated
 /// as stable. Both exclusions are applied before a release is mapped.
@@ -230,7 +230,7 @@ mod tests {
             "digest": digest,
             "state": "uploaded",
             "browser_download_url": format!(
-                "https://github.com/rsc-pl/UNBURGER-Xenoblade-Recomp-Launcher/releases/download/v0.4.0.4/{name}"
+                "https://github.com/Momotye/UNBURGER-Xenoblade-Recomp-Launcher-XTended/releases/download/v0.4.0.4/{name}"
             ),
         })
     }
@@ -244,7 +244,7 @@ mod tests {
             "published_at": "2026-12-13T20:21:31Z",
             "body": format!("Notes for {tag}."),
             "html_url": format!(
-                "https://github.com/rsc-pl/UNBURGER-Xenoblade-Recomp-Launcher/releases/tag/{tag}"
+                "https://github.com/Momotye/UNBURGER-Xenoblade-Recomp-Launcher-XTended/releases/tag/{tag}"
             ),
             "assets": assets,
         })
