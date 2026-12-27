@@ -1,4 +1,11 @@
-# Xenoblade Recomp Launcher
+# UNBURGER Xenoblade Recomp Launcher XTended
+
+> [!NOTE]
+> **About this fork**
+>
+> This is a **feature-specific fork** of [rsc-pl/UNBURGER-Xenoblade-Recomp-Launcher](https://github.com/rsc-pl/UNBURGER-Xenoblade-Recomp-Launcher) focused on **Xenoblade Chronicles X: Definitive Edition – Nintendo Switch 2 Edition (`2.0.0`)**, developed by **Momotye** with **AI assistance**.
+>
+> Its primary goal is to restore the original **Wii U GamePad (DRC) second-screen experience** on PC (interactive FrontierNav hex map, Skip Travel, Data Probe management, and live telemetry) using **zero bundled game assets**—all map, BDAT, and runtime data are read locally from the user's own legally obtained game files.
 
 > [!IMPORTANT]
 > **Game ownership, copyright and encryption**
@@ -76,6 +83,7 @@ You can turn 3D navigation, the destination picker and the additional voice subt
 - Party changes apply live once the runtime has seen the character model, without restarting the game or manually rebuilding the model. An Avatar change applies at its next appearance update. The runtime applies an Avatar value only to a compatible female Avatar model; a male or unsupported Avatar keeps its original appearance.
 - Individual reset controls and Reset All. At 100%, supported party characters return to their original game-defined proportions, while the Avatar uses its character-creation values. These adjustments do not modify save data.
 - Character names follow the active UNBURGER translation when installed.
+- **Wii U GamePad Second-Screen (XTended):** Dedicated isolated Direct2D/DirectWrite second-screen window (`xcx_rt.dll`) rendering an interactive FrontierNav hex map (11 zones / 702 hexes read at runtime from `common.bdat`), live player position/facing and camera view-cone telemetry, Credits/Miranium/Storage readout, and confirmed Skip Travel.
 
 The game retains its own dynamic resolution; the Xenoblade 2 render-resolution lock does not apply.
 
@@ -182,7 +190,9 @@ If you run into a problem, open an issue with your launcher version, game versio
 
 ## Credits and licence
 
-The main project this launcher builds on is [xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) by weile10000. It provides the foundation for static recompilation of the Xenoblade 2 Nintendo Switch 2 Edition. The launcher pins the upstream bootstrap package and integrates selected upstream runtime changes separately. See [upstream compatibility](docs/UPSTREAM_COMPATIBILITY.md) for the applicable versions and integration details. Much of the rendering and gameplay functionality in Xenoblade 2 comes from this project.
+This fork (**UNBURGER-Xenoblade-Recomp-Launcher-XTended**) is developed by **Momotye** with AI assistance, and builds directly on [UNBURGER-Xenoblade-Recomp-Launcher](https://github.com/rsc-pl/UNBURGER-Xenoblade-Recomp-Launcher) by **rsc-pl**, whose ongoing work on the launcher, native runtime, and UNBURGER retranslations makes this project possible.
+
+The main project the upstream launcher builds on is [xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) by weile10000. It provides the foundation for static recompilation of the Xenoblade 2 Nintendo Switch 2 Edition. The launcher pins the upstream bootstrap package and integrates selected upstream runtime changes separately. See [upstream compatibility](docs/UPSTREAM_COMPATIBILITY.md) for the applicable versions and integration details. Much of the rendering and gameplay functionality in Xenoblade 2 comes from this project.
 
 The Xenoblade 3 native integration builds on the boot code and game-specific adapters from [XC3-PC-PORT](https://github.com/leitoga/XC3-PC-PORT) by leitoga. Xenoblade X Definitive Edition support adapts the boot sequence and SDK hooks from [Xenoblade X PC port](https://github.com/leitoga/XCX-PC-PORT) by leitoga. Xenoblade 1 Definitive Edition support was developed within this runtime with reference to other recompilation projects. All four titles share the native runtime on Linux and Windows.
 
