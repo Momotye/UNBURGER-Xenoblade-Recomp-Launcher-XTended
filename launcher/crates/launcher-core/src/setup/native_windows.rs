@@ -6139,7 +6139,7 @@ fn link_install_view(
             .map_err(|error| format!("could not inspect {}: {error}", link.display()))?
         {
             PathEntryKind::Absent => {
-                host.link_dir(source, &link).map_err(|error| {
+                crate::platform::fs::link_dir_or_copy(source, &link).map_err(|error| {
                     format!(
                         "could not link {} -> {}: {error}",
                         link.display(),
@@ -6160,7 +6160,7 @@ fn link_install_view(
                         source.display()
                     )
                 })?;
-                host.link_dir(source, &link).map_err(|error| {
+                crate::platform::fs::link_dir_or_copy(source, &link).map_err(|error| {
                     format!(
                         "could not link {} -> {} after replacing the existing junction: {error}",
                         link.display(),
@@ -6183,7 +6183,7 @@ fn link_install_view(
                         source.display()
                     )
                 })?;
-                host.link_dir(source, &link).map_err(|error| {
+                crate::platform::fs::link_dir_or_copy(source, &link).map_err(|error| {
                     format!(
                         "could not link {} -> {} after replacing the existing link: {error}",
                         link.display(),
@@ -6206,7 +6206,7 @@ fn link_install_view(
                             link.display()
                         )
                     })?;
-                    host.link_dir(source, &link).map_err(|error| {
+                    crate::platform::fs::link_dir_or_copy(source, &link).map_err(|error| {
                         format!(
                             "could not link {} -> {}: {error}",
                             link.display(),
@@ -6588,7 +6588,7 @@ fn link_xb2_dlc(install_root: &Path, candidates: &[PathBuf]) -> Result<Xb2DlcLin
             .map_err(|error| format!("could not inspect {}: {error}", romfs_link.display()))?
         {
             PathEntryKind::Absent => {
-                host.link_dir(&target_romfs, &romfs_link).map_err(|error| {
+                crate::platform::fs::link_dir_or_copy(&target_romfs, &romfs_link).map_err(|error| {
                     format!(
                         "could not link XB2 DLC {} -> {}: {error}",
                         romfs_link.display(),
@@ -6608,7 +6608,7 @@ fn link_xb2_dlc(install_root: &Path, candidates: &[PathBuf]) -> Result<Xb2DlcLin
                             target.display()
                         )
                     })?;
-                    host.link_dir(&target_romfs, &romfs_link).map_err(|error| {
+                    crate::platform::fs::link_dir_or_copy(&target_romfs, &romfs_link).map_err(|error| {
                         format!(
                             "could not link XB2 DLC {} -> {}: {error}",
                             romfs_link.display(),
@@ -6631,7 +6631,7 @@ fn link_xb2_dlc(install_root: &Path, candidates: &[PathBuf]) -> Result<Xb2DlcLin
                             target.display()
                         )
                     })?;
-                    host.link_dir(&target_romfs, &romfs_link).map_err(|error| {
+                    crate::platform::fs::link_dir_or_copy(&target_romfs, &romfs_link).map_err(|error| {
                         format!(
                             "could not link XB2 DLC {} -> {}: {error}",
                             romfs_link.display(),
@@ -6658,7 +6658,7 @@ fn link_xb2_dlc(install_root: &Path, candidates: &[PathBuf]) -> Result<Xb2DlcLin
                                 romfs_link.display()
                             )
                         })?;
-                        host.link_dir(&target_romfs, &romfs_link).map_err(|error| {
+                        crate::platform::fs::link_dir_or_copy(&target_romfs, &romfs_link).map_err(|error| {
                             format!(
                                 "could not link XB2 DLC {} -> {}: {error}",
                                 romfs_link.display(),
