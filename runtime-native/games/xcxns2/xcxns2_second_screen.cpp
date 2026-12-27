@@ -254,14 +254,6 @@ const char* skin_name(Skin s) {
     }
 }
 
-const wchar_t* skin_label(Skin s) {
-    switch (s) {
-        case Skin::WiiU: return L"WII U";
-        case Skin::Modern: return L"MODERN";
-        default: return L"BASIC";
-    }
-}
-
 Config read_config() {
     Config c;
     c.enabled = config_get_bool("xcx", "second_screen", false);
