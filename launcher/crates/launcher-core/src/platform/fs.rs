@@ -403,6 +403,31 @@ fn link_dir_with_fallback(
     }
 }
 
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const RETRY_DELAYS_MS: [u64; 5] = [20, 50, 100, 200, 400];
+        let mut attempt = 0;
+        loop {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt < RETRY_DELAYS_MS.len()
+                        && matches!(error.raw_os_error(), Some(5) | Some(32)) =>
+                {
+                    std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
 fn copy_dir_via_staging(source: &Path, dest: &Path) -> Result<(), HostFsError> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !source.is_dir() {
@@ -430,7 +455,7 @@ fn copy_dir_via_staging(source: &Path, dest: &Path) -> Result<(), HostFsError> {
     };
     let result = (|| -> Result<(), HostFsError> {
         copy_dir_recursive(source, &staging)?;
-        fs::rename(&staging, dest).map_err(|error| {
+        rename_with_retry(&staging, dest).map_err(|error| {
             HostFsError::Io(format!(
                 "could not move staged copy {} to {}: {error}",
                 staging.display(),
@@ -513,8 +538,14 @@ pub fn link_relative_dir(relative: &Path, link: &Path) -> Result<DirLinkOutcome,
         } else {
             base.join(relative)
         };
-        windows_impl::link_dir(&resolved, link)?;
-        Ok(DirLinkOutcome::Junction)
+        match windows_impl::link_dir(&resolved, link) {
+            Ok(outcome) => Ok(outcome),
+            Err(HostFsError::Unsupported(_)) => {
+                copy_dir_via_staging(&resolved, link)?;
+                Ok(DirLinkOutcome::CopyFallback)
+            }
+            Err(error) => Err(error),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
