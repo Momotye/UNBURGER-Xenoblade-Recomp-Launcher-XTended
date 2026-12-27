@@ -129,6 +129,14 @@ pub enum Message {
     TexturePackToggle(String, bool),
     TexturePackMove(String, bool),
     TexturePacksOpenFolder,
+    /// Open a native folder picker for a decrypted Wii U Xenoblade X dump to extract classic UI assets.
+    PickWiiUDump,
+    /// The native folder picker returned a decrypted Wii U dump folder (or `None` on cancel).
+    WiiUDumpPicked(Option<PathBuf>),
+    /// Background extraction finished with either the written manifest or an error message.
+    WiiUAssetsExtracted(Result<launcher_core::wiiu_assets::WiiUAssetManifest, String>),
+    /// Open `<install_root>/second_screen_assets/wiiu/` in the OS file manager.
+    WiiUAssetsOpenFolder,
     VoiceRefresh,
     PickVoicePack,
     VoicePackPicked(Option<PathBuf>),

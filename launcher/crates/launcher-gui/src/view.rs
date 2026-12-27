@@ -471,12 +471,17 @@ fn page(app: &App, size: iced::Size) -> Element<'_, Message> {
         Tab::Controls => controls_page(app),
         Tab::InGameFeatures => {
             let ids = crate::model::in_game_feature_setting_ids(app.selected_game);
-            settings_page(
+            let mut page = column![settings_page(
                 app,
                 "In-Game Features",
                 "Edits nxrt.ini runtime switches. The game language maps to [system] language.",
                 &ids,
-            )
+            )]
+            .spacing(app.prefs.scale * 14.0);
+            if app.selected_game == crate::model::GameKind::Xcx {
+                page = page.push(wiiu_classic_assets_card(app));
+            }
+            page.into()
         }
         Tab::VoiceSubtitles => voice_page(app),
         Tab::CharacterCustomization => character_customization_page(app),
@@ -5990,4 +5995,101 @@ fn theme_swatches<'a>(app: &App) -> Element<'a, Message> {
             .style(theme::panel_style(tokens)),
     )
     .into()
+}
+
+/// Xenoblade X: lets the player select their own decrypted Wii U dump (`content/menu.cpk`) to
+/// extract original GamePad layouts, US fonts, and minimap metadata for the classic `wiiu` skin.
+fn wiiu_classic_assets_card<'a>(app: &'a App) -> Element<'a, Message> {
+    let scale = app.prefs.scale;
+    let tokens = app.tokens();
+
+    let (status_label, status_color) = if app.wiiu_extract_busy {
+        ("Extracting...", tokens.palette.accent_strong)
+    } else if app.wiiu_assets.extracted {
+        ("Extracted", tokens.palette.accent)
+    } else {
+        ("Not extracted", muted(app))
+    };
+
+    let header = row![
+        text("Classic Wii U Theme Assets").size(scale * 16.0),
+        space().width(Fill),
+        text(status_label).size(scale * 12.5).color(status_color),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(scale * 8.0);
+
+    let desc = text(
+        "Select your own decrypted Wii U copy of Xenoblade Chronicles X (folder containing content/menu.cpk) \
+         to extract original GamePad layouts, US fonts, and minimap metadata into second_screen_assets/wiiu/. \
+         No copyrighted assets are bundled with the launcher.",
+    )
+    .size(scale * 12.5)
+    .color(muted(app));
+
+    let mut body = column![header, desc].spacing(scale * 8.0);
+
+    if let Some(manifest) = &app.wiiu_assets.manifest {
+        let summary = format!(
+            "Region: {}  •  {} DRC layouts  •  {} US fonts  •  {} map entries  •  Sound bank: {}  •  {:.1} MB",
+            manifest.source_region,
+            manifest.bmn_files.len(),
+            manifest.font_files.len(),
+            manifest.map_tile_count,
+            if manifest.has_sound_bank { "found" } else { "missing" },
+            manifest.extracted_bytes as f64 / (1024.0 * 1024.0),
+        );
+        body = body.push(text(summary).size(scale * 12.5).color(tokens.palette.text));
+        if !manifest.warnings.is_empty() {
+            body = body.push(
+                text(format!("Warnings: {}", manifest.warnings.len()))
+                    .size(scale * 11.5)
+                    .color(tokens.palette.accent_strong),
+            );
+        }
+    }
+
+    if let Some(msg) = &app.wiiu_extract_message {
+        body = body.push(text(msg.as_str()).size(scale * 12.0).color(tokens.palette.accent_strong));
+    }
+
+    let path_line = text(format!(
+        "Output: {}",
+        app.wiiu_assets.output_dir.display()
+    ))
+    .size(scale * 11.5)
+    .color(muted(app));
+    body = body.push(path_line);
+
+    let pick_label = if app.wiiu_extract_busy {
+        "Extracting..."
+    } else if app.wiiu_assets.extracted {
+        "Re-extract from Decrypted Wii U Folder..."
+    } else {
+        "Select Decrypted Wii U Folder..."
+    };
+
+    let mut pick_btn = button(text(pick_label).size(scale * 13.0))
+        .padding(Padding::from([scale * 6.0, scale * 12.0]))
+        .style(theme::primary_button(tokens));
+    if !app.wiiu_extract_busy {
+        pick_btn = pick_btn.on_press(Message::PickWiiUDump);
+    }
+
+    let mut actions = row![pick_btn].spacing(scale * 8.0).align_y(Alignment::Center);
+    if app.wiiu_assets.extracted {
+        actions = actions.push(
+            button(text("Open Folder").size(scale * 13.0))
+                .padding(Padding::from([scale * 6.0, scale * 12.0]))
+                .style(theme::secondary_button(tokens))
+                .on_press(Message::WiiUAssetsOpenFolder),
+        );
+    }
+    body = body.push(actions);
+
+    container(body)
+        .width(Fill)
+        .padding(Padding::from(scale * 14.0))
+        .style(theme::card_style(tokens))
+        .into()
 }

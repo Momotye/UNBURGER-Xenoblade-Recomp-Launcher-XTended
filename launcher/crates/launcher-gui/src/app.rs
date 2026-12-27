@@ -193,6 +193,10 @@ pub struct App {
     /// Xenoblade 2 texture-pack view. Idle until the Mods page is opened with texture replacement
     /// enabled or the player presses rescan; startup never scans the texture folder.
     pub texture_packs: TexturePacksPage,
+    /// Xenoblade X classic Wii U GamePad asset extraction status (`second_screen_assets/wiiu`).
+    pub wiiu_assets: launcher_core::wiiu_assets::WiiUAssetStatus,
+    pub wiiu_extract_busy: bool,
+    pub wiiu_extract_message: Option<String>,
     pub voice: VoicePage,
     pub compatibility: CompatibilityFacts,
     /// The single resolved compatibility selection (backend/version/per-install prefix), shown on
@@ -481,6 +485,7 @@ impl App {
             service_game,
         );
         let settings = SettingsPage::load(&SettingsPaths::from_install_root(&install_root));
+        let wiiu_assets = launcher_core::wiiu_assets::status_for_install_root(&install_root);
         let texture_packs = TexturePacksPage::idle(
             &install_root,
             settings
@@ -582,6 +587,9 @@ impl App {
             diagnostics,
             mods,
             texture_packs,
+            wiiu_assets,
+            wiiu_extract_busy: false,
+            wiiu_extract_message: None,
             voice,
             compatibility,
             compat,
@@ -3491,6 +3499,87 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::TexturePackMove(folder, up) => texture_packs_move(app, &folder, up),
         Message::TexturePacksOpenFolder => open_texture_packs_folder(app),
+        Message::PickWiiUDump => {
+            if app.wiiu_extract_busy {
+                return Task::none();
+            }
+            return pick_folder(Message::WiiUDumpPicked);
+        }
+        Message::WiiUDumpPicked(path) => {
+            let Some(dump_path) = path else {
+                return Task::none();
+            };
+            if app.selected_game != GameKind::Xcx {
+                return Task::none();
+            }
+            let install_root = app.install_root.clone();
+            app.wiiu_extract_busy = true;
+            app.wiiu_extract_message = Some(format!(
+                "Extracting Wii U classic assets from {}...",
+                dump_path.display()
+            ));
+            app.status = Some(StatusMessage::info(
+                "Extracting Wii U classic GamePad assets...",
+            ));
+            return Task::perform(
+                async move {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let res = launcher_core::wiiu_assets::extract_classic_assets(
+                            &dump_path,
+                            &install_root,
+                        );
+                        let _ = tx.send(res);
+                    });
+                    loop {
+                        match rx.try_recv() {
+                            Ok(res) => break res,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                break Err("Extraction worker stopped unexpectedly.".to_string());
+                            }
+                        }
+                    }
+                },
+                Message::WiiUAssetsExtracted,
+            );
+        }
+        Message::WiiUAssetsExtracted(result) => {
+            app.wiiu_extract_busy = false;
+            app.wiiu_assets =
+                launcher_core::wiiu_assets::status_for_install_root(&app.install_root);
+            match result {
+                Ok(manifest) => {
+                    let msg = format!(
+                        "Extracted {} Wii U DRC layouts and {} US fonts ({:.1} MB) from {} dump.",
+                        manifest.bmn_files.len(),
+                        manifest.font_files.len(),
+                        manifest.extracted_bytes as f64 / (1024.0 * 1024.0),
+                        manifest.source_region
+                    );
+                    app.wiiu_extract_message = Some(msg.clone());
+                    app.status = Some(StatusMessage::info(msg));
+                }
+                Err(err) => {
+                    app.wiiu_extract_message = Some(err.clone());
+                    app.status = Some(StatusMessage::error(err));
+                }
+            }
+        }
+        Message::WiiUAssetsOpenFolder => {
+            let dir = app.wiiu_assets.output_dir.clone();
+            match shell::open_directory(&opener(), &dir, true) {
+                Ok(path) => {
+                    app.status = Some(StatusMessage::info(format!(
+                        "Opened the classic Wii U assets folder {}.",
+                        path.display()
+                    )));
+                }
+                Err(error) => app.status = Some(StatusMessage::error(error)),
+            }
+        }
         Message::VoiceRefresh => refresh_voice(app),
         Message::PickVoicePack => return pick_voice_pack(),
         Message::VoicePackPicked(path) => voice_import(app, path.as_deref(), false),

@@ -40,4 +40,5 @@ pub mod updates;
 pub mod upscaler;
 pub mod version;
 pub mod voice;
+pub mod wiiu_assets;
 pub mod xcx_character;
