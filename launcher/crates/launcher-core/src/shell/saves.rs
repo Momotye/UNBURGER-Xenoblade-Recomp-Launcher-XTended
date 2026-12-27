@@ -125,7 +125,10 @@ fn read_zip(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|error| format!("could not read ZIP entry {index} name: {error}"))?
+            .into_owned();
         let Some(safe) = safe_zip_name(&name) else {
             // Non-save entries are ignored. A path-traversal entry is rejected outright: a ZIP
             // that tries to escape must not be partially imported.

@@ -1081,7 +1081,10 @@ fn extract_zip_with_progress(
         let mut entry = archive
             .by_index(index)
             .map_err(|e| BootstrapError::Archive(e.to_string()))?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| BootstrapError::Archive(e.to_string()))?
+            .into_owned();
         if entry
             .unix_mode()
             .map(|mode| mode & 0o170000 == 0o120000)

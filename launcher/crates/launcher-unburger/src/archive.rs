@@ -154,10 +154,14 @@ pub(crate) fn collect_entries(
         let f = archive
             .by_index(i)
             .map_err(|e| ArchiveError::Zip(e.to_string()))?;
-        let rel = normalize_entry(f.name())?;
+        let zip_name = f
+            .name()
+            .map_err(|e| ArchiveError::Zip(e.to_string()))?
+            .into_owned();
+        let rel = normalize_entry(&zip_name)?;
         let mode = f.unix_mode();
         if mode.is_some_and(|m| m & 0o170000 == 0o120000) {
-            return Err(ArchiveError::Symlink(f.name().into()));
+            return Err(ArchiveError::Symlink(zip_name));
         }
         if !f.is_dir() {
             total = total.saturating_add(f.size());
@@ -173,7 +177,7 @@ pub(crate) fn collect_entries(
         }
         entries.push(Entry {
             index: i,
-            zip_name: f.name().to_string(),
+            zip_name,
             rel,
             is_dir: f.is_dir(),
             size: f.size(),

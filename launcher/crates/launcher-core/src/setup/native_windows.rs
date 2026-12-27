@@ -1122,7 +1122,10 @@ pub fn extract_archive_stripped(
                 archive_path.display()
             ));
         }
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|error| format!("could not read zip entry name: {error}"))?
+            .into_owned();
         let prefix = match name.split_once('/') {
             Some((prefix, _)) => prefix.to_string(),
             None => String::new(),
@@ -1158,18 +1161,20 @@ pub fn extract_archive_stripped(
         let mut entry = archive
             .by_index(index)
             .map_err(|error| format!("could not read zip entry: {error}"))?;
+        let name = entry
+            .name()
+            .map_err(|error| format!("could not read zip entry name: {error}"))?
+            .into_owned();
         if entry
             .unix_mode()
             .map(|mode| mode & 0o170000 == 0o120000)
             .unwrap_or(false)
         {
             return Err(format!(
-                "{} contains symlink entry {:?}",
-                archive_path.display(),
-                entry.name()
+                "{} contains symlink entry {name:?}",
+                archive_path.display()
             ));
         }
-        let name = entry.name().to_string();
         let relative = if top.is_empty() {
             name.as_str()
         } else {

@@ -1829,7 +1829,10 @@ pub fn read_zip_entries(path: &Path) -> Result<Vec<(String, Vec<u8>)>, Diagnosti
         let mut member = archive
             .by_index(index)
             .map_err(|error| DiagnosticsError::Archive(error.to_string()))?;
-        let name = member.name().to_string();
+        let name = member
+            .name()
+            .map_err(|error| DiagnosticsError::Archive(error.to_string()))?
+            .into_owned();
         let mut data = Vec::new();
         member
             .read_to_end(&mut data)
