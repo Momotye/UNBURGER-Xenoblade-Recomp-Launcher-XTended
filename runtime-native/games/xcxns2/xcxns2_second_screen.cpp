@@ -920,8 +920,9 @@ void draw_map_viewport(const ZoneData* zone, const D2D1::Matrix3x2F& base, doubl
             const float spread = 0.45f;
             const float len = 34.f;
             const D2D1_POINT_2F p0 = D2D1::Point2F(psx, psy);
-            const D2D1_POINT_2F p1 = D2D1::Point2F(psx + std::sin(rad - spread) * len, psy + std::cos(rad - spread) * len);
-            const D2D1_POINT_2F p2 = D2D1::Point2F(psx + std::sin(rad + spread) * len, psy + std::cos(rad + spread) * len);
+            // Verified in-game: (-sin, -cos) matches both left/right and up/down for cone and chevron.
+            const D2D1_POINT_2F p1 = D2D1::Point2F(psx - std::sin(rad - spread) * len, psy - std::cos(rad - spread) * len);
+            const D2D1_POINT_2F p2 = D2D1::Point2F(psx - std::sin(rad + spread) * len, psy - std::cos(rad + spread) * len);
             ID2D1PathGeometry* cone = nullptr;
             if (SUCCEEDED(g.d2d->CreatePathGeometry(&cone))) {
                 ID2D1GeometrySink* sk = nullptr;
@@ -944,9 +945,9 @@ void draw_map_viewport(const ZoneData* zone, const D2D1::Matrix3x2F& base, doubl
         g.brush->SetColor(rgb(pcol, 0.35f + 0.45f * pulse));
         g.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(psx, psy), 9.f + 5.f * pulse, 9.f + 5.f * pulse), g.brush, 1.5f);
 
-        // Directional facing chevron (negated so map chevron matches player facing & camera cone).
+        // Directional facing chevron (flipped 180 deg relative to vision cone's (-sin, -cos)).
         const float yr = g.live.player_yaw_rad;
-        const float fx = -std::sin(yr), fy = -std::cos(yr);
+        const float fx = std::sin(yr), fy = std::cos(yr);
         const float lx = fy, ly = -fx;
         ID2D1PathGeometry* arrow = nullptr;
         if (SUCCEEDED(g.d2d->CreatePathGeometry(&arrow))) {
