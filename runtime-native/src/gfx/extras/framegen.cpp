@@ -2,6 +2,7 @@
 // Frame generation (framegen.h): DLSS-G through Streamline, or FSR 3 (framegen_ffx.cpp).
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
+#include "nvn/nvn_cmdq.h"
 #include "extras/temporal.h"
 
 #ifdef _WIN32
@@ -418,6 +419,10 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
         return;
     }
     if (!copy_inputs(s, cb, in)) return;
+    if (!nvn::be::gpu::cmdq::sync()) {   // the Streamline tag records on the same command buffer
+        NXLOG_E(kTag, "framegen: the recording queue failed before tagging the Streamline inputs");
+        return;
+    }
     Pair& p = s.pair[s.cur ^ 1u];
     const int32_t w = static_cast<int32_t>(in.size.width), h = static_cast<int32_t>(in.size.height);
 

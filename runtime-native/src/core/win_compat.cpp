@@ -1061,6 +1061,31 @@ struct ProcessObj;
 // for this pid as well. Nothing dereferences it - every user checks is_process_handle first.
 bool is_process_handle(HANDLE h) { return h == GetCurrentProcess(); }
 
+// Process affinity as returned by GetProcessAffinityMask: the CPU set captured at program load. Linux stores
+// affinity per thread, so sched_getaffinity(0) from a worker thread reports that thread's inherited mask. The
+// initializer runs during static initialization before main and before any runtime thread pinning; it calls only
+// sched_getaffinity and reads no other static state. SetThreadAffinityMask changes only the target thread, and
+// SetProcessAffinityMask replaces this mask for this process.
+KAFFINITY read_current_affinity() {
+    cpu_set_t set {};
+    if (sched_getaffinity(0, sizeof set, &set) != 0) return 0;
+    KAFFINITY m = 0;
+    for (int c = 0; c < CPU_SETSIZE && c < 64; ++c)
+        if (CPU_ISSET(c, &set)) m |= (KAFFINITY)1 << c;
+    return m;
+}
+
+std::atomic<KAFFINITY> g_process_affinity{read_current_affinity()};
+
+KAFFINITY process_affinity_mask() {
+    KAFFINITY m = g_process_affinity.load(std::memory_order_relaxed);
+    if (m) return m;
+    // The startup query failed: read the current thread once and keep a nonzero result.
+    m = read_current_affinity();
+    if (m) g_process_affinity.store(m, std::memory_order_relaxed);
+    return m;
+}
+
 std::atomic<DWORD> g_priority_class { NORMAL_PRIORITY_CLASS };
 
 // Process class -> host nice value. Without privileges setpriority just fails and the class stays a stored value,
@@ -1257,11 +1282,8 @@ KAFFINITY SetThreadAffinityMask(HANDLE h, KAFFINITY mask) {
 
 BOOL GetProcessAffinityMask(HANDLE proc, KAFFINITY* proc_mask, KAFFINITY* system_mask) {
     if (!is_process_handle(proc) || !proc_mask || !system_mask) { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
-    cpu_set_t set {};
-    if (sched_getaffinity(0, sizeof set, &set) != 0) { set_errno_win(ERROR_INVALID_PARAMETER); return FALSE; }
-    KAFFINITY m = 0;
-    for (int c = 0; c < CPU_SETSIZE && c < 64; ++c)
-        if (CPU_ISSET(c, &set)) m |= (KAFFINITY)1 << c;
+    const KAFFINITY m = process_affinity_mask();
+    if (!m) { set_errno_win(ERROR_INVALID_PARAMETER); return FALSE; }
     *proc_mask = m;
     *system_mask = m;   // no separate system-wide mask is modelled
     return TRUE;
@@ -1733,10 +1755,13 @@ BOOL SetProcessAffinityMask(HANDLE proc, KAFFINITY mask) {
     for (int c = 0; c < CPU_SETSIZE && c < 64; ++c)
         if (mask & ((KAFFINITY)1 << c)) CPU_SET(c, &set);
     pid_t pid = 0;   // 0 = this process
-    if (is_process_handle(proc)) pid = 0;
-    else if (ProcessObj* p = Untag<ProcessObj>(proc, kHdProcess)) pid = p->pid;
+    const bool self_pseudo = is_process_handle(proc);
+    ProcessObj* p = nullptr;
+    if (self_pseudo) pid = 0;
+    else if ((p = Untag<ProcessObj>(proc, kHdProcess)) != nullptr) pid = p->pid;
     else { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
     if (sched_setaffinity(pid, sizeof set, &set) != 0) { set_errno_win(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (self_pseudo || (p && p->self)) g_process_affinity.store(mask, std::memory_order_relaxed);
     return TRUE;
 }
 

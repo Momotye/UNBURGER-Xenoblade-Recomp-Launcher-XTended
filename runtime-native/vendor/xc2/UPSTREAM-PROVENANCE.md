@@ -21,6 +21,23 @@ headers. Some vendored XC2 sources also carry reviewed upstream v0.4.1 updates i
 native runtime, while the production bootstrap and package pin remains v0.4.0 at the commit
 recorded above.
 
+Selected upstream fixes from v0.5.0 (tag commit
+`b18359b3c0ccd53ab841d5976e7ccbeaa9702c64`) and v0.5.1 (tag commit
+`1e1c3e2264b5ec66dbea72978fe20acb41ade0e0`) are also applied to the current native runtime, under
+the same GPL-3.0-or-later terms:
+
+| Upstream change | Files under `runtime-native/` | Credit |
+|---|---|---|
+| v0.5.1 #249 NaN-safe min/max SPIR-V rewrite (`[nvn] nan_safe_minmax`) | `src/gfx/nvn/nvn_spirv_patch.{h,cpp}`, `src/gfx/nvn/nvn_pipeline.cpp`, `tests/gfx/test_nvn_spirv_patch.cpp` | Upstream `MODIFICATIONS.md` credits Smoothtalk and BlankWhite. |
+| v0.5.0 #251 oversized pool split and planned split copies | `src/gfx/nvn/nvn_gpu_pool.cpp`, `src/gfx/nvn/nvn_gpu_internal.h`, `src/gfx/nvn/nvn_pool_policy.h`, `src/gfx/nvn/nvn_replay.cpp`, `tests/gfx/test_nvn_pool_import.cpp` | Upstream community PR #251 by ItsPoofy; local pool-chunking policy and cross-chunk transfer fixes are preserved. |
+| v0.5.1 #257 handheld 16:10 display override fix | `vendor/xc2/src/xc2_boot.cpp` adapted from upstream `xc2/src/display/xc2_native_res.cpp`, `include/nxrt/display_plan.h`, `tests/gfx/test_resolution_plan.cpp` | Upstream community PR #257 by ItsPoofy. |
+| v0.5.1 #246 wardrobe F1 live row binding | `vendor/xc2/src/xc2_wardrobe.{h,cpp}`, `vendor/xc2/src/xc2_boot.cpp`, `src/gfx/play/play_types.h`, `tests/test_wardrobe_logic.cpp` | Upstream issue #246 fix. |
+| v0.5.0 native-AA mip bias correction | `include/nxrt/gfx_tuning.h`, `tests/gfx/test_dlss_model.cpp` | Upstream `api_dlss_replay.cpp` correction following issue #79. |
+| v0.5.0 #254 Deep Pick unlimited hit list and per-target blend-state export | `include/nxrt/extras.h`, `src/gfx/nvn/nvn_replay.cpp`, `tests/gfx/test_nvn_shaderint.cpp` (adapted from upstream `nvn_replay_workbench.cpp`) | Upstream community PR #254 by ItsPoofy; local Deep Pick overlay and JSON fields are preserved. |
+| v0.5.0 REP-02 mirror-capture 64-page block skip | `src/gfx/nvn/nvn_gpu_pool.cpp`, `src/gfx/nvn/nvn_pool_policy.h`, `tests/gfx/test_nvn_pool_import.cpp` | Upstream REP-02 from `Puddz/Aionios-Native@904eeb1` by Puddz. |
+| v0.5.0 REP-04 wider GetWriteWatch span coalescing (`[memory] ww_gap_words`) | `src/mem/write_watch.cpp`, `tests/test_svc_memory.cpp` | Upstream release notes credit `leitoga/XC3-PC-PORT@32e2b5f` (leitoga) and `Cybermoon14/xc3-ns2-recomp@a30afe6` (Cybermoon14). |
+| v0.5.0 `set:sys` `GetAudioOutputMode` (cmd 43) | `src/services/settings.cpp`, `tests/test_svc_settings.cpp` | Upstream `settings.cpp`; reports 5.1 surround only when `[audio] channels = 6`. |
+
 `fefw-recomp` is itself built on nxrecomp; its `recomp/THIRD_PARTY.md` records the finer sources (smo-recomp,
 SuperMarioWonderRecomp, ssbu-recomp and others). This project inherits those notices through the fork and
 **removes no copyright header**.

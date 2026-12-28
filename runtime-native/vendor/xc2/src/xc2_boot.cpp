@@ -376,6 +376,9 @@ static const nxrt::play::GameDefaults& xc2_play_defaults() {
         combined_choices.reserve(wardrobe_count + draw_count);
         if (wardrobe_choices) combined_choices.insert(combined_choices.end(), wardrobe_choices, wardrobe_choices + wardrobe_count);
         if (draw_choices) combined_choices.insert(combined_choices.end(), draw_choices, draw_choices + draw_count);
+        // Bind after all inserts: the vector is reserved for the full row count and is not resized again, so the
+        // bound slice stays at a stable address when deferred mod options are published.
+        if (wardrobe_choices && wardrobe_count > 0) xc2::wardrobe::bind_f1_choices(combined_choices.data(), wardrobe_count);
         g.choices = combined_choices.empty() ? nullptr : combined_choices.data();
         g.choice_count = static_cast<unsigned>(combined_choices.size());
         return g;
@@ -3437,12 +3440,34 @@ struct Xc2RenderIntent {
 };
 
 // Resolve effective XC2 render mode & target dimensions:
-// 1. Explicit [xc2] native_res > 0 takes precedence with [xc2] native_w/native_h / [xc2] res_class.
-// 2. When [xc2] native_res == 0 (the default), [upscale] render_quality uses the NVN attachment scaling path in
+// 1. In handheld mode, XC2 ignores the docked mode table (0x8d9ce0 / docked mode 5 at main+0xc346cc),
+//    always rebuilds at 1280x720, upscales 720p->1080p, and sets a 1920x1080 window crop (#250).
+//    Docked ultrawide / native_res / res_class overrides stay off so dlss_rt output stays 1080p
+//    (matching the 1920x1080 crop) and ScnObjCam aspect is not distorted.
+// 2. Explicit [xc2] native_res > 0 takes precedence with [xc2] native_w/native_h / [xc2] res_class.
+// 3. When [xc2] native_res == 0 (the default), [upscale] render_quality uses the NVN attachment scaling path in
 //    nvn_gpu_texture.cpp (quality_scales) together with xc2_lock_render_size() (#47).
 static Xc2RenderIntent resolve_xc2_render_intent() {
     static const Xc2RenderIntent resolved = [] {
         Xc2RenderIntent r;
+        const bool handheld = nxrt::display_plan::is_handheld_mode(
+            nxrt::config_get_str("am", "operation_mode", "docked"));
+        int64_t explicit_mode = nxrt::config_get_int("xc2", "native_res", 0);
+        int64_t explicit_rcls = nxrt::config_get_int("xc2", "res_class", 0);
+        const std::string uw_cfg = nxrt::config_get_str("xc2", "ultrawide", "auto");
+        const bool uw_off = (uw_cfg == "off" || uw_cfg == "0" || uw_cfg == "false" || uw_cfg == "OFF" || uw_cfg == "FALSE");
+        const bool non_16_9_boot = (!uw_off && g_boot_win_w >= 1280 && g_boot_win_h >= 720 &&
+                                    nxrt::display_plan::non_16_9_aspect(g_boot_win_w, g_boot_win_h));
+        if (handheld) {
+            if (non_16_9_boot || explicit_mode > 0 || explicit_rcls > 0) {
+                NXLOG_I("xc2", "native_res: handheld mode active; skipping docked ultrawide/native_res overrides (win=%dx%d, native_res=%lld, res_class=%lld)",
+                        g_boot_win_w, g_boot_win_h, static_cast<long long>(explicit_mode), static_cast<long long>(explicit_rcls));
+            }
+            const nxrt::display_plan::Size base = nxrt::display_plan::handheld_render_base();
+            r.w = base.width;
+            r.h = base.height;
+            return r;
+        }
         int32_t am_w = 1920, am_h = 1080;
         const bool have_am_res = [&] {
             const std::string am_res = nxrt::config_get_str("am", "resolution", "");
@@ -3457,12 +3482,7 @@ static Xc2RenderIntent resolve_xc2_render_intent() {
             }
             return false;
         }();
-        int64_t explicit_mode = nxrt::config_get_int("xc2", "native_res", 0);
-        int64_t explicit_rcls = nxrt::config_get_int("xc2", "res_class", 0);
-        const std::string uw_cfg = nxrt::config_get_str("xc2", "ultrawide", "auto");
-        const bool uw_off = (uw_cfg == "off" || uw_cfg == "0" || uw_cfg == "false" || uw_cfg == "OFF" || uw_cfg == "FALSE");
-        if (!uw_off && g_boot_win_w >= 1280 && g_boot_win_h >= 720 &&
-            nxrt::display_plan::non_16_9_aspect(g_boot_win_w, g_boot_win_h)) {
+        if (non_16_9_boot) {
             const nxrt::display_plan::Size base =
                 nxrt::display_plan::ultrawide_base_size(g_boot_win_w, g_boot_win_h);
             r.ultrawide = true;
@@ -3654,7 +3674,9 @@ static bool xc2_live_res_apply(int out_w, int out_h, const char* quality_key, bo
     if (!xc2_live_res_query(out_w, out_h, quality_key, ultrawide_auto)) return false;
     const nxrt::RenderQualityMode* rq = nxrt::render_quality_mode(quality_key);
     const double asp = static_cast<double>(out_w) / static_cast<double>(out_h);
-    const bool want_uw = ultrawide_auto && nxrt::display_plan::non_16_9_aspect(out_w, out_h);
+    const bool handheld = nxrt::display_plan::is_handheld_mode(
+        nxrt::config_get_str("am", "operation_mode", "docked"));
+    const bool want_uw = nxrt::display_plan::live_ultrawide_wanted(handheld, ultrawide_auto, out_w, out_h);
     if (want_uw) {
         int32_t uw_w = 0, uw_h = 0;
         xc2_compute_uw_base(out_w, out_h, &uw_w, &uw_h);

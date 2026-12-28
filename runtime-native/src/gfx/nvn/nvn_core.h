@@ -163,6 +163,10 @@ struct Texture : Obj {
     // resolve it to the output size even when its guest size happens to equal the fixed scene size (1080p at 4K Performance). Set on
     // the render thread right before the evaluator makes it an attachment; a new Texture object over the same storage starts false.
     bool is_reconstruction_output = false;
+    // Snapshot copies (feedback and 3D copies of 2D textures): the source image's Vulkan format and promoted state, set before its
+    // first image is made. Both keep the copy in the exact format of the image it reads.
+    VkFormat snapshot_format = VK_FORMAT_UNDEFINED;
+    bool snapshot_promoted = false;
     bool cpu_coherent = false;              // in a CPU_UNCACHED pool: the CPU writes it without FlushMappedRange (watched by page protection)
     uint32_t levels = 1, layers = 1;        // levels clamped to the size; layers = array size / cube faces * count
     uint32_t id = 0;                        // unique, for logs
@@ -264,6 +268,9 @@ void textures_note_bound(TexturePool* tp, const uint64_t* handles, int count);
 // textures_note_bound remembers, per thread, which handles it has looked at since the last bump: a command list binds thousands of handles per frame and
 // nearly all of them are textures that were looked at long ago.
 extern std::atomic<uint64_t> g_tex_scan_epoch;
+// Bumped only when a texture that background preparation can prepare becomes dirty or is initialized/registered; textures_note_bound uses it so
+// handles of small, render-target and other non-candidate textures stay cached across unrelated texture activity.
+extern std::atomic<uint64_t> g_tex_prep_epoch;
 extern std::atomic<bool> g_tex_prep_on;       // background texture preparation is running ([nvn] tex_prep); set by nvn_texprep.cpp when it starts
 void virtual_textures_remapped(const MemoryPool* vpool, uint64_t voff, uint64_t size);
 bool texture_gather_virtual(const Texture& t, std::vector<uint8_t>& out);

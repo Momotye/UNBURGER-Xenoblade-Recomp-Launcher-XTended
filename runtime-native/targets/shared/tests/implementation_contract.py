@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Implementation matrix for all four titles: parallelism, invalidation and publication.
 
-Each title runs the same nine cases through the production build script with the hermetic fake
+Each title runs nine required cases through the production build script with the hermetic fake
 compiler: fresh preparation, unchanged second preparation, runtime implementation (archive)
 change, shared header change, single generated-source change, compiler/codegen change, explicit
-parallelism override, automatic parallelism selection, and manifest/provenance consistency. The
-contract measures actual compile/link/archive invocations, observed worker concurrency, elapsed
-time and which objects were recompiled, and prints one JSON summary line per case.
+parallelism override, automatic parallelism selection, and manifest/provenance consistency. Two
+regression checks follow: a comment-only build-script edit and a missing generation-pointer
+bootstrap. The contract measures actual compile/link/archive invocations, observed worker
+concurrency, elapsed time and which objects were recompiled; it prints one JSON summary line per
+measured case and a PUBLICATION summary line per title.
 """
 from __future__ import annotations
 
@@ -99,6 +101,12 @@ def check_publication(fx: F.Fixture, title: str) -> dict:
     assert_true(f"{title} manifest has compiler identity", manifest.get("compiler", {}).get("identity"))
     assert_true(f"{title} manifest link is a full digest", len(manifest.get("link", "")) == 64)
     assert_true(f"{title} manifest lift present", isinstance(manifest.get("lift", {}).get("modules"), dict))
+    assert_true(f"{title} manifest cpu explicit", manifest.get("cpu") in F.NM.CPU_VARIANTS)
+    artifact = manifest.get("artifact") or {}
+    exe = fx.install / fx.cfg["exe"]
+    assert_eq(f"{title} manifest artifact path", artifact.get("path"), fx.cfg["exe"])
+    assert_eq(f"{title} manifest artifact size", artifact.get("size"), exe.stat().st_size)
+    assert_eq(f"{title} manifest artifact sha256", artifact.get("sha256"), F.sha256_file(exe))
     provenance_path = fx.install / "work/native/logs/lift-provenance.json"
     assert_true(f"{title} provenance record exists", provenance_path.is_file())
     provenance = json.loads(provenance_path.read_text(encoding="utf-8"))

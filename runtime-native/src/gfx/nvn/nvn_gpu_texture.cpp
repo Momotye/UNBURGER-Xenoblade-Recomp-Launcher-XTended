@@ -133,6 +133,7 @@ namespace {
 
 constexpr const char* kTag = "nvn.tex";
 std::atomic<uint64_t> g_live_images{0};
+std::atomic<uint64_t> g_async_images_created{0}, g_async_images_taken{0};
 // Live non-display images whose scale is not 1.0f. support_for_draw asks whether any exist: in a fixed-resolution title both scene/output
 // scales can read 1 while an output-height-locked post-process set still shrinks, and the support buffer must carry those scales then.
 std::atomic<uint64_t> g_scaled_non_display{0};
@@ -589,6 +590,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     const Shape s = shape_of(*t);
     g->fmt = t->fmt;
     g->type = s.type;
+    const bool forced_format = t->snapshot_format != VK_FORMAT_UNDEFINED;
     g->base = s.base;
     g->levels = s.levels;
     g->layers = s.layers;
@@ -627,6 +629,10 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     if (to_bc7 && !texprep::peek_entry_format(t, entry)) entry = cache_entry_format(*t);   // the background job already found the cache entry
     VkFormat want = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? entry : bc7_format) : g->fmt->vk;
     VkFormat alt = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? bc7_format : VK_FORMAT_UNDEFINED) : g->fmt->vk_fallback;
+    if (forced_format) {
+        want = t->snapshot_format;
+        alt = VK_FORMAT_UNDEFINED;
+    }
     // [nvn] depth_format_d32 = 1|0 (NXRT_NVN_DEPTH_FORMAT_D32, default 0): create the game's D24/D16 depth textures as
     // D32_SFLOAT(_S8_UINT) instead. The cloud sea's rim and shimmer follow a LINEAR sample of a packed D24 depth, and AMD is the
     // vendor where that reads wrong (NVIDIA does not show it); a 32-bit float depth filters exactly. A/B only.
@@ -672,15 +678,18 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     }
     if (chosen == VK_FORMAT_UNDEFINED) return fail(why);
 
-    if (const VkFormat hf = extras::hdr_promote_target(chosen, t->b.flags, s.type == VK_IMAGE_TYPE_2D, s.levels, s.layers, s.samples, g->fmt->srgb)) {
-        if (device().image_supported(make_desc(s, hf, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, base_flags(s, hf)))) {
-            NXLOG_I(kTag, "texture %u: %s %ux%u (flags 0x%x) kept as float16 for the HDR scene", t->id, g->fmt->name, s.base.width, s.base.height, static_cast<unsigned>(t->b.flags));
-            chosen = hf;
-            g->promoted = true;
+    if (!forced_format) {
+        if (const VkFormat hf = extras::hdr_promote_target(chosen, t->b.flags, s.type == VK_IMAGE_TYPE_2D, s.levels, s.layers, s.samples, g->fmt->srgb)) {
+            if (device().image_supported(make_desc(s, hf, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, base_flags(s, hf)))) {
+                NXLOG_I(kTag, "texture %u: %s %ux%u (flags 0x%x) kept as float16 for the HDR scene", t->id, g->fmt->name, s.base.width, s.base.height, static_cast<unsigned>(t->b.flags));
+                chosen = hf;
+                g->promoted = true;
+            }
         }
     }
 
     g->format = chosen;
+    if (forced_format) g->promoted = t->snapshot_promoted;
     g->transcoded = to_bc7;
     if (to_bc7 && (chosen == VK_FORMAT_R8G8B8A8_UNORM || chosen == VK_FORMAT_R8G8B8A8_SRGB) && astc_quality() == AstcQuality::Uncompressed) note_uncompressed_image(*t);
     g->mutable_fmt = srgb_partner(chosen) != VK_FORMAT_UNDEFINED || bit_alias_class(chosen);
@@ -743,7 +752,13 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         }
     }
     std::string why2;
-    if (device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2) != VK_SUCCESS) {
+    const gfx::ImageDesc image_desc = make_desc(is, chosen, usage, flags);
+    bool adopted = false;
+    if (is_block_format(chosen) && !g->depth && !t->vpool && !g->promoted && !forced_format)
+        adopted = texprep::take_image(t, image_desc, &g->img);
+    if (adopted) {
+        g_async_images_taken.fetch_add(1, std::memory_order_relaxed);
+    } else if (device().create_image(image_desc, &g->img, &why2) != VK_SUCCESS) {
         g->scale = 1.0f;
         return fail("create_image: " + why2);
     }
@@ -1706,6 +1721,44 @@ void sparse_bind_for_copy(Texture* t, TexGpu& g, uint32_t layer, uint32_t level)
 }  // namespace
 
 // ---- texture interface (gpu::*, internal.h) -----------------------------------------------------------------------------
+// Background texture preparation (nvn_texprep.cpp): create the image of a sampled-only block-compressed texture on a worker thread.
+// The plan matches create_texture_gpu for a block format: sampled usage plus transfer source/destination when the GPU accepts them,
+// no colour attachment, depth-stencil, storage or feedback-loop usage, optimal tiling, device-local VMA memory. Sparse, display,
+// multisampled, overflow and non-block formats stay on the render thread. The image holds no content; the render thread adopts it
+// in create_texture_gpu and uploads into it as usual.
+bool async_image_create(const Texture* t, VkFormat prepared_format, gfx::Image* out, gfx::ImageDesc* out_desc) {
+    if (!t || !out || !active()) return false;
+    if (!nxrt::config_get_bool("nvn", "async_vk_image", true)) return false;
+    if (t->destroyed.load(std::memory_order_relaxed) || t->is_display || t->vpool || t->overflow || !t->fmt || !t->mem) return false;
+    if (!(t->fmt->astc || t->fmt->bc) || t->fmt->aspect != kAspectColor) return false;
+    if (!is_block_format(prepared_format)) return false;
+    const Shape s = shape_of(*t);
+    if (s.samples != 1) return false;
+    gfx::Device& dev = device();
+    if (dev.device_lost()) return false;
+    const VkImageCreateFlags flags = base_flags(s, prepared_format);
+    const auto supported = [&](VkImageUsageFlags u) { return dev.image_supported(make_desc(s, prepared_format, u, flags)); };
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!supported(usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return false;
+    if (supported(usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (extras::hdr_promote_target(prepared_format, t->b.flags, s.type == VK_IMAGE_TYPE_2D, s.levels, s.layers, s.samples, t->fmt->srgb) !=
+        VK_FORMAT_UNDEFINED)
+        return false;
+    gfx::ImageDesc desc = make_desc(s, prepared_format, usage, flags);
+    desc.name = nullptr;   // no debug-name callback from a worker thread
+    gfx::Image img;
+    std::string why;
+    if (dev.create_image(desc, &img, &why) != VK_SUCCESS) return false;
+    g_async_images_created.fetch_add(1, std::memory_order_relaxed);
+    *out = img;
+    if (out_desc) *out_desc = desc;
+    return true;
+}
+
+uint64_t async_images_created() { return g_async_images_created.load(std::memory_order_relaxed); }
+uint64_t async_images_taken() { return g_async_images_taken.load(std::memory_order_relaxed); }
+
 TexGpu* tex_gpu(Texture* t) { return tex_or_null(t); }
 
 bool tex_gpu_rendered(Texture* t) {
@@ -2389,6 +2442,24 @@ VkImage tex_image(Texture* t) {
 VkFormat tex_vk_format(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g ? g->format : VK_FORMAT_UNDEFINED;
+}
+
+void tex_snapshot_set_source(Texture* copy, Texture* src) {
+    if (!copy) return;
+    TexGpu* s = tex_or_null(src);
+    if (!s || s->failed || s->format == VK_FORMAT_UNDEFINED) return;
+    copy->snapshot_format = s->format;
+    copy->snapshot_promoted = s->promoted;
+}
+
+bool tex_snapshot_copy_ok(Texture* src, Texture* dst) {
+    TexGpu* s = tex_or_null(src);
+    TexGpu* d = tex_or_null(dst);
+    if (!s || !d || s->failed || d->failed) return false;
+    if (s->img.image == VK_NULL_HANDLE || d->img.image == VK_NULL_HANDLE) return false;
+    if (s->format == VK_FORMAT_UNDEFINED || s->format != d->format) return false;
+    if ((s->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0 || (d->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) return false;
+    return s->aspect == d->aspect;
 }
 
 VkImageAspectFlags tex_aspect(Texture* t) {

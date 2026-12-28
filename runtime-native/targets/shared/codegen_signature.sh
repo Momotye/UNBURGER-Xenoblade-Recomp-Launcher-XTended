@@ -46,6 +46,46 @@ identity_tool() {
     codegen_py "$@"
 }
 
+# native_cpu_variant_flags <variant> -> the extra generated-code flags of a known CPU variant.
+native_cpu_variant_flags() {
+    case "$1" in
+        x86_64+cx16) ;;
+        x86_64+cx16+fma) printf '%s\n' -mavx -mfma ;;
+        *) return 2 ;;
+    esac
+}
+
+# native_cpu_variant [compiler] -> the selected Linux generated-code CPU variant.
+# The default is the portable baseline. FMA is opt-in through NXRT_NATIVE_CPU_VARIANT; the
+# shared Python resolver probes the host and compiler with bounded subprocesses and keeps the
+# baseline when either check fails.
+native_cpu_variant() {
+    local cxx="${1:-${CXX:-${CODEGEN_CXX:-clang++}}}"
+    local requested="${NXRT_NATIVE_CPU_VARIANT:-}"
+    local baseline="x86_64+cx16" fma="x86_64+cx16+fma"
+    case "$requested" in
+        ""|"$baseline")
+            printf '%s\n' "$baseline"
+            return 0
+            ;;
+        "$fma") ;;
+        *)
+            echo "note: ignoring unknown NXRT_NATIVE_CPU_VARIANT; using $baseline" >&2
+            printf '%s\n' "$baseline"
+            return 0
+            ;;
+    esac
+    local selected=""
+    selected="$("$(codegen_python)" -B "$CODEGEN_SIGNATURE_DIR/native_manifest_lib.py" cpu-variant "$fma" "$cxx" 2>/dev/null)" || selected=""
+    if [[ "$selected" == "$fma" ]]; then
+        printf '%s\n' "$fma"
+        return 0
+    fi
+    echo "note: this host or compiler does not support -mavx -mfma; using $baseline" >&2
+    printf '%s\n' "$baseline"
+    return 0
+}
+
 identity_field() {
     codegen_py field --file "$1" --key "$2"
 }

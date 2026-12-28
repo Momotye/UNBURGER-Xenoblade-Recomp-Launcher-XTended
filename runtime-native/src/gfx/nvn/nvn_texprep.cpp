@@ -23,6 +23,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/sched_place.h"
 #include "nvn_gpu_internal.h"
 
 namespace nxrt::nvn::be::texprep {
@@ -45,6 +46,8 @@ struct Entry {
     std::unique_ptr<PreparedTexture> res;
     bool offered = false;                    // handed to ready_textures() once (a result the texture never takes is not offered every submission)
     gfx::Buffer stage;                       // big results: the data already copied into a host-visible buffer for the upload (res->data is then empty)
+    gfx::Image img;                          // worker-created image for a sampled-only block-compressed texture (nvn_gpu_texture.cpp async_image_create)
+    gfx::ImageDesc img_desc;                 // the exact plan the image was made for; take_image matches it before adoption
 };
 
 struct Job {
@@ -58,10 +61,8 @@ struct State {
     std::unordered_map<Texture*, Entry> map;
     std::deque<Job> q;
     std::vector<Texture*> waiting;           // textures in the Waiting state
-    // ready_textures() runs at the start of every submission (~11 a frame) and walks `map`. A result becomes offerable only when a job
-    // finishes one (Entry::Done, `offered` false), so the map only has to be walked when ready_gen moved since the last complete walk.
-    // A walk costs ~5 us at 2k entries and ~22 us at 8k (measured with an entry-shaped map), on the
-    // render thread and under the lock the four workers take: ~11 walks a frame for nothing while the map holds finished results.
+    // ready_textures() runs at the start of every submission and walks `map`. A result becomes offerable only when a job finishes one
+    // (Entry::Done, `offered` false) or not_uploaded offers it again; those bump ready_gen, so the map is walked only when it changed.
     uint64_t ready_gen = 0;                  // bumped when a result becomes Done (and may be offered)
     uint64_t ready_seen = 0;                 // ready_gen at the last walk that offered everything it found
     uint64_t seq = 0;
@@ -87,6 +88,7 @@ const bool g_hitch_tc_registered = (nxrt::hitch_add_counter("texprep_transcodes"
 State* g_state = nullptr;
 std::once_flag g_once;
 std::atomic<int> g_enabled{-1};
+std::atomic<uint64_t> g_min_bytes{0};
 nxrt::GaugeCounter g_staged_bytes_total("nvn.texprep.staged_bytes_total");   // bytes of prepared results copied into upload buffers, ever
 // the hitch log (nxrt/gauge.h): prepared texture data copied into upload buffers during a slow frame
 const bool g_hitch_registered = (nxrt::hitch_add_counter("texprep_staged_kb", []() -> uint64_t { return static_cast<uint64_t>(g_staged_bytes_total.get()) >> 10; }), true);
@@ -136,6 +138,12 @@ bool hash_guarded(const Texture& t, uint64_t& h) {
 
 uint64_t now_ns() { return ft::now_ns(); }
 
+bool same_image_desc(const gfx::ImageDesc& a, const gfx::ImageDesc& b) {
+    return a.type == b.type && a.format == b.format && a.width == b.width && a.height == b.height && a.depth == b.depth &&
+           a.mip_levels == b.mip_levels && a.array_layers == b.array_layers && a.samples == b.samples && a.usage == b.usage &&
+           a.flags == b.flags && a.tiling == b.tiling;
+}
+
 // Caller holds mu.
 void drop_result(Entry& e) {
     S().held_bytes -= std::min(S().held_bytes, e.held);
@@ -143,6 +151,9 @@ void drop_result(Entry& e) {
     e.res.reset();
     if (e.stage) gpu::device().destroy_buffer(e.stage);
     e.stage = gfx::Buffer{};
+    if (e.img) gpu::device().destroy_image(e.img);
+    e.img = gfx::Image{};
+    e.img_desc = gfx::ImageDesc{};
 }
 
 void log_summary_locked(bool force) {
@@ -223,6 +234,7 @@ void debounce_locked(Texture* t) {
 
 void worker_main() {
     log_set_thread_name("nvn-texprep");
+    nxrt::kernel::sched_apply_background_affinity();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     State& s = S();
     std::unique_lock<std::mutex> lk(s.mu);
@@ -267,6 +279,8 @@ void worker_main() {
         bool crashed = false, ok = false;
         uint64_t h0 = 0, h1 = 0, staged_size = 0;
         gfx::Buffer stage;
+        gfx::Image image;
+        gfx::ImageDesc image_desc;
         if (!t->destroyed.load() && hash_guarded(*t, h0)) {
             const uint16_t zid = ft::zone_id("tex.prep.job");
             ft::Scope zs(zid, 0, t->id);
@@ -288,6 +302,12 @@ void worker_main() {
                 if (ok) s_transcoded.fetch_add(1, std::memory_order_relaxed);
             }
             ok = ok && hash_guarded(*t, h1) && h0 == h1;     // the storage must not have changed while the job read it
+            // A sampled-only block-compressed texture can have its VkImage and VMA memory made here, before the render thread first needs it.
+            // The image carries no content: it is the exact plan (format, usage, flags, shape) create_texture_gpu would choose, with no
+            // attachment, depth or storage usage. render thread adoption and cleanup are in nvn_gpu_texture.cpp and take_image below.
+            if (ok && !s.quiesced.load(std::memory_order_relaxed) && !t->destroyed.load(std::memory_order_relaxed) &&
+                t->prep_gen.load(std::memory_order_acquire) == gen && gpu::active() && !gpu::device().device_lost())
+                gpu::async_image_create(t, res->format, &image, &image_desc);
             // A big result is copied into the upload buffer here: serialize VMA host-visible buffer allocations so background workers
             // do not stampede VMA/WDDM locks against nvn-render during scene streaming.
             if (ok && s.stage_bytes && res->data.size() >= s.stage_bytes && !s.verify) {
@@ -327,6 +347,10 @@ void worker_main() {
             e2.res = std::move(res);
             e2.stage = stage;
             stage = gfx::Buffer{};
+            if (e2.img) gpu::device().destroy_image(e2.img);
+            e2.img = image;
+            e2.img_desc = image_desc;
+            image = gfx::Image{};
             e2.st = Entry::Done;
             e2.offered = false;                  // a new result: ready_textures() may offer it again
             ++s.ready_gen;                       // something became offerable: the next ready_textures() walks the map
@@ -338,6 +362,7 @@ void worker_main() {
             e2.res.reset();
         }
         if (stage) gpu::device().destroy_buffer(stage);      // not used (the result is stale or the job failed)
+        if (image) gpu::device().destroy_image(image);       // not used (the result is stale or the job failed)
         const bool again = e2.again;
         e2.again = false;
         s.cv_done.notify_all();
@@ -394,12 +419,12 @@ void init_once() {
         }
         s.budget = static_cast<uint64_t>(std::max<int64_t>(16, config_get_int("nvn", "tex_prep_mb", 512))) << 20;
         s.min_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_min_kb", 8))) << 10;
-        // Default 64 KiB (1024): mid-sized textures are prepared as soon as they are registered, so the
+        // Default 64 KiB: mid-sized textures are prepared as soon as they are registered, so the
         // upload burst a scene (or a film's return) needs is spread instead of arriving in one frame.
-        // Torigoth entry 187-203 -> 66 ms; DLC CG2 return 265 -> 103 ms.
         s.early_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_early_kb", 64))) << 10;
         s.stage_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_stage_kb", 1024))) << 10;
         s.verify = config_get_bool("nvn", "tex_prep_verify", false);
+        g_min_bytes.store(s.min_bytes, std::memory_order_release);
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
         int n = static_cast<int>(config_get_int("nvn", "tex_prep_threads", 0));
         if (n <= 0) n = static_cast<int>(std::clamp<unsigned>(hw / 6, 2, 4));
@@ -413,13 +438,7 @@ void init_once() {
 
 // Block-compressed textures only: they are the game's assets (ASTC, BCn). Uncompressed ones are mostly render targets and small UI data whose
 // storage is not final when the texture is initialized.
-bool eligible(const Texture* t) {
-    if (!t || t->destroyed.load() || !t->fmt || t->is_display || (!t->mem && !t->vpool)) return false;
-    if (!(t->fmt->astc || t->fmt->bc)) return false;
-    if (t->b.samples > 1 || t->fmt->aspect != kAspectColor) return false;
-    if (t->storage_size < S().min_bytes || t->storage_size > (256ull << 20)) return false;
-    return true;
-}
+bool eligible(const Texture* t) { return texture_prep_candidate(t); }
 
 void consider(Texture* t) {
     if (!eligible(t) || !gpu::active()) return;
@@ -456,10 +475,21 @@ bool enabled() {
     return v == 1;
 }
 
+bool texture_prep_candidate(const Texture* t) {
+    if (!t || t->destroyed.load(std::memory_order_relaxed) || !t->fmt || t->is_display || (!t->mem && !t->vpool)) return false;
+    if (!(t->fmt->astc || t->fmt->bc)) return false;
+    if (t->b.samples > 1 || t->fmt->aspect != kAspectColor) return false;
+    uint64_t min_bytes = g_min_bytes.load(std::memory_order_acquire);
+    if (!min_bytes)
+        min_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_min_kb", 8))) << 10;
+    return t->storage_size >= min_bytes && t->storage_size <= (256ull << 20);
+}
+
 void on_flushed(Texture* t) {
     if (!t) return;
     t->prep_gen.fetch_add(1, std::memory_order_acq_rel);
     g_tex_scan_epoch.fetch_add(1, std::memory_order_relaxed);        // handles looked at before may now lead to a dirty texture
+    if (texture_prep_candidate(t)) g_tex_prep_epoch.fetch_add(1, std::memory_order_relaxed);
     // Sparse textures (the big volumes): tiles are mapped and written range by range, each reported here. Once a pool or a command list has named the
     // texture, a job follows the writes and starts when they stop.
     if (t->vpool && (t->prep_flags.load(std::memory_order_acquire) & kWanted) && enabled() && gpu::active() && eligible(t)) {
@@ -612,6 +642,20 @@ bool take(Texture* t, PreparedTexture& out, gfx::Buffer* staged, uint64_t* src_h
     }
 }
 
+bool take_image(Texture* t, const gfx::ImageDesc& desc, gfx::Image* out) {
+    if (!g_state || !t || !out) return false;
+    State& s = S();
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.map.find(t);
+    if (it == s.map.end()) return false;
+    Entry& e = it->second;
+    if (!e.img || !same_image_desc(desc, e.img_desc)) return false;
+    *out = e.img;
+    e.img = gfx::Image{};
+    e.img_desc = gfx::ImageDesc{};
+    return true;
+}
+
 bool hash_storage(const Texture& t, uint64_t& h) { return hash_guarded(t, h); }
 
 bool wants_provisional(Texture* t) {
@@ -676,6 +720,11 @@ void release_staging() {
                 release.push_back(std::move(it->second.keep));
                 it = s.map.erase(it);
             } else {
+                if (it->second.img) {
+                    gpu::device().destroy_image(it->second.img);
+                    it->second.img = gfx::Image{};
+                    it->second.img_desc = gfx::ImageDesc{};
+                }
                 ++it;
             }
         }

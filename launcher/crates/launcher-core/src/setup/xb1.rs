@@ -191,8 +191,11 @@ use serde_json::{json, Value};
 use crate::setup::manifest::link_present;
 use crate::setup::native_artifacts::{hash_named_files, lift_inputs_hash, LiftInputs, MODULES};
 use crate::setup::native_build::{
-    elf_identity_named, native_abi, native_link_hash_with_closure, NativeBuildCapability,
-    NativeBuildReason, NativeManifestOutcome, NATIVE_CPU_VARIANT,
+    effective_native_manifest_cpu, elf_identity_named_bytes, load_existing_manifest, native_abi,
+    native_cpu_variant, native_link_hash_with_closure_for_cpu, verify_executable_bytes_unchanged,
+    verify_native_manifest_cpu_after_link, verify_script_manifest_artifact,
+    verify_script_manifest_build_fields, verify_script_manifest_cpu, ManifestWriteMode,
+    NativeBuildCapability, NativeBuildReason, NativeManifestOutcome,
 };
 use crate::setup::native_link::{is_elf, AdapterCommand};
 
@@ -521,9 +524,9 @@ pub fn resolve_xb1_build_script(
     None
 }
 
-/// Locate the XB1 lift sites directory. The build script stages `<install>/app/xc1/sites`; an
-/// older layout may use `app/sites`. Only a directory that holds `sites-main.txt` is accepted, so
-/// a wrong guess cannot silently hash an empty site list.
+/// Locate the XB1 lift sites directory. The build script stages `<install>/app/xc1/sites`;
+/// accepted fallbacks are `app/sites` and `app/xc1de/sites`. Only a directory that holds
+/// `sites-main.txt` is accepted, so a wrong guess cannot silently hash an empty site list.
 pub fn xb1_sites_dir(install_root: &Path) -> Option<PathBuf> {
     let app = install_root.join("app");
     [
@@ -846,6 +849,7 @@ pub fn xb1_native_build_command(
     ];
     super::native_build::append_native_python_env(&mut env, "XC1_PYTHON", python);
     super::native_build::append_native_job_env(&mut env, jobs);
+    super::native_build::append_native_cpu_env(&mut env);
     if let Some(pair) = crate::setup::native_runtime::runtime_build_env() {
         env.push(pair);
     }
@@ -1040,8 +1044,8 @@ impl Xb1LinkIdentity {
     }
 }
 
-/// Write `<install>/build/native/install-manifest.json` and the launcher-owned lift record after
-/// proving the lift matches the lift driver's per-module inputs and the artifact is an ELF.
+/// Write `<install>/build/native/install-manifest.json` and the launcher-owned lift record for a
+/// standalone manifest creation.
 pub fn write_xb1_native_manifest(
     install_root: &Path,
     runtime_native: &Path,
@@ -1055,28 +1059,62 @@ pub fn write_xb1_native_manifest(
     )
 }
 
+/// [`write_xb1_native_manifest`] with an explicit archive directory. Production Setup uses
+/// [`write_xb1_native_manifest_after_build`] so the manifest left by the build script is verified.
 pub fn write_xb1_native_manifest_in(
     install_root: &Path,
     runtime_native: &Path,
     upstream: &Path,
     runtime_build: Option<&Path>,
 ) -> Result<NativeManifestOutcome, String> {
+    write_xb1_native_manifest_inner(
+        install_root,
+        runtime_native,
+        upstream,
+        runtime_build,
+        ManifestWriteMode::Standalone,
+    )
+}
+
+/// Verify the build script's native manifest and publish the launcher's canonical manifest.
+pub fn write_xb1_native_manifest_after_build(
+    install_root: &Path,
+    runtime_native: &Path,
+    upstream: &Path,
+) -> Result<NativeManifestOutcome, String> {
+    write_xb1_native_manifest_after_build_in(
+        install_root,
+        runtime_native,
+        upstream,
+        xb1_runtime_build_dir(runtime_native).as_deref(),
+    )
+}
+
+/// [`write_xb1_native_manifest_after_build`] with an explicit archive directory.
+pub fn write_xb1_native_manifest_after_build_in(
+    install_root: &Path,
+    runtime_native: &Path,
+    upstream: &Path,
+    runtime_build: Option<&Path>,
+) -> Result<NativeManifestOutcome, String> {
+    write_xb1_native_manifest_inner(
+        install_root,
+        runtime_native,
+        upstream,
+        runtime_build,
+        ManifestWriteMode::AfterBuild,
+    )
+}
+
+fn write_xb1_native_manifest_inner(
+    install_root: &Path,
+    runtime_native: &Path,
+    upstream: &Path,
+    runtime_build: Option<&Path>,
+    mode: ManifestWriteMode,
+) -> Result<NativeManifestOutcome, String> {
     let lift = xb1_verified_lift(install_root)?;
     let computed = serde_json::to_value(&lift).expect("lift serializes");
-
-    // The build script writes only the per-module lift records. Record the same `{tool, modules}`
-    // entry the other native targets keep in `build/lift-state.json`, so a reader that looks for
-    // the shared evidence finds one shape on every title.
-    let state_path = install_root.join("build").join("lift-state.json");
-    if let Some(parent) = state_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-    }
-    let mut state_text = serde_json::to_string_pretty(&computed)
-        .map_err(|error| format!("could not serialize the XB1 lift state: {error}"))?;
-    state_text.push('\n');
-    fs::write(&state_path, state_text)
-        .map_err(|error| format!("could not write {}: {error}", state_path.display()))?;
 
     let abi = native_abi(runtime_native)?;
     let abi_signature = abi
@@ -1096,10 +1134,11 @@ pub fn write_xb1_native_manifest_in(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let link = native_link_hash_with_closure(&abi, &stub, &identity.closure, &lift, &compiler);
 
     let exe = install_root.join(XB1_EXECUTABLE);
-    let artifact = elf_identity_named(&exe, XB1_EXECUTABLE)?;
+    let exe_bytes =
+        fs::read(&exe).map_err(|error| format!("could not read {}: {error}", exe.display()))?;
+    let artifact = elf_identity_named_bytes(&exe_bytes, &exe, XB1_EXECUTABLE)?;
     let build_id = artifact
         .get("build_id")
         .and_then(Value::as_str)
@@ -1111,44 +1150,102 @@ pub fn write_xb1_native_manifest_in(
         .unwrap_or_default();
 
     let manifest = install_root.join(XB1_NATIVE_MANIFEST_REL);
-    if let Ok(bytes) = fs::read(&manifest) {
-        if let Ok(existing) = serde_json::from_slice::<Value>(&bytes) {
-            let same_executable = existing
-                .get("artifact")
-                .and_then(|value| value.get("sha256"))
-                .and_then(Value::as_str)
-                .zip(artifact.get("sha256").and_then(Value::as_str))
-                .is_some_and(|(recorded, current)| recorded == current);
-            if same_executable {
-                if let Some(recorded) = existing.get("closure").and_then(Value::as_str) {
-                    if recorded != identity.closure {
-                        return Err(format!(
-                            "runtime closure changed after the build script's link (recorded {recorded}, current runtime is {}); rerun Setup so the executable is linked against the current archives.",
-                            identity.closure
-                        ));
-                    }
-                }
-                if let Some(recorded) = existing
-                    .get("compiler")
-                    .and_then(|value| value.get("identity"))
-                    .and_then(Value::as_str)
-                {
-                    if recorded != compiler_identity {
-                        return Err(format!(
-                            "compiler identity changed after the build script's link (recorded {recorded}, current is {compiler_identity}); rerun Setup so the executable is linked with the current compiler."
-                        ));
-                    }
+    let manifest_path = manifest.as_path();
+    let (existing_bytes, existing_manifest) =
+        load_existing_manifest(install_root, XB1_NATIVE_MANIFEST_REL, mode)?;
+    let selected_cpu = native_cpu_variant();
+    let (cpu, same_executable) = match mode {
+        ManifestWriteMode::AfterBuild => {
+            let Some(existing) = existing_manifest.as_ref() else {
+                return Err(crate::setup::native_build::script_manifest_error(
+                    manifest_path,
+                    "is missing",
+                ));
+            };
+            verify_script_manifest_artifact(existing, manifest_path, &artifact)?;
+            let cpu = verify_script_manifest_cpu(existing, manifest_path, selected_cpu)?;
+            (cpu, true)
+        }
+        ManifestWriteMode::Standalone => {
+            let same_executable = existing_manifest
+                .as_ref()
+                .and_then(|existing| {
+                    existing
+                        .get("artifact")
+                        .and_then(|value| value.get("sha256"))
+                        .and_then(Value::as_str)
+                        .zip(artifact.get("sha256").and_then(Value::as_str))
+                        .map(|(recorded, current)| recorded == current)
+                })
+                .unwrap_or(false);
+            let cpu = effective_native_manifest_cpu(
+                existing_manifest.as_ref(),
+                same_executable,
+                selected_cpu,
+            )?;
+            (cpu, same_executable)
+        }
+    };
+    let link = native_link_hash_with_closure_for_cpu(
+        cpu,
+        &abi,
+        &stub,
+        &identity.closure,
+        &lift,
+        &compiler,
+    );
+    if same_executable {
+        if let Some(existing) = existing_manifest.as_ref() {
+            if let Some(recorded) = existing.get("closure").and_then(Value::as_str) {
+                if recorded != identity.closure {
+                    return Err(format!(
+                        "runtime closure changed after the build script's link (recorded {recorded}, current runtime is {}); rerun Setup so the executable is linked against the current archives.",
+                        identity.closure
+                    ));
                 }
             }
+            if let Some(recorded) = existing
+                .get("compiler")
+                .and_then(|value| value.get("identity"))
+                .and_then(Value::as_str)
+            {
+                if recorded != compiler_identity {
+                    return Err(format!(
+                        "compiler identity changed after the build script's link (recorded {recorded}, current is {compiler_identity}); rerun Setup so the executable is linked with the current compiler."
+                    ));
+                }
+            }
+            verify_native_manifest_cpu_after_link(existing, cpu)?;
         }
     }
+    if mode == ManifestWriteMode::AfterBuild {
+        let Some(existing) = existing_manifest.as_ref() else {
+            return Err(crate::setup::native_build::script_manifest_error(
+                manifest_path,
+                "is missing",
+            ));
+        };
+        verify_script_manifest_build_fields(
+            manifest_path,
+            existing,
+            &computed,
+            &abi,
+            &stub,
+            None,
+            &identity.closure,
+            &compiler_identity,
+            &link,
+        )?;
+        verify_executable_bytes_unchanged(&exe, &exe_bytes)?;
+    }
+
     let mut document = json!({
         "version": 1_u64,
         "target": "xc1de",
         "lift": computed,
         "link": link,
         "abi": abi,
-        "cpu": NATIVE_CPU_VARIANT,
+        "cpu": cpu,
         "stub": stub,
         "closure": identity.closure,
         "artifact": artifact,
@@ -1158,6 +1255,19 @@ pub fn write_xb1_native_manifest_in(
         .as_object_mut()
         .expect("manifest is an object")
         .insert("compiler".into(), compiler);
+    // The build script writes only the per-module lift records. Record the same `{tool, modules}`
+    // entry the other native targets keep in `build/lift-state.json`, so a reader that looks for
+    // the shared evidence finds one shape on every title.
+    let state_path = install_root.join("build").join("lift-state.json");
+    if let Some(parent) = state_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    }
+    let mut state_text = serde_json::to_string_pretty(&computed)
+        .map_err(|error| format!("could not serialize the XB1 lift state: {error}"))?;
+    state_text.push('\n');
+    fs::write(&state_path, state_text)
+        .map_err(|error| format!("could not write {}: {error}", state_path.display()))?;
     if let Some(parent) = manifest.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
@@ -1165,7 +1275,7 @@ pub fn write_xb1_native_manifest_in(
     let mut pretty = serde_json::to_string_pretty(&document)
         .map_err(|error| format!("could not serialize the native manifest: {error}"))?;
     pretty.push('\n');
-    if fs::read(&manifest).ok().as_deref() != Some(pretty.as_bytes()) {
+    if existing_bytes.as_deref() != Some(pretty.as_bytes()) {
         let temporary = manifest.with_extension("json.tmp");
         fs::write(&temporary, pretty)
             .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
@@ -1194,6 +1304,10 @@ pub fn xb1_native_ready(install_root: &Path) -> bool {
         && crate::setup::native_build::manifest_artifact_matches(
             install_root,
             XB1_EXECUTABLE,
+            XB1_NATIVE_MANIFEST_REL,
+        )
+        && crate::setup::native_build::native_manifest_cpu_runs_here(
+            install_root,
             XB1_NATIVE_MANIFEST_REL,
         )
 }
@@ -1249,6 +1363,10 @@ pub fn xb1_native_link_reusable_with(
     match current {
         crate::setup::native_build::LinkIdentityState::Current(identity) => {
             xb1_native_link_reusable(install_root, Some(&identity.stub))
+                && crate::setup::native_build::native_manifest_cpu_matches_current(
+                    install_root,
+                    XB1_NATIVE_MANIFEST_REL,
+                )
                 && xb1_native_closure_current(install_root, &identity.closure)
                 && crate::setup::native_build::native_compiler_current(
                     install_root,

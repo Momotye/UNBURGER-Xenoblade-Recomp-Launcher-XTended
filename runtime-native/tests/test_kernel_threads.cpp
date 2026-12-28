@@ -774,6 +774,57 @@ NXTEST(set_core_mask_moves_running_thread) {
     CHECK(late >= 10);
 }
 
+// ---- process and thread affinity -------------------------------------------------------------------------------------------------------------
+
+NXTEST(process_affinity_mask_survives_thread_restriction) {
+    begin();
+    DWORD_PTR proc_before = 0, sys_before = 0;
+    REQUIRE(GetProcessAffinityMask(GetCurrentProcess(), &proc_before, &sys_before) != 0);
+    REQUIRE(proc_before != 0);
+    GROUP_AFFINITY main_before{};
+    REQUIRE(GetThreadGroupAffinity(GetCurrentThread(), &main_before) != 0);
+    const DWORD_PTR one_cpu = proc_before & (~proc_before + 1);
+    if (proc_before == one_cpu) {
+        nxtest::skip("process affinity mask has a single processor");
+        return;
+    }
+
+    std::atomic<int> helper_ok{0};
+    std::atomic<DWORD_PTR> helper_proc_before{0}, helper_proc_after{0}, helper_sys_after{0};
+    std::atomic<DWORD_PTR> helper_thread_mask{0};
+    std::thread helper([&] {
+        DWORD_PTR p0 = 0, s0 = 0, p1 = 0, s1 = 0;
+        const bool got_before = GetProcessAffinityMask(GetCurrentProcess(), &p0, &s0) != 0;
+        SetThreadAffinityMask(GetCurrentThread(), one_cpu);
+        GROUP_AFFINITY ga{};
+        const bool got_thread = GetThreadGroupAffinity(GetCurrentThread(), &ga) != 0;
+        const bool got_after = GetProcessAffinityMask(GetCurrentProcess(), &p1, &s1) != 0;
+        helper_proc_before = p0;
+        helper_proc_after = p1;
+        helper_sys_after = s1;
+        helper_thread_mask = got_thread ? static_cast<DWORD_PTR>(ga.Mask) : 0;
+        const bool ok = got_before && got_thread && got_after && p0 == proc_before && s0 == sys_before && p1 == proc_before &&
+                        s1 == sys_before && static_cast<DWORD_PTR>(ga.Mask) == one_cpu;
+        helper_ok = ok ? 1 : 0;
+    });
+    helper.join();
+
+    CHECK_EQ(helper_ok.load(), 1);
+    CHECK_EQ(helper_proc_before.load(), proc_before);
+    CHECK_EQ(helper_proc_after.load(), proc_before);
+    CHECK_EQ(helper_sys_after.load(), sys_before);
+    CHECK_EQ(helper_thread_mask.load(), one_cpu);
+
+    GROUP_AFFINITY main_after{};
+    CHECK(GetThreadGroupAffinity(GetCurrentThread(), &main_after) != 0);
+    CHECK_EQ(static_cast<DWORD_PTR>(main_after.Mask), static_cast<DWORD_PTR>(main_before.Mask));
+    DWORD_PTR proc_after = 0, sys_after = 0;
+    CHECK(GetProcessAffinityMask(GetCurrentProcess(), &proc_after, &sys_after) != 0);
+    CHECK_EQ(proc_after, proc_before);
+    CHECK_EQ(sys_after, sys_before);
+    end_case();
+}
+
 // ---- priority bands ----------------------------------------------------------------------------------------------------------------------------
 
 NXTEST(priority_bands_active_and_inactive) {

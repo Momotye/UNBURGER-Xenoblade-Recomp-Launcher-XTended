@@ -5,9 +5,10 @@
 Creates a synthetic repository, install and runtime build tree under a
 temporary directory, copies the production builder and shared identity
 scripts into it, and drives the builder with a fake compiler that records each
-translation unit, link, archive command and manifest write. The manifest helper,
-lifter driver, patch helper and runtime preparation are small stubs that model
-the same input/output boundaries as the production tools.
+translation unit, link, archive command and manifest write. The lifter driver,
+patch helper and runtime preparation are small stubs that model the same
+input/output boundaries as the production tools; the manifest helper runs the
+production canonical writer with a failure-injection wrapper.
 """
 from __future__ import annotations
 
@@ -176,6 +177,8 @@ if args and args[0] == "-dumpmachine":
 if args and args[0] == "-dM":
     print("#define __x86_64__ 1\n#define __LP64__ 1")
     sys.exit(0)
+if ("-mavx" in args or "-mfma" in args) and os.environ.get("FAKE_FAIL_FMA") == "1":
+    sys.exit(1)
 
 compile_flag = False
 out = ""
@@ -257,7 +260,7 @@ if compile_flag:
     if events:
         import json
         with open(events, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"src": src, "start": started, "end": time.time(), "pid": os.getpid()}) + "\n")
+            handle.write(json.dumps({"src": src, "args": args, "start": started, "end": time.time(), "pid": os.getpid()}) + "\n")
 else:
     fail = os.environ.get("FAKE_FAIL_LINK", "")
     if fail:
@@ -522,8 +525,9 @@ NXRT_HOST_MEDIA_INCLUDES=(); NXRT_HOST_MEDIA_LDFLAGS=()
             f"exec '{real_ar}' \"$@\"\n",
         )
         self.ar_log = ar_log
-        # Generated lift sources: one C++ translation unit per module plus synthetic headers so the
-        # generated trees reach the historical counts 108, 116, 151 and 139 files.
+        # Generated lift sources: two C++ translation units and one module header per module, plus
+        # synthetic shard headers, so the generated trees reach their configured counts (108, 116,
+        # 151 and 139 files).
         total = cfg["historical_files"]
         module_count = len(cfg["modules"])
         china = []
@@ -668,7 +672,8 @@ NXRT_HOST_MEDIA_INCLUDES=(); NXRT_HOST_MEDIA_LDFLAGS=()
 
     def base_environment(self) -> dict:
         env = dict(self.env)
-        for key in ("XC2_AGENT_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL", "NXRT_BUILD_JOBS", "NXRT_LIFT_JOBS"):
+        for key in ("XC2_AGENT_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL", "NXRT_BUILD_JOBS", "NXRT_LIFT_JOBS",
+                    "NXRT_NATIVE_CPU_VARIANT"):
             env.pop(key, None)
         env.update({
             self.cfg["env"]: str(self.install),
@@ -707,7 +712,8 @@ NXRT_HOST_MEDIA_INCLUDES=(); NXRT_HOST_MEDIA_LDFLAGS=()
         env.update(self.extra_env)
         if extra_env:
             env.update(extra_env)
-        for key in ("XC2_AGENT_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL", "NXRT_BUILD_JOBS", "NXRT_LIFT_JOBS", "LIFT_JOBS"):
+        for key in ("XC2_AGENT_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL", "NXRT_BUILD_JOBS", "NXRT_LIFT_JOBS", "LIFT_JOBS",
+                    "NXRT_NATIVE_CPU_VARIANT"):
             if extra_env and key in extra_env and extra_env[key] is None:
                 env.pop(key, None)
         env = {key: value for key, value in env.items() if value is not None}

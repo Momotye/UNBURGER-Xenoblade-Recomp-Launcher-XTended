@@ -47,6 +47,9 @@ public:
     virtual uint32_t write(const int16_t* pcm, uint32_t frames) = 0;
     // Frames queued but not yet played.
     virtual uint32_t queued_frames() = 0;
+    // Frames the device holds queued, including any internal reserve that queued_frames() hides from the guest. The periodic
+    // stats logger samples this value; sinks without a hidden reserve return queued_frames().
+    virtual uint32_t buffered_frames() { return queued_frames(); }
     // True when queued_frames() follows a real (or simulated) device clock that drains at the sample rate. The audio renderer then
     // paces itself by the queue level (it keeps about 40 ms queued) instead of by the host clock, so a device that runs a little fast
     // or slow never overflows or starves the queue. The null sink simulates the drain (see NullSink) but does not advertise a clock;

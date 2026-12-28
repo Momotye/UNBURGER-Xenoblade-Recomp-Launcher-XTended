@@ -373,28 +373,29 @@ std::vector<Ref<Texture>> texture_registry_collect(bool (*pred)(const Texture& t
 }
 
 std::atomic<uint64_t> g_tex_scan_epoch{1};
+std::atomic<uint64_t> g_tex_prep_epoch{1};
 std::atomic<bool> g_tex_prep_on{false};
 
 void textures_note_bound(TexturePool* tp, const uint64_t* handles, int count) {
     if (!tp || !handles || count <= 0 || !g_tex_prep_on.load(std::memory_order_relaxed) || !gpu::active()) return;
-    thread_local uint64_t t_epoch = 0;
-    thread_local uint64_t t_seen[2048];
-    const uint64_t ep = g_tex_scan_epoch.load(std::memory_order_relaxed);
-    if (ep != t_epoch) {
-        std::memset(t_seen, 0, sizeof t_seen);
-        t_epoch = ep;
-    }
+    struct Seen {
+        uint64_t key = 0;
+        uint64_t epoch = 0;
+    };
+    thread_local Seen t_seen[2048];
+    const uint64_t ep = g_tex_prep_epoch.load(std::memory_order_relaxed);
     std::shared_lock<std::shared_mutex> lk(tp->lock, std::defer_lock);
     for (int i = 0; i < count; ++i) {
         const uint64_t key = handles[i] * 0x9E3779B97F4A7C15ull ^ reinterpret_cast<uint64_t>(tp);
-        uint64_t& slot = t_seen[(key >> 53) & 2047];
-        if (slot == key) continue;                         // looked at since the last bump: nothing new can be waiting behind it
-        slot = key;
+        Seen& slot = t_seen[(key >> 53) & 2047];
+        if (slot.epoch == ep && slot.key == key) continue;   // looked at in this epoch: nothing new can be waiting behind it
+        slot.epoch = ep;
+        slot.key = key;
         if (!lk.owns_lock()) lk.lock();
         const uint32_t tid = handle_texture_id(handles[i]);
         if (static_cast<int>(tid) >= tp->count || tid >= tp->entries.size()) continue;
         const TexturePool::Entry& e = tp->entries[tid];
-        if (e.used && e.tex) gpu::texture_bound(e.tex.get());
+        if (e.used && e.tex && e.tex->cpu_dirty.load(std::memory_order_relaxed)) gpu::texture_bound(e.tex.get());
     }
 }
 

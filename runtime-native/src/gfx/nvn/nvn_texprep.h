@@ -26,8 +26,9 @@
 // a failed job) the next upload of the same content transcodes on the render thread as before.
 //
 // Settings: [nvn] tex_prep (default on), tex_prep_threads, tex_prep_mb (budget of finished results held at once), tex_prep_min_kb,
-// tex_prep_early_kb, tex_prep_verify (test aid: every used result is compared with a fresh preparation), tex_prep_log. Implementation:
-// nvn_texprep.cpp; tests: gfx_nvn_texgpu.texprep_background_upload.
+// tex_prep_early_kb, tex_prep_verify (test aid: every used result is compared with a fresh preparation), tex_prep_log, and
+// async_vk_image (worker threads create the image of sampled-only block-compressed textures; see nvn_gpu_texture.cpp).
+// Implementation: nvn_texprep.cpp; tests: gfx_nvn_texgpu.texprep_background_upload, texprep_async_image_create_adopt_and_rollback.
 #pragma once
 #include <vector>
 #include "nvn_core.h"
@@ -37,6 +38,8 @@
 namespace nxrt::nvn::be::texprep {
 
 bool enabled();
+// True when background preparation may handle this texture (block-compressed asset of the configured minimum size); any thread.
+bool texture_prep_candidate(const Texture* t);
 
 // Any thread. on_flushed: the CPU wrote the storage (called by gpu::mark_texture_cpu_dirty). on_bound: a handle of the texture was bound in a command list.
 void on_flushed(Texture* t);
@@ -54,6 +57,9 @@ bool peek_entry_format(Texture* t, VkFormat& entry);
 // hand it to Frame::adopt_staging. Without `staged` big results are not staged.
 // src_hash, when set: the content hash the result was checked against (the storage as the upload uses it).
 bool take(Texture* t, PreparedTexture& out, gfx::Buffer* staged = nullptr, uint64_t* src_hash = nullptr);
+// Render thread, while the image is made: moves out the background-created image of t when its descriptor matches `desc`
+// (same_image_desc: type, format, extent, levels, layers, samples, usage, flags and tiling). False: no image, or it does not match.
+bool take_image(Texture* t, const gfx::ImageDesc& desc, gfx::Image* out);
 // Render thread. wants_provisional: t may get a quick stand-in now (texprep is on, t is a job candidate, and no stand-in was made for its current
 // content). provisional_uploaded: a stand-in went into the image; the real data follows (a job is queued unless one exists). final_uploaded: real data went in.
 bool wants_provisional(Texture* t);

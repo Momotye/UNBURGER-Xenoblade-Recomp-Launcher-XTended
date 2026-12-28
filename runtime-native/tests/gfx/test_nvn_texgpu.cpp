@@ -1300,6 +1300,123 @@ NXTEST(texprep_background_upload) {
     teardown(r);
 }
 
+// A background job may create the image of a sampled-only block-compressed texture on its worker thread; the render thread
+// adopts it, the rollback switch keeps the image on the render thread, and an unused image is destroyed with its entry.
+NXTEST(texprep_async_image_create_adopt_and_rollback) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().bc) {
+        nxtest::skip("textureCompressionBC is not available on this GPU");
+        teardown(r);
+        return;
+    }
+    namespace tp = nxrt::nvn::be::texprep;
+    if (!tp::enabled()) {
+        nxtest::skip("background texture preparation is off");
+        teardown(r);
+        return;
+    }
+    config_set("nvn", "async_vk_image", "1");
+    const TextureBuilderInfo b = info(NVN_TEXTURE_TARGET_2D, 256, 256, 1, 5, NVN_FORMAT_BPTC_UNORM);
+    auto upload_and_compare = [&](Tex& x, const char* what) {
+        Texture* t = x.t.get();
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+        std::vector<uint8_t> got;
+        const bool read = read_back(*r.dev, t, x.L, got);
+        CHECK_MSG(read, what);
+        const long diff = read ? first_diff(got, x.lin) : 0;
+        CHECK_MSG(diff < 0, (std::string(what) + ": first differing byte " + std::to_string(diff)).c_str());
+    };
+    // 1. The worker creates the image and the render thread adopts it.
+    const uint64_t c0 = gpu::async_images_created(), t0 = gpu::async_images_taken();
+    Tex a;
+    CHECK(make_tex(a, b));
+    fill_random(a.lin, 41);
+    tile_into_storage(a);
+    gpu::texture_bound(a.t.get());
+    tp::wait_idle_for_test();
+    CHECK_EQ(gpu::async_images_created() - c0, 1ull);
+    upload_and_compare(a, "worker image adopted and uploaded");
+    CHECK_EQ(gpu::async_images_taken() - t0, 1ull);
+    // 2. The rollback switch keeps the image on the render thread.
+    config_set("nvn", "async_vk_image", "0");
+    const uint64_t c1 = gpu::async_images_created(), t1 = gpu::async_images_taken();
+    Tex btex;
+    CHECK(make_tex(btex, b));
+    fill_random(btex.lin, 42);
+    tile_into_storage(btex);
+    gpu::texture_bound(btex.t.get());
+    tp::wait_idle_for_test();
+    CHECK_EQ(gpu::async_images_created() - c1, 0ull);
+    upload_and_compare(btex, "rollback creates the image on the render thread");
+    CHECK_EQ(gpu::async_images_taken() - t1, 0ull);
+    config_set("nvn", "async_vk_image", "1");
+    // 3. Only sampled-only block-compressed textures qualify.
+    Tex probe;
+    CHECK(make_tex(probe, b));
+    gfx::Image bad;
+    CHECK(!gpu::async_image_create(probe.t.get(), VK_FORMAT_R8G8B8A8_UNORM, &bad));
+    CHECK(!bad);
+    probe.t->is_display = true;
+    CHECK(!gpu::async_image_create(probe.t.get(), VK_FORMAT_BC7_UNORM_BLOCK, &bad));
+    CHECK(!bad);
+    probe.t->is_display = false;
+    // 4. An image that is never adopted is destroyed when its prepared entry is consumed.
+    const uint64_t alloc_before = r.dev->memory_stats().allocations;
+    const uint64_t c2 = gpu::async_images_created();
+    Tex unused;
+    CHECK(make_tex(unused, b));
+    fill_random(unused.lin, 43);
+    tile_into_storage(unused);
+    gpu::texture_bound(unused.t.get());
+    tp::wait_idle_for_test();
+    CHECK_EQ(gpu::async_images_created() - c2, 1ull);
+    CHECK(r.dev->memory_stats().allocations > alloc_before);
+    nxrt::nvn::be::PreparedTexture discarded;
+    CHECK(tp::take(unused.t.get(), discarded));
+    CHECK_EQ(r.dev->memory_stats().allocations, alloc_before);
+    teardown(r);
+}
+
+// Command-list texture binding notes only CPU-dirty textures to background preparation. A clean bound texture must not
+// receive a prep notification (no kWanted flag), while a dirty one still does.
+NXTEST(texprep_note_bound_skips_clean_textures) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    namespace tp = nxrt::nvn::be::texprep;
+    if (!tp::enabled()) {
+        teardown(r);
+        nxtest::skip("background texture preparation is off");
+        return;
+    }
+    be::TexturePool pool;
+    pool.count = 2;
+    pool.entries.resize(2);
+    Ref<Texture> clean(new Texture()), dirty(new Texture());
+    clean->cpu_dirty.store(false);
+    dirty->cpu_dirty.store(true);
+    clean->prep_flags.store(0);
+    dirty->prep_flags.store(0);
+    pool.entries[0].used = true;
+    pool.entries[0].tex = Ref<Texture>::share(clean.get());
+    pool.entries[1].used = true;
+    pool.entries[1].tex = Ref<Texture>::share(dirty.get());
+    const uint64_t handles[2] = {be::make_texture_handle(0, 0), be::make_texture_handle(1, 0)};
+    be::textures_note_bound(&pool, handles, 2);
+    CHECK_EQ(clean->prep_flags.load() & 4u, 0u);
+    CHECK((dirty->prep_flags.load() & 4u) != 0u);
+    be::textures_note_bound(&pool, handles, 2);
+    CHECK_EQ(clean->prep_flags.load() & 4u, 0u);
+    tp::wait_idle_for_test();
+    teardown(r);
+}
+
 // ---- sparse texture helpers used by the background preparation (nvn_texture_registry.cpp) ----------------------------------------------
 // gather copies the mapped tiles (unmapped bytes are zero), direct hands out a pointer when the range is one piece of one physical pool, and
 // the hash follows both the bytes and where they sit.

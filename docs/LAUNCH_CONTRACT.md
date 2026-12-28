@@ -217,8 +217,8 @@ a non-PE file are refused.
   `game/dlc-301` or raw add-on folder is accepted only when it contains a direct `<16-hex>/romfs`
   add-on and is not the Switch 2 upgrade pack. The other titles use their shared title helpers.
 - The shared native base environment is inserted for keys not already set; the Xenoblade 2
-  display-version and supported-language keys are omitted for the other titles so their own runtime
-  profiles remain in force.
+  display-version, supported-language and quad-subdivision (`NXRT_NVN_QUAD_SPLIT`) keys are
+  omitted for the other titles so their own runtime profiles remain in force.
 - `launch.env` is read when the caller supplies no map, then explicit request overrides are
   applied. Proton, Wine, UMU and `STEAM_COMPAT_*` variables, `LD_LIBRARY_PATH`, `LD_PRELOAD`,
   `LD_AUDIT` and `XC2_SHADER_HARNESS` are removed from the plan environment; the inherited

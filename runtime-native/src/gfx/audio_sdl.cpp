@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "nxrt/audio_sdl_opts.h"
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/log.h"
@@ -138,11 +140,19 @@ public:
         rate_ = sample_rate;
         channels_ = channels;
         started_ = false;
-        SDL_SetAudioStreamGain(stream_, effective_volume());
+        const int64_t preroll_ms = sdl_preroll_ms_clamped(config_get_int("audio", "sdl_preroll_ms", kSdlPrerollDefaultMs));
+        const int64_t headroom_ms = sdl_headroom_ms_clamped(config_get_int("audio", "sdl_headroom_ms", kSdlHeadroomDefaultMs));
+        preroll_frames_ = sdl_frames_for_ms(sample_rate, preroll_ms);
+        headroom_frames_ = sdl_frames_for_ms(sample_rate, headroom_ms);
+        last_gain_ = effective_volume();
+        last_gain_valid_ = true;
+        SDL_SetAudioStreamGain(stream_, last_gain_);
+        queue_preroll_locked();
         SDL_ResumeAudioStreamDevice(stream_);
         const char* driver = SDL_GetCurrentAudioDriver();
-        NXLOG_I(kTag, "SDL3 audio open: driver %s, device \"%s\", %u Hz, %u ch", driver ? driver : "?", device_name.c_str(), sample_rate,
-                channels);
+        NXLOG_I(kTag, "SDL3 audio open: driver %s, device \"%s\", %u Hz, %u ch, headroom %.1f ms, preroll %.1f ms", driver ? driver : "?",
+                device_name.c_str(), sample_rate, channels, static_cast<double>(headroom_frames_) * 1000.0 / sample_rate,
+                static_cast<double>(preroll_frames_) * 1000.0 / sample_rate);
         return true;
     }
 
@@ -156,16 +166,25 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (!stream_ || !channels_) return 0;
         frames_written_.fetch_add(frames, std::memory_order_relaxed);
-        SDL_SetAudioStreamGain(stream_, effective_volume());
-        const uint32_t q_before = queued_frames_locked();
-        if (started_ && q_before == 0) underruns_.fetch_add(1, std::memory_order_relaxed);
-        // Cap host queue at ~250 ms so latency never runs away if guest submits bursts.
+        const float gain = effective_volume();
+        if (!last_gain_valid_ || sdl_gain_changed(gain, last_gain_)) {
+            SDL_SetAudioStreamGain(stream_, gain);
+            last_gain_ = gain;
+            last_gain_valid_ = true;
+        }
+        uint32_t raw_before = raw_queued_locked();
+        if (started_ && raw_before == 0) {
+            underruns_.fetch_add(1, std::memory_order_relaxed);
+            queue_preroll_locked();
+            raw_before = raw_queued_locked();
+        }
+        // Cap the raw host queue at ~250 ms so latency never runs away if guest submits bursts.
         const uint32_t max_q = std::max<uint32_t>(rate_ / 4, 4096u);
-        if (q_before >= max_q) {
+        if (raw_before >= max_q) {
             frames_dropped_.fetch_add(frames, std::memory_order_relaxed);
             return 0;
         }
-        const uint32_t take = std::min(frames, max_q - q_before);
+        const uint32_t take = std::min(frames, max_q - raw_before);
         const int bytes = static_cast<int>(take * channels_ * sizeof(int16_t));
         if (!SDL_PutAudioStreamData(stream_, pcm, bytes)) {
             frames_dropped_.fetch_add(frames, std::memory_order_relaxed);
@@ -174,14 +193,19 @@ public:
         started_ = true;
         frames_accepted_.fetch_add(take, std::memory_order_relaxed);
         if (take < frames) frames_dropped_.fetch_add(frames - take, std::memory_order_relaxed);
-        const uint32_t q_after = q_before + take;
-        update_bounds(q_after);
+        const uint32_t raw_after = raw_before + take;
+        update_bounds(raw_after);
         return take;
     }
 
     uint32_t queued_frames() override {
         std::lock_guard<std::mutex> lk(mu_);
-        return queued_frames_locked();
+        return sdl_guest_queued_frames(raw_queued_locked(), headroom_frames_);
+    }
+
+    uint32_t buffered_frames() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return raw_queued_locked();
     }
 
     bool has_device_clock() const override { return true; }
@@ -207,9 +231,24 @@ private:
             stream_ = nullptr;
         }
         started_ = false;
+        last_gain_valid_ = false;
+        preroll_frames_ = 0;
+        headroom_frames_ = 0;
     }
 
-    uint32_t queued_frames_locked() const {
+    void queue_preroll_locked() {
+        if (!stream_ || !channels_) return;
+        const uint32_t target = sdl_initial_silence_frames(headroom_frames_, preroll_frames_);
+        const uint32_t raw = raw_queued_locked();
+        if (raw >= target) return;
+        const uint32_t add = target - raw;
+        const size_t samples = static_cast<size_t>(add) * channels_;
+        const std::vector<int16_t> silence(samples, 0);
+        const int bytes = static_cast<int>(samples * sizeof(int16_t));
+        if (bytes > 0 && SDL_PutAudioStreamData(stream_, silence.data(), bytes)) update_bounds(raw_queued_locked());
+    }
+
+    uint32_t raw_queued_locked() const {
         if (!stream_ || !channels_) return 0;
         const int bytes = SDL_GetAudioStreamQueued(stream_);
         if (bytes <= 0) return 0;
@@ -227,7 +266,11 @@ private:
     SDL_AudioStream* stream_ = nullptr;
     uint32_t rate_ = 0;
     uint32_t channels_ = 0;
+    uint32_t preroll_frames_ = 0;
+    uint32_t headroom_frames_ = 0;
     bool started_ = false;
+    float last_gain_ = 0.0f;
+    bool last_gain_valid_ = false;
     std::atomic<uint64_t> frames_written_{0};
     std::atomic<uint64_t> frames_accepted_{0};
     std::atomic<uint64_t> frames_dropped_{0};

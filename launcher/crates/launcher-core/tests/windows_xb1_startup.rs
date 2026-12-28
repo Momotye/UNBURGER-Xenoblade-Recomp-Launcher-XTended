@@ -2,10 +2,10 @@
 //! Windows XB1 startup contract: each title keeps its own control-data facts.
 //!
 //! The shared native Windows base environment is the measured Xenoblade 2 retail set. Its
-//! title-profile entries (`NXRT_TITLE_DISPLAY_VERSION` and `NXRT_TITLE_SUPPORTED_LANGUAGES`)
-//! must not replace another title's own facts. Xenoblade 1 Definitive Edition enforces display
-//! version `2.0.0`: the add-on's `dlcver.bin` carries `2.0.0`, and the game raises
-//! `ShowUnacceptableAddOnContentForUpgradeVersionError` (2162-0102, result `0xcca2`) when
+//! Xenoblade 2-only entries (`NXRT_TITLE_DISPLAY_VERSION`, `NXRT_TITLE_SUPPORTED_LANGUAGES` and
+//! `NXRT_NVN_QUAD_SPLIT`) must not be applied to another title. Xenoblade 1 Definitive Edition
+//! enforces display version `2.0.0`: the add-on's `dlcver.bin` carries `2.0.0`, and the game
+//! raises `ShowUnacceptableAddOnContentForUpgradeVersionError` (2162-0102, result `0xcca2`) when
 //! `GetDisplayVersion` disagrees.
 
 use std::collections::BTreeMap;
@@ -258,6 +258,10 @@ fn windows_xb1_plan_leaves_display_version_to_the_title_profile() {
         !env.contains_key("NXRT_TITLE_SUPPORTED_LANGUAGES"),
         "the Windows XB1 plan must not override the title language mask"
     );
+    assert!(
+        !env.contains_key("NXRT_NVN_QUAD_SPLIT"),
+        "the Windows XB1 plan must not apply the XC2 quad subdivision"
+    );
     // The shared measured base switches remain present.
     assert_eq!(
         env.get("NXRT_PROCESS_SYSTEM_RESOURCE_SIZE")
@@ -293,6 +297,11 @@ fn windows_plans_keep_xc2_title_facts_on_xc2_only() {
         .env
         .get("NXRT_TITLE_SUPPORTED_LANGUAGES")
         .is_some_and(|value| value.contains("BritishEnglish")));
+    assert_eq!(
+        plan.env.get("NXRT_NVN_QUAD_SPLIT").map(String::as_str),
+        Some("16"),
+        "XC2 keeps the quad subdivision default"
+    );
     let _ = fs::remove_dir_all(root);
 
     for game in [GameKind::Xc3, GameKind::Xc1, GameKind::Xcx] {
@@ -313,6 +322,10 @@ fn windows_plans_keep_xc2_title_facts_on_xc2_only() {
             !plan.env.contains_key("NXRT_TITLE_SUPPORTED_LANGUAGES"),
             "{game} must not inherit XC2's language mask"
         );
+        assert!(
+            !plan.env.contains_key("NXRT_NVN_QUAD_SPLIT"),
+            "{game} must not inherit XC2's quad subdivision"
+        );
         assert_eq!(
             plan.env
                 .get("NXRT_PROCESS_SYSTEM_RESOURCE_SIZE")
@@ -329,7 +342,7 @@ fn windows_xb1_explicit_launch_env_still_wins() {
     let root = temp_dir("xb1-launch-env");
     fs::write(
         root.join("launch.env"),
-        b"NXRT_TITLE_DISPLAY_VERSION=2.0.0\n",
+        b"NXRT_TITLE_DISPLAY_VERSION=2.0.0\nNXRT_NVN_QUAD_SPLIT=8\n",
     )
     .unwrap();
     let plan = plan_for(
@@ -345,6 +358,11 @@ fn windows_xb1_explicit_launch_env_still_wins() {
             .get("NXRT_TITLE_DISPLAY_VERSION")
             .map(String::as_str),
         Some("2.0.0")
+    );
+    assert_eq!(
+        plan.env.get("NXRT_NVN_QUAD_SPLIT").map(String::as_str),
+        Some("8"),
+        "an explicit launch.env value still overrides the XC2-only default filter"
     );
     let _ = fs::remove_dir_all(root);
 }

@@ -84,9 +84,15 @@ pub const WINDOWS_STUB_REL: &str = "work/native-windows/stub";
 pub const WINDOWS_SITES_REL: &str = "app/xc2/sites";
 /// The lift driver embedded in the launcher and written into the managed payload.
 pub const WINDOWS_LIFT_DRIVER_REL: &str = "app/tools/windows_lift.py";
-/// CPU baseline for generated code and the boot stub. It is the same baseline the native Linux
-/// build uses, so a machine that runs one target can run the other.
+/// CPU baseline for generated code and the boot stub, for processors without FMA3. It is the same
+/// baseline the native Linux build uses.
 pub const WINDOWS_CPU_VARIANT: &str = "x86_64+cx16";
+/// The variant for processors with FMA3 (Haswell, Piledriver and later). Arm fused multiply-adds
+/// then compile to one instruction instead of a software routine, and the packed vector forms in
+/// `recomp/include/nxrecomp/neon.h` cover them. The results are the same bits.
+pub const WINDOWS_CPU_VARIANT_FMA: &str = "x86_64+cx16+fma";
+/// Every known Windows generated-code CPU variant.
+pub const WINDOWS_CPU_VARIANTS: [&str; 2] = [WINDOWS_CPU_VARIANT, WINDOWS_CPU_VARIANT_FMA];
 /// The boot executable's stack reserve (8 MiB).
 pub const WINDOWS_BOOT_STACK: &str = "0x800000";
 /// The Windows SDK subsystem Zig is told to emit.
@@ -2285,11 +2291,67 @@ enum PlannedCompile {
     Build(BuildTask),
 }
 
+#[cfg(target_arch = "x86_64")]
+fn cpu_has_fma() -> bool {
+    std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("fma")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn cpu_has_fma() -> bool {
+    false
+}
+
+/// Resolve the generated-code variant from the two feature facts, for deterministic tests.
+pub fn resolve_windows_cpu_variant(avx: bool, fma: bool) -> &'static str {
+    if avx && fma {
+        WINDOWS_CPU_VARIANT_FMA
+    } else {
+        WINDOWS_CPU_VARIANT
+    }
+}
+
+/// The variant Setup compiles the generated code for: the best one this processor runs.
+pub fn windows_cpu_variant() -> &'static str {
+    if cpu_has_fma() {
+        WINDOWS_CPU_VARIANT_FMA
+    } else {
+        WINDOWS_CPU_VARIANT
+    }
+}
+
+/// Legacy markerless objects were compiled for the portable baseline only.
+fn legacy_adoption_allowed_for_cpu(cpu: &str) -> bool {
+    cpu == WINDOWS_CPU_VARIANT
+}
+
+/// Whether a recorded variant token is known and can run with the given feature facts.
+pub fn windows_cpu_variant_runs_with(recorded: &str, avx: bool, fma: bool) -> bool {
+    match recorded {
+        WINDOWS_CPU_VARIANT => true,
+        WINDOWS_CPU_VARIANT_FMA => avx && fma,
+        _ => false,
+    }
+}
+
+/// Whether a recorded variant token is known and can run on this processor. Unknown tokens never
+/// run; the baseline runs everywhere.
+pub fn windows_cpu_variant_runs_here(recorded: &str) -> bool {
+    match recorded {
+        WINDOWS_CPU_VARIANT => true,
+        WINDOWS_CPU_VARIANT_FMA => cpu_has_fma(),
+        _ => false,
+    }
+}
+
 fn compile_flags() -> Vec<String> {
+    compile_flags_for(windows_cpu_variant())
+}
+
+fn compile_flags_for(cpu: &str) -> Vec<String> {
     vec![
         "-target".into(),
         COMPILE_TARGET.into(),
-        format!("-mcpu={WINDOWS_CPU_VARIANT}"),
+        format!("-mcpu={cpu}"),
         "-std=c++20".into(),
         "-O1".into(),
         "-w".into(),
@@ -4162,14 +4224,17 @@ impl NativeWindowsSetup<'_> {
             .map_err(|error| format!("could not hash {}: {error}", stub.display()))?;
         let compiler = compiler_identity(&zig, &inputs.zig.version, &mut cache)?;
         let abi = abi_section(&runtime_root)?;
-        let legacy_adoption = legacy_adoption_eligible(
-            &self.paths.install_root,
-            self.game,
-            &lift,
-            &stub_sha,
-            &runtime.lib_sha256,
-            &abi,
-        );
+        // Objects from before the markers were compiled for the baseline.
+        let cpu = windows_cpu_variant();
+        let legacy_adoption = legacy_adoption_allowed_for_cpu(cpu)
+            && legacy_adoption_eligible(
+                &self.paths.install_root,
+                self.game,
+                &lift,
+                &stub_sha,
+                &runtime.lib_sha256,
+                &abi,
+            );
         let objects = self.compile_sources(
             &zig,
             &sources,
@@ -4189,7 +4254,7 @@ impl NativeWindowsSetup<'_> {
             schema: "native-windows-link-v2".into(),
             game: manifest_game(self.game).into(),
             target: COMPILE_TARGET.into(),
-            cpu: WINDOWS_CPU_VARIANT.into(),
+            cpu: cpu.into(),
             compiler: compiler.clone(),
             flags: flags.clone(),
             defines: defines.clone(),
@@ -4383,7 +4448,7 @@ impl NativeWindowsSetup<'_> {
             },
             link: link_hash.clone(),
             abi,
-            cpu: WINDOWS_CPU_VARIANT.into(),
+            cpu: cpu.into(),
             stub: stub_sha.clone(),
             closure: link_hash.clone(),
             runtime: RuntimeSection {
@@ -6905,7 +6970,7 @@ fn manifest_artifact_verified(
     game: GameKind,
     manifest: &WindowsInstallManifest,
 ) -> bool {
-    if manifest.game != manifest_game(game) {
+    if manifest.game != manifest_game(game) || !windows_cpu_variant_runs_here(&manifest.cpu) {
         return false;
     }
     let expected_path = format!("{}.exe", game.profile().executable);
@@ -7146,8 +7211,8 @@ fn legacy_link_hash_v1(
 }
 
 /// Compile defines used by the native-windows-link-v1 era. The v1 digest did not record flags or
-/// defines; markerless objects from such a link can only be adopted while the current compile
-/// policy still matches the policy that produced them.
+/// defines; markerless objects from such a link are adopted only while the current compile define
+/// set still matches the v1 define set, and the current policy disables that adoption.
 const LEGACY_V1_COMPILE_DEFINES: [&str; 1] = ["-DNX_INLINE_INDIRECT"];
 
 fn legacy_adoption_eligible(
@@ -7175,7 +7240,7 @@ fn legacy_adoption_eligible(
     let Ok(manifest) = WindowsInstallManifest::parse(&bytes) else {
         return false;
     };
-    if manifest.game != manifest_game(game) {
+    if manifest.game != manifest_game(game) || manifest.cpu != WINDOWS_CPU_VARIANT {
         return false;
     }
     if !manifest.stub.eq_ignore_ascii_case(stub_sha)
@@ -7615,7 +7680,7 @@ pub fn link_current(install_root: &Path, game: GameKind) -> bool {
     else {
         return false;
     };
-    if manifest.game != manifest_game(game) {
+    if manifest.game != manifest_game(game) || !windows_cpu_variant_runs_here(&manifest.cpu) {
         return false;
     }
     let Ok(exefs) = crate::setup::exefs_input::resolve_with(install_root, game.profile().modules)
@@ -8034,7 +8099,7 @@ mod tests {
     #[test]
     fn compile_flags_preserve_the_windows_identity_and_record_linux_differences() {
         assert_eq!(
-            compile_flags()
+            compile_flags_for(WINDOWS_CPU_VARIANT)
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
@@ -8053,6 +8118,61 @@ mod tests {
                 "-fno-threadsafe-statics",
             ]
         );
+        // Only the CPU variant depends on the machine, and it is part of the object identity.
+        let fma = compile_flags_for(WINDOWS_CPU_VARIANT_FMA);
+        assert_eq!(fma[2], "-mcpu=x86_64+cx16+fma");
+        assert_eq!(fma[3..], compile_flags_for(WINDOWS_CPU_VARIANT)[3..]);
+        assert_eq!(fma[..2], compile_flags_for(WINDOWS_CPU_VARIANT)[..2]);
+        assert!(
+            compile_flags() == fma || compile_flags() == compile_flags_for(WINDOWS_CPU_VARIANT)
+        );
+        assert!(windows_cpu_variant_runs_here(windows_cpu_variant()));
+        assert!(windows_cpu_variant_runs_here(WINDOWS_CPU_VARIANT));
+        assert!(!windows_cpu_variant_runs_here("x86_64+unknown"));
+        assert_eq!(
+            windows_cpu_variant_runs_here(WINDOWS_CPU_VARIANT_FMA),
+            cpu_has_fma()
+        );
+        assert_eq!(
+            resolve_windows_cpu_variant(true, true),
+            WINDOWS_CPU_VARIANT_FMA
+        );
+        assert_eq!(
+            resolve_windows_cpu_variant(true, false),
+            WINDOWS_CPU_VARIANT
+        );
+        assert_eq!(
+            resolve_windows_cpu_variant(false, true),
+            WINDOWS_CPU_VARIANT
+        );
+        assert_eq!(
+            resolve_windows_cpu_variant(false, false),
+            WINDOWS_CPU_VARIANT
+        );
+        assert!(legacy_adoption_allowed_for_cpu(WINDOWS_CPU_VARIANT));
+        assert!(!legacy_adoption_allowed_for_cpu(WINDOWS_CPU_VARIANT_FMA));
+        assert!(!legacy_adoption_allowed_for_cpu("x86_64+unknown"));
+        assert!(windows_cpu_variant_runs_with(
+            WINDOWS_CPU_VARIANT,
+            false,
+            false
+        ));
+        assert!(!windows_cpu_variant_runs_with(
+            WINDOWS_CPU_VARIANT_FMA,
+            true,
+            false
+        ));
+        assert!(!windows_cpu_variant_runs_with(
+            WINDOWS_CPU_VARIANT_FMA,
+            false,
+            true
+        ));
+        assert!(windows_cpu_variant_runs_with(
+            WINDOWS_CPU_VARIANT_FMA,
+            true,
+            true
+        ));
+        assert!(!windows_cpu_variant_runs_with("x86_64+unknown", true, true));
         assert!(compile_defines().is_empty());
         // Windows uses the exported call_indirect path like the Linux native builds, so
         // -DNX_INLINE_INDIRECT is absent from the lifted compile command. Linux also passes
@@ -10846,7 +10966,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n",
                 executable_size: 100,
                 target: COMPILE_TARGET.into(),
             },
-            flags: compile_flags(),
+            flags: compile_flags_for(WINDOWS_CPU_VARIANT),
             defines: compile_defines(),
             include_roots: vec!["/recomp".into(), "/nxrt".into()],
             objects: vec![LinkObjectIdentity {
@@ -10875,6 +10995,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n",
             assert_ne!(link_hash_v2(&copy), base);
         };
         mutate(&|value| value.compiler.executable_sha256 = "b".repeat(64));
+        mutate(&|value| value.cpu = WINDOWS_CPU_VARIANT_FMA.into());
         mutate(&|value| value.flags.push("-O2".into()));
         mutate(&|value| value.defines.push("-DNX_OTHER".into()));
         let mut old_policy = input.clone();
@@ -12044,6 +12165,33 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n",
             .capability(&layout.launch_target());
         assert!(!capability.available);
         assert!(capability.reason.unwrap().contains("lift"));
+    }
+
+    #[test]
+    fn link_current_and_native_ready_reject_an_unknown_cpu_variant() {
+        let root = temp("cpu-variant");
+        let fixture = link_fixture(&root);
+        let runner = LinkRunner::new(LinkRunnerMode::Success);
+        let engine = link_engine(&runner, &fixture, 2);
+        let cancel = CancelToken::new();
+        engine.link(&cancel, &mut Vec::new()).unwrap();
+        assert!(link_current(&fixture.install, GameKind::Xc2));
+        assert!(crate::platform::native_windows::native_ready(
+            &fixture.install,
+            GameKind::Xc2
+        ));
+        let native_path = fixture
+            .install
+            .join("build/native-windows/install-manifest.json");
+        let original = fs::read(&native_path).unwrap();
+        let mut manifest: Value = serde_json::from_slice(&original).unwrap();
+        manifest["cpu"] = Value::String("x86_64+unknown".into());
+        fs::write(&native_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(!link_current(&fixture.install, GameKind::Xc2));
+        assert!(!crate::platform::native_windows::native_ready(
+            &fixture.install,
+            GameKind::Xc2
+        ));
     }
 
     #[test]

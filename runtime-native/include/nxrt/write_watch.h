@@ -86,6 +86,18 @@ void release_written(Region* r, uint64_t page);
 // not query.
 void capture_stats(uint64_t* forgot_pages, uint64_t* poll_fail);
 
+// ---- host reservations of MapPhysicalMemory blocks (svc_memory.cpp) --------------------------------------------------------------
+// svc_memory.cpp registers each host reservation created by block mapping (at most 4 MiB) so a GetWriteWatch query stays inside one
+// reservation: Windows refuses a range that crosses two. While any reservation is registered, poll_write_watch and capture_poll split
+// coalesced query spans at these boundaries. With no reservation registered (the per-granule default on Linux, or block mapping off),
+// spans are not split.
+void note_vamm_reservation(uint64_t base, uint64_t size);
+void drop_vamm_reservation(uint64_t base);
+bool vamm_reservations_present();
+// Fills base and size for the registered reservation containing addr and returns true; false when none is
+// registered. Any thread.
+bool vamm_reservation_at(uint64_t addr, uint64_t* base, uint64_t* size);
+
 // Any thread: the operating system is about to write [p, p + n) (a file read into guest memory): armed pages in the range become writable
 // and count as written. Cheap when no region exists.
 void before_os_write(const void* p, uint64_t n);

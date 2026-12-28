@@ -8,6 +8,8 @@
 #include "nxrt/win_compat.h"
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <bit>
 
 #include <cstddef>
@@ -31,6 +33,16 @@
 #include "nxrt/module.h"
 #include "nxrt/services.h"
 #include "nxrt/svc.h"
+
+// The reservation counters and failure injection are compiled only into the test object copy
+// (NXRT_MEMORY_TEST_HOOKS); the production object has neither.
+#if defined(NXRT_MEMORY_TEST_HOOKS) && NXRT_MEMORY_TEST_HOOKS
+#define NXRT_MEMORY_TEST_SEAM 1
+#define NXRT_PHYS_STAT(expr) (expr)
+#else
+#define NXRT_MEMORY_TEST_SEAM 0
+#define NXRT_PHYS_STAT(expr) ((void)0)
+#endif
 
 namespace nxrt {
 namespace {
@@ -736,25 +748,18 @@ void unmap_transfer_memory(::Ctx* c) {
 // Page granular, as on the console (mesosphere KPageTable::MapPhysicalMemory / UnmapPhysicalMemory): map backs only the pages of the
 // range that are not mapped yet (a fully mapped range succeeds), unmap releases only the mapped pages; every other page of the range must
 // be free. nn::os's virtual address memory manager (VAMM) depends on it: it maps and unmaps sub-ranges of the regions it reserved.
-// Host side: one reservation per 64 KiB granule, its mapped pages in a 16-bit mask; pages are committed and decommitted individually
-// (fresh pages read as zero, like the kernel's cleared pages) and the granule is released when its last page goes.
+// Host side: one reservation per 64 KiB granule, or with [memory] phys_blocks one reservation per block of up to 4 MiB; its mapped
+// pages are tracked in a 16-bit mask per granule. Pages are committed and decommitted individually (fresh pages read as zero, like the
+// kernel's cleared pages); a reservation goes back to the host when its last mapped granule is unmapped.
 std::map<uint64_t, uint16_t> g_phys;   // granule base -> mask of the physical pages mapped in it (bit n = page n of the granule)
-// The pages set in g_phys, kept up to date by map and unmap. The limit check used to add them up over the whole map on every call: with
-// XC2 NS2's ~2.5 GiB of mesh pools that is ~40k granules, ~1 ms per call, and the game maps a new pool in ~70 calls on its main thread
-// (a ~70 ms frame mid-game, 2026-11-20).
-uint64_t g_phys_pages = 0;
+constexpr uint64_t kPhysBlock = 4ull << 20;
 
-// The physical pages this process may map: the system resource size (GetInfo 16, [process] system_resource_size). VAMM maps its
-// address region granule by granule and keeps asking until MapPhysicalMemory refuses, which is what a console does once the pool
-// is used up; without this bound the retail 3.0.1 build mapped ~49 GB of "physical" pages for the 0xF00000000 address region it
-// asked for.
-uint64_t physical_limit() {
-    // The pool the pages come from is the application's own (GetInfo TotalMemorySize), not the system resource: the system
-    // resource size only switches VAMM on (nxnative's XC2 NS2 profile: sys_resource 0x6000000 = the 96 MB the NPDM declares,
-    // app_pool 0x240000000 = 9 GiB, mem_map_limit on = "the map stops at the pool"). Bounding by the system resource made a
-    // 1.6 GB mapping fail and the game abort in ThreadManagerImplByHorizon::GetThreadAvailableCoreMask.
-    return svc_total_memory();
-}
+struct PhysBlock {
+    uint64_t bytes = 0;
+    uint64_t granules = 0;   // g_phys entries in this host reservation
+};
+std::map<uint64_t, PhysBlock> g_phys_blocks;   // block base -> reservation and live granule count
+
 constexpr uint64_t kGranule = mem::kAllocGranularity;
 constexpr uint64_t kGranulePages = kGranule / mem::kPage;
 static_assert(kGranulePages == 16, "the page mask of a granule is 16 bits");
@@ -769,6 +774,186 @@ bool granule_free(uint64_t g) {   // nothing of the host's (or another window's)
     MEMORY_BASIC_INFORMATION mi{};
     if (!VirtualQuery(reinterpret_cast<void*>(g), &mi, sizeof mi)) return false;
     return mi.State == MEM_FREE && reinterpret_cast<uint64_t>(mi.BaseAddress) + mi.RegionSize >= g + kGranule;
+}
+
+// The pages set in g_phys, kept up to date by map and unmap, so the memory limit check reads one
+// counter instead of summing the whole map on every call.
+uint64_t g_phys_pages = 0;
+
+bool phys_blocks_enabled() {
+#ifdef _WIN32
+    static const bool enabled = config_get_bool("memory", "phys_blocks", true);
+#else
+    static const bool enabled = config_get_bool("memory", "phys_blocks", false);
+#endif
+    return enabled;
+}
+
+bool reserve_vamm_write_watch() {
+#ifdef _WIN32
+    static const bool reserve = config_get_bool("memory", "vamm_write_watch", true);
+#else
+    static const bool reserve = config_get_bool("memory", "vamm_write_watch", nxrt_ww_fast());
+#endif
+    return reserve;
+}
+
+std::map<uint64_t, PhysBlock>::iterator phys_block(uint64_t g) {
+    auto it = g_phys_blocks.upper_bound(g);
+    if (it == g_phys_blocks.begin()) return g_phys_blocks.end();
+    --it;
+    return g >= it->first && g < it->first + it->second.bytes ? it : g_phys_blocks.end();
+}
+
+bool reserve_phys_block(uint64_t base, uint64_t bytes, DWORD type) {
+    void* const at = reinterpret_cast<void*>(base);
+    void* const p = VirtualAlloc(at, static_cast<SIZE_T>(bytes), type, PAGE_READWRITE);
+    if (p == at) return true;
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+    return false;
+}
+
+#if NXRT_MEMORY_TEST_SEAM
+struct PhysStats {
+    uint64_t reservations_allocated = 0;
+    uint64_t reservations_released = 0;
+    uint64_t deferred_releases = 0;
+    uint64_t block_reservations = 0;
+    uint64_t single_reservations = 0;
+    uint64_t block_fallbacks = 0;
+    uint64_t decommits = 0;
+    uint64_t rollbacks = 0;
+};
+PhysStats g_phys_stats;   // guarded by g_mu (reset by svc_memory_reset_for_tests)
+
+constexpr uint64_t kNoInjectedFailure = ~uint64_t{0};
+std::atomic<bool> g_test_fail_block_reserve{false};
+std::atomic<uint64_t> g_test_commit_fail_after{kNoInjectedFailure};
+
+bool consume_test_block_reserve_failure() {
+    return g_test_fail_block_reserve.exchange(false, std::memory_order_relaxed);
+}
+
+bool test_commit_should_fail() {
+    uint64_t after = g_test_commit_fail_after.load(std::memory_order_relaxed);
+    if (after == kNoInjectedFailure) return false;
+    if (after == 0) {
+        g_test_commit_fail_after.store(kNoInjectedFailure, std::memory_order_relaxed);
+        return true;
+    }
+    g_test_commit_fail_after.store(after - 1, std::memory_order_relaxed);
+    return false;
+}
+#endif
+
+struct GranuleChange {
+    uint64_t g = 0;
+    uint16_t old_mask = 0;
+    uint16_t done_mask = 0;
+    bool entry_added = false;
+    bool reserved_here = false;   // per-granule path: the reservation was created by this call
+};
+
+template <class F>
+void for_each_page_run(uint64_t g, uint16_t mask, F&& f) {
+    for (uint64_t i = 0; i < kGranulePages;) {
+        if (!((mask >> i) & 1u)) { ++i; continue; }
+        uint64_t n = 1;
+        while (i + n < kGranulePages && ((mask >> (i + n)) & 1u)) ++n;
+        f(g + i * mem::kPage, n);
+        i += n;
+    }
+}
+
+void rollback_map_changes(std::vector<GranuleChange>& changes, std::vector<uint64_t>& new_blocks, bool blocks) {
+    for (auto rit = changes.rbegin(); rit != changes.rend(); ++rit) {
+        const GranuleChange& ch = *rit;
+        for_each_page_run(ch.g, ch.done_mask, [](uint64_t a, uint64_t n) {
+            const uint64_t bytes = n * mem::kPage;
+            if (!VirtualFree(reinterpret_cast<void*>(a), static_cast<SIZE_T>(bytes), MEM_DECOMMIT))
+                NXLOG_E(kTag, "MapPhysicalMemory rollback: decommitting %llx failed, error %lu", U(a),
+                        static_cast<unsigned long>(GetLastError()));
+            mem::vm_set(a, bytes, mem::kMemFree, 0);
+            mem::ww::forget(a, bytes, false);
+        });
+        g_phys_pages -= static_cast<uint64_t>(std::popcount(ch.done_mask));
+        auto it = g_phys.find(ch.g);
+        if (ch.entry_added) {
+            if (blocks) {
+                auto b = phys_block(ch.g);
+                if (b != g_phys_blocks.end() && b->second.granules) --b->second.granules;
+            }
+            if (it != g_phys.end()) g_phys.erase(it);
+            if (ch.reserved_here && !blocks) {
+                if (!VirtualFree(reinterpret_cast<void*>(ch.g), 0, MEM_RELEASE))
+                    NXLOG_E(kTag, "MapPhysicalMemory rollback: releasing %llx failed, error %lu", U(ch.g),
+                            static_cast<unsigned long>(GetLastError()));
+                NXRT_PHYS_STAT(++g_phys_stats.reservations_released);
+            }
+        } else if (it != g_phys.end()) {
+            it->second = ch.old_mask;
+        }
+    }
+    for (auto it = new_blocks.rbegin(); it != new_blocks.rend(); ++it) {
+        auto b = g_phys_blocks.find(*it);
+        if (b == g_phys_blocks.end()) continue;
+        const uint64_t base = b->first;
+        g_phys_blocks.erase(b);
+        mem::ww::drop_vamm_reservation(base);
+        if (!VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE))
+            NXLOG_E(kTag, "MapPhysicalMemory rollback: releasing block %llx failed, error %lu", U(base),
+                    static_cast<unsigned long>(GetLastError()));
+        NXRT_PHYS_STAT(++g_phys_stats.reservations_released);
+    }
+    new_blocks.clear();
+    changes.clear();
+    NXRT_PHYS_STAT(++g_phys_stats.rollbacks);
+}
+
+bool reserve_phys_blocks(uint64_t addr, uint64_t end, DWORD type, std::vector<uint64_t>& added) {
+    for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
+        const uint16_t want = page_bits(g, addr, end);
+        auto it = g_phys.find(g);
+        const uint16_t old = it == g_phys.end() ? 0 : it->second;
+        if (!(want & ~old)) continue;
+        if (it != g_phys.end()) continue;
+        if (phys_block(g) != g_phys_blocks.end()) continue;
+        const uint64_t limit = std::min((end + kGranule - 1) & ~(kGranule - 1), (g & ~(kPhysBlock - 1)) + kPhysBlock);
+        uint64_t e = g + kGranule;
+        while (e < limit && !g_phys.count(e) && phys_block(e) == g_phys_blocks.end()) e += kGranule;
+#if NXRT_MEMORY_TEST_SEAM
+        const bool blocked = consume_test_block_reserve_failure();
+        bool ok = !blocked && reserve_phys_block(g, e - g, type);
+#else
+        bool ok = reserve_phys_block(g, e - g, type);
+#endif
+        uint64_t bytes = e - g;
+        if (!ok) {
+            ok = reserve_phys_block(g, kGranule, type);
+            if (ok && e - g > kGranule) NXRT_PHYS_STAT(++g_phys_stats.block_fallbacks);
+            bytes = kGranule;
+        }
+        if (!ok) return false;
+        NXRT_PHYS_STAT(++g_phys_stats.reservations_allocated);
+        if (bytes > kGranule) NXRT_PHYS_STAT(++g_phys_stats.block_reservations);
+        else NXRT_PHYS_STAT(++g_phys_stats.single_reservations);
+        g_phys_blocks[g] = PhysBlock{bytes, 0};
+        mem::ww::note_vamm_reservation(g, bytes);
+        added.push_back(g);
+    }
+    return true;
+}
+
+// The physical pages this process may map: the system resource size (GetInfo 16, [process] system_resource_size). VAMM maps its
+// address region granule by granule and keeps asking until MapPhysicalMemory refuses, which is what a console does once the pool
+// is used up; without this bound the retail 3.0.1 build mapped ~49 GB of "physical" pages for the 0xF00000000 address region it
+// asked for.
+uint64_t physical_limit() {
+    // The pool the pages come from is the application's own (GetInfo TotalMemorySize), not the system resource: the system
+    // resource size only switches VAMM on (nxnative's XC2 NS2 profile: sys_resource 0x6000000 = the 96 MB the NPDM declares,
+    // app_pool 0x240000000 = 9 GiB, mem_map_limit on = "the map stops at the pool"). Bounding by the system resource made a
+    // 1.6 GB mapping fail and the game abort in ThreadManagerImplByHorizon::GetThreadAvailableCoreMask.
+    return svc_total_memory();
 }
 GaugeHook gauge_physical_bytes("mem.physical_bytes", [] {   // MapPhysicalMemory pages mapped now
     std::lock_guard lk(g_mu);
@@ -786,19 +971,21 @@ void map_physical_memory(::Ctx* c) {
         return;
     }
     std::lock_guard lk(g_mu);
-    release_wait();   // under g_mu, so no unmap queues more meanwhile: granules unmapped before are free on the host again
+    release_wait();   // under g_mu, so no unmap queues more meanwhile: reservations unmapped before are free on the host again
     const uint64_t end = addr + size;
     if (end < addr || !in_map_region(addr, size)) {
         fail(c, "MapPhysicalMemory (outside the map region)", kernel::kInvalidMemoryState, addr, size, 0);
         return;
     }
+    const bool blocks = phys_blocks_enabled();
     // check first (nothing changes on a refusal): each page is mapped physical memory already, or free
     for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
         const uint16_t want = page_bits(g, addr, end);
         auto it = g_phys.find(g);
         const uint16_t add = static_cast<uint16_t>(want & ~(it == g_phys.end() ? 0 : it->second));
         if (!add) continue;
-        bool ok = it != g_phys.end() || granule_free(g);
+        const bool in_block = blocks && phys_block(g) != g_phys_blocks.end();
+        bool ok = it != g_phys.end() || in_block || granule_free(g);
         uint64_t busy_page = g;
         for (uint64_t i = 0; ok && i < kGranulePages; ++i) {
             const uint64_t page = g + i * mem::kPage;
@@ -811,7 +998,7 @@ void map_physical_memory(::Ctx* c) {
             // Name what is in the way. "range holds other memory" alone cannot tell our own earlier VAMM setup from a
             // mapping the guest really made there: the title runs the allocator setup twice, 60 GiB each, and the
             // second setup can land where the first one still holds pages.
-            const bool host_busy = it == g_phys.end() && !granule_free(g);
+            const bool host_busy = it == g_phys.end() && !in_block && !granule_free(g);
             if (host_busy) {
                 MEMORY_BASIC_INFORMATION mbi{};
                 if (VirtualQuery(reinterpret_cast<const void*>(busy_page), &mbi, sizeof mbi) == sizeof mbi) {
@@ -845,50 +1032,92 @@ void map_physical_memory(::Ctx* c) {
             return;
         }
     }
+    // MEM_WRITE_WATCH: the write tracker reads which pages the CPU wrote (GetWriteWatch) instead of making them read-only;
+    // a protection change under a live GPU import of these pages is avoided because CPU and GPU writes overlap (write_watch.cpp).
+    // The reservation flag selects the write-watch record for VAMM alias pages. On the Linux shim the pages are armed read-only
+    // (or tracked by userfaultfd when available), and the fault handler waits for the region table and claims repeated faults.
+    // Tracked copies are re-armed explicitly by the GPU pool code, so the boot path does not depend on the flag.
+    // [memory] vamm_write_watch = false leaves the reservation flag out. The default is true on Windows; on Linux it is
+    // nxrt_ww_fast() (true when the kernel write-watch tracker, userfaultfd async write-protect with PAGEMAP_SCAN, is available).
+    const DWORD reserve_type = MEM_RESERVE | (reserve_vamm_write_watch() ? MEM_WRITE_WATCH : 0u);
+    std::vector<uint64_t> new_blocks;
+    if (blocks && !reserve_phys_blocks(addr, end, reserve_type, new_blocks)) {
+        const DWORD err = GetLastError();
+        if (!new_blocks.empty()) {
+            std::vector<GranuleChange> none;
+            rollback_map_changes(none, new_blocks, true);
+        }
+        NXLOG_E(kTag, "MapPhysicalMemory: reserving block for %llx+%llx failed, error %lu", U(addr), U(size),
+                static_cast<unsigned long>(err));
+        svc_ret(c, kernel::kOutOfMemory);
+        return;
+    }
+    std::vector<GranuleChange> changes;
     for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
         const uint16_t want = page_bits(g, addr, end);
         auto it = g_phys.find(g);
+        const uint16_t old_mask = it == g_phys.end() ? 0 : it->second;
+        const uint16_t add = static_cast<uint16_t>(want & ~old_mask);
+        if (!add) continue;
+        GranuleChange ch;
+        ch.g = g;
+        ch.old_mask = old_mask;
         if (it == g_phys.end()) {
-            // MEM_WRITE_WATCH: the write tracker reads which pages the CPU wrote (GetWriteWatch) instead of making them read-only; a
-            // protection change under a live GPU import of these pages hung the NVIDIA GPU once the CPU and GPU overlapped (write_watch.cpp)
-            // Bring-up: the MEM_WRITE_WATCH reservation made every VAMM page read-only and the write-watch handler did
-            // not claim the faults on these alias pages (16 identical faults -> VEH gives up -> crash at 0x2f403265f8, right
-            // after VammManager's second region). Tracked copies are re-armed explicitly by the GPU pool code, so the
-            // reservation does not need the flag for the boot path.
-            // Linux: the write-watch reservation is back (as on Windows) now that the shim's fault handler waits for the region
-            // table and claims repeated faults; [memory] vamm_write_watch = false leaves it out.
-            // Default off on Linux: emulated through page protection, the VAMM pools' steady CPU writes cost a fault and an
-            // mprotect each and the game stalled after ~15 s. A kernel-side tracker (PAGEMAP_SCAN / userfaultfd
-            // async write-protect, what Wine uses for GetWriteWatch) is the way to turn it on by default.
-#ifdef _WIN32
-            static const bool reserve_ww = config_get_bool("memory", "vamm_write_watch", true);
-#else
-            static const bool reserve_ww = config_get_bool("memory", "vamm_write_watch", nxrt_ww_fast());
-#endif
-            if (VirtualAlloc(reinterpret_cast<void*>(g), static_cast<SIZE_T>(kGranule), MEM_RESERVE | (reserve_ww ? MEM_WRITE_WATCH : 0u), PAGE_READWRITE) != reinterpret_cast<void*>(g)) {
-                NXLOG_E(kTag, "MapPhysicalMemory: reserving %llx failed, error %lu", U(g), static_cast<unsigned long>(GetLastError()));
-                svc_ret(c, kernel::kOutOfMemory);
-                return;
+            if (!blocks) {
+                if (VirtualAlloc(reinterpret_cast<void*>(g), static_cast<SIZE_T>(kGranule), reserve_type, PAGE_READWRITE) !=
+                    reinterpret_cast<void*>(g)) {
+                    const DWORD err = GetLastError();
+                    NXLOG_E(kTag, "MapPhysicalMemory: reserving %llx failed, error %lu", U(g), static_cast<unsigned long>(err));
+                    rollback_map_changes(changes, new_blocks, blocks);
+                    svc_ret(c, kernel::kOutOfMemory);
+                    return;
+                }
+                NXRT_PHYS_STAT(++g_phys_stats.reservations_allocated);
+                NXRT_PHYS_STAT(++g_phys_stats.single_reservations);
+                ch.reserved_here = true;
+            } else {
+                auto b = phys_block(g);
+                if (b == g_phys_blocks.end()) {
+                    NXLOG_E(kTag, "MapPhysicalMemory: no host block for %llx", U(g));
+                    rollback_map_changes(changes, new_blocks, blocks);
+                    svc_ret(c, kernel::kOutOfMemory);
+                    return;
+                }
             }
             it = g_phys.emplace(g, uint16_t{0}).first;
+            ch.entry_added = true;
+            if (blocks) ++phys_block(g)->second.granules;
         }
-        const uint16_t add = static_cast<uint16_t>(want & ~it->second);
-        if (add) mem::ww::forget(g, kGranule, false);   // tracked copies of these pages (nvn pool mirrors) are stale from here
-        for (uint64_t i = 0; i < kGranulePages; ++i) {
-            if (!(add & (1u << i))) continue;
-            uint64_t n = 1;   // a run of pages committed at once
-            while (i + n < kGranulePages && (add & (1u << (i + n)))) ++n;
-            const uint64_t a = g + i * mem::kPage;
-            if (!VirtualAlloc(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n * mem::kPage), MEM_COMMIT, PAGE_READWRITE)) {
-                NXLOG_E(kTag, "MapPhysicalMemory: committing %llx failed, error %lu", U(a), static_cast<unsigned long>(GetLastError()));
-                svc_ret(c, kernel::kOutOfMemory);
+        changes.push_back(ch);
+        GranuleChange& cur = changes.back();
+        bool failed = false;
+        DWORD fail_err = 0;
+        for_each_page_run(g, add, [&](uint64_t a, uint64_t n) {
+            if (failed) return;
+            const uint64_t bytes = n * mem::kPage;
+            mem::ww::forget(a, bytes, false);   // tracked copies of these pages are stale from here
+            bool injected = false;
+#if NXRT_MEMORY_TEST_SEAM
+            injected = test_commit_should_fail();
+#endif
+            const bool ok = !injected &&
+                            VirtualAlloc(reinterpret_cast<void*>(a), static_cast<SIZE_T>(bytes), MEM_COMMIT, PAGE_READWRITE) != nullptr;
+            if (!ok) {
+                failed = true;
+                fail_err = injected ? 0 : GetLastError();
                 return;
             }
-            mem::vm_set(a, n * mem::kPage, mem::kMemAlias, kPermRW);
-            i += n - 1;
+            mem::vm_set(a, bytes, mem::kMemAlias, kPermRW);
+            cur.done_mask = static_cast<uint16_t>(cur.done_mask | (((1u << n) - 1u) << ((a - g) / mem::kPage)));
+            g_phys_pages += n;
+        });
+        if (failed) {
+            NXLOG_E(kTag, "MapPhysicalMemory: committing %llx failed, error %lu", U(g), static_cast<unsigned long>(fail_err));
+            rollback_map_changes(changes, new_blocks, blocks);
+            svc_ret(c, kernel::kOutOfMemory);
+            return;
         }
-        it->second = static_cast<uint16_t>(it->second | add);
-        g_phys_pages += static_cast<uint64_t>(std::popcount(add));
+        it->second = static_cast<uint16_t>(old_mask | add);
     }
     NXLOG_D(kTag, "MapPhysicalMemory(addr %llx, size %llx)", U(addr), U(size));
     svc_ret(c, kernel::kOk);
@@ -910,6 +1139,7 @@ void unmap_physical_memory(::Ctx* c) {
         fail(c, "UnmapPhysicalMemory (outside the map region)", kernel::kInvalidMemoryState, addr, size, 0);
         return;
     }
+    const bool blocks = phys_blocks_enabled();
     // check first: each page of the range is mapped physical memory or free
     for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
         auto it = g_phys.find(g);
@@ -924,26 +1154,68 @@ void unmap_physical_memory(::Ctx* c) {
     // fault right after the call like the console's. kDeferGranules: 4 MiB.
     constexpr uint64_t kDeferGranules = 64;
     const bool defer = ((end + kGranule - 1) / kGranule) - (addr / kGranule) >= kDeferGranules;
+    std::vector<uint64_t> emptied;
     for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
         auto it = g_phys.find(g);
         if (it == g_phys.end()) continue;
         const uint16_t drop = static_cast<uint16_t>(page_bits(g, addr, end) & it->second);
         if (!drop) continue;
-        mem::ww::forget(g, kGranule, false);   // armed pages read-write again and counted written before they go away
+        for_each_page_run(g, drop, [](uint64_t a, uint64_t n) {
+            mem::ww::forget(a, n * mem::kPage, false);   // armed pages read-write again and counted written before they go away
+        });
         it->second = static_cast<uint16_t>(it->second & ~drop);
         g_phys_pages -= static_cast<uint64_t>(std::popcount(drop));
         if (it->second == 0) {
-            if (defer) release_later(g);   // the host reservation goes on the release thread
-            else VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
+            if (blocks) {
+                auto b = phys_block(g);
+                if (b != g_phys_blocks.end() && b->second.granules) --b->second.granules;
+                emptied.push_back(g);
+            } else {
+                if (defer) {
+                    release_later(g);
+                    NXRT_PHYS_STAT(++g_phys_stats.deferred_releases);
+                } else if (!VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE)) {
+                    NXLOG_E(kTag, "UnmapPhysicalMemory: releasing %llx failed, error %lu", U(g),
+                            static_cast<unsigned long>(GetLastError()));
+                }
+                NXRT_PHYS_STAT(++g_phys_stats.reservations_released);
+            }
             mem::vm_set(g, kGranule, mem::kMemFree, 0);   // the granule's other pages were free already
             g_phys.erase(it);
             continue;
         }
-        for (uint64_t i = 0; i < kGranulePages; ++i)
-            if (drop & (1u << i)) {
-                VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT);
-                mem::vm_set(g + i * mem::kPage, mem::kPage, mem::kMemFree, 0);
+        for_each_page_run(g, drop, [](uint64_t a, uint64_t n) {
+            const uint64_t bytes = n * mem::kPage;
+            if (!VirtualFree(reinterpret_cast<void*>(a), static_cast<SIZE_T>(bytes), MEM_DECOMMIT))
+                NXLOG_E(kTag, "UnmapPhysicalMemory: decommitting %llx failed, error %lu", U(a),
+                        static_cast<unsigned long>(GetLastError()));
+            NXRT_PHYS_STAT(++g_phys_stats.decommits);
+            mem::vm_set(a, bytes, mem::kMemFree, 0);
+        });
+    }
+    if (blocks) {
+        for (uint64_t g : emptied) {
+            auto b = phys_block(g);
+            if (b == g_phys_blocks.end()) continue;   // went with an earlier granule of the list
+            if (b->second.granules) {
+                if (!VirtualFree(reinterpret_cast<void*>(g), static_cast<SIZE_T>(kGranule), MEM_DECOMMIT))
+                    NXLOG_E(kTag, "UnmapPhysicalMemory: decommitting granule %llx failed, error %lu", U(g),
+                            static_cast<unsigned long>(GetLastError()));
+                NXRT_PHYS_STAT(++g_phys_stats.decommits);
+                continue;
             }
+            const uint64_t base = b->first;
+            g_phys_blocks.erase(b);
+            mem::ww::drop_vamm_reservation(base);
+            if (defer) {
+                release_later(base);   // the host reservation goes on the release thread
+                NXRT_PHYS_STAT(++g_phys_stats.deferred_releases);
+            } else if (!VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE)) {
+                NXLOG_E(kTag, "UnmapPhysicalMemory: releasing block %llx failed, error %lu", U(base),
+                        static_cast<unsigned long>(GetLastError()));
+            }
+            NXRT_PHYS_STAT(++g_phys_stats.reservations_released);
+        }
     }
     NXLOG_D(kTag, "UnmapPhysicalMemory(addr %llx, size %llx)", U(addr), U(size));
     svc_ret(c, kernel::kOk);
@@ -1021,13 +1293,56 @@ void svc_memory_reset_for_tests() {
     std::lock_guard lk(g_mu);
     for (auto& kv : g_windows) alias_free(kv.first);
     g_windows.clear();
-    for (auto& kv : g_phys) VirtualFree(reinterpret_cast<void*>(kv.first), 0, MEM_RELEASE);
-    g_phys.clear();
+    if (!g_phys_blocks.empty()) {
+        for (auto& kv : g_phys_blocks) {
+            mem::ww::drop_vamm_reservation(kv.first);
+            VirtualFree(reinterpret_cast<void*>(kv.first), 0, MEM_RELEASE);
+        }
+        g_phys_blocks.clear();
+        g_phys.clear();
+    } else {
+        for (auto& kv : g_phys) VirtualFree(reinterpret_cast<void*>(kv.first), 0, MEM_RELEASE);
+        g_phys.clear();
+    }
     g_phys_pages = 0;
+#if NXRT_MEMORY_TEST_SEAM
+    g_phys_stats = PhysStats{};
+    g_test_fail_block_reserve.store(false, std::memory_order_relaxed);
+    g_test_commit_fail_after.store(kNoInjectedFailure, std::memory_order_relaxed);
+#endif
     g_maps.clear();
     g_perm_locked.clear();
     g_heap_cur = 0;
 }
+
+#if NXRT_MEMORY_TEST_SEAM
+bool svc_memory_test_phys_blocks_enabled() {
+    return phys_blocks_enabled();
+}
+
+// Test-only counters: [0] live host reservations, [1] allocated, [2] released, [3] deferred releases, [4] multi-granule blocks,
+// [5] single-granule reservations, [6] block reserve fallbacks, [7] granule decommits, [8] rolled-back map calls.
+void svc_memory_test_phys_stats(uint64_t out[9]) {
+    std::lock_guard lk(g_mu);
+    out[0] = g_phys_blocks.empty() ? static_cast<uint64_t>(g_phys.size()) : static_cast<uint64_t>(g_phys_blocks.size());
+    out[1] = g_phys_stats.reservations_allocated;
+    out[2] = g_phys_stats.reservations_released;
+    out[3] = g_phys_stats.deferred_releases;
+    out[4] = g_phys_stats.block_reservations;
+    out[5] = g_phys_stats.single_reservations;
+    out[6] = g_phys_stats.block_fallbacks;
+    out[7] = g_phys_stats.decommits;
+    out[8] = g_phys_stats.rollbacks;
+}
+
+void svc_memory_test_fail_block_reserve(bool on) {
+    g_test_fail_block_reserve.store(on, std::memory_order_relaxed);
+}
+
+void svc_memory_test_fail_commit_after(uint64_t commits) {
+    g_test_commit_fail_after.store(commits, std::memory_order_relaxed);
+}
+#endif
 
 namespace kernel {
 // Diagnostics (diag/crash.cpp): was this guest page ever granted by MapPhysicalMemory? Answers, for a faulting address,

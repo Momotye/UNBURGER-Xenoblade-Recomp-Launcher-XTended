@@ -31,6 +31,7 @@
 #include "extras/taau.h"
 #include "extras/temporal.h"
 #include "nvn_format.h"
+#include "nvn_cmdq.h"
 #include "nvn_gpu_internal.h"
 #include "nxrt/config.h"
 #include "nxrt/gfx_tuning.h"
@@ -644,9 +645,8 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     tf.network_id = e.net->id;
     tf.reset = reset;
     // The colour and depth classes the network declared in nvnDlssNetworkBuilderSetFlags: kDlssFlagLdr means the colour
-    // is already tonemapped (no exposure estimate), kDlssFlagDepthInverted means 1 is near. XC2's networks ask for
-    // LDR colour and standard depth (flags 0x3 = LDR | MvLowRes, no 0x8), so leaving TemporalFrame's defaults (HDR,
-    // inverted) handed the SDK upscalers a depth convention and an exposure mode the game never declared.
+    // is already tonemapped (no exposure estimate), kDlssFlagDepthInverted means 1 is near. TemporalFrame takes is_hdr,
+    // auto_exposure and depth_inverted from the network flags.
     tf.is_hdr = (e.net->flags & kDlssFlagLdr) == 0;
     tf.auto_exposure = tf.is_hdr;
     tf.depth_inverted = (e.net->flags & kDlssFlagDepthInverted) != 0;
@@ -654,6 +654,10 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     tf.sharpness = settings().sharpness;
     static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     for (float* m : {tf.view_to_clip, tf.clip_to_view, tf.clip_to_prev_clip, tf.prev_clip_to_clip}) std::memcpy(m, kIdentity, sizeof kIdentity);
+    if (!gpu::cmdq::sync()) {   // the SDK records on its own
+        NXLOG_E(kTag, "dlss: the recording queue failed before the SDK evaluation");
+        return false;
+    }
     if (!be->evaluate(f.cb, tf)) return false;
     gpu::memory_barrier(f.cb);
     // SDK upscalers (notably FSR 4.1.2, issue #96) may leave output.a = 0.0. XC2's DLSS output
@@ -696,6 +700,10 @@ void feed_framegen(Frame& f, NetGpu& n, const extras::TaauPrepFrame& prep, VkExt
     fi.reset = reset;
     fi.depth_inverted = depth_inverted;
     fi.flip_y = gpu::window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+    if (!gpu::cmdq::sync()) {
+        NXLOG_E(kTag, "dlss: the recording queue failed before frame generation inputs");
+        return;
+    }
     extras::framegen_inputs(&device(), f.cb, fi);
     gpu::fg_note_eval();
 }
@@ -725,7 +733,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     Texture* out = e->output.get();
     // The upscaler's output is a render target in all but name but is never a scene target: when its guest size happens to equal the fixed
     // scene size (1080p at 4K Performance) NVN must still resolve it to the output size, so attachment_scale() excludes it from the
-    // fixed-scene 1x shortcut. Reset for every evaluation; a texture only becomes the upscaler's output while this runs.
+    // fixed-scene 1x shortcut. The flag is set on every evaluation and stays set on this Texture object; a new Texture starts with it false.
     out->is_reconstruction_output = true;
     // [gfx] render_scale: the output is a render target in all but name (the game's post passes read it like one), but this evaluation
     // is often its first use, which made it unscaled: the upscaler then wrote 1080p into a 4K post chain. Make it at the attachment

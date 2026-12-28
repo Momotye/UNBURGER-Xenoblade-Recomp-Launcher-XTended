@@ -136,15 +136,21 @@ NXTEST(runtime_lines_and_requested_effective_report) {
 
 NXTEST(lod_bias_helper_and_device_clamp) {
     using namespace nxrt::gfx;
-    CHECK(near(upscale_mip_bias(3840, 2160, 3840, 2160, UpscaleBackend::Dlss), -1.0f));
+    CHECK(near(upscale_mip_bias(3840, 2160, 3840, 2160, UpscaleBackend::Dlss), -0.5f));
+    CHECK(near(upscale_mip_bias(3840, 2160, 3840, 2160, UpscaleBackend::Fsr3), -0.5f));
+    CHECK(near(upscale_mip_bias(3840, 2160, 3840, 2160, UpscaleBackend::Taau), 0.0f));
     CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Dlss), -2.0f));
+    CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Fsr3), -2.0f));
     CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Taau), -1.0f));
     CHECK(near(upscale_mip_bias(2560, 1440, 3840, 2160, UpscaleBackend::Dlss), -1.5f));
     CHECK(near(upscale_mip_bias(480, 270, 3840, 2160, UpscaleBackend::Dlss), -3.0f));
+    CHECK(near(upscale_mip_bias(3840, 2160, 1920, 1080, UpscaleBackend::Dlss), 0.0f));
+    CHECK(near(upscale_mip_bias(3840, 2160, 1920, 1080, UpscaleBackend::Taau), 0.0f));
     CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Bilinear), 0.0f));
     CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Off), 0.0f));
     CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Dlss, false), 0.0f));
     CHECK(near(upscale_mip_bias(0, 0, 3840, 2160, UpscaleBackend::Dlss), 0.0f));
+    CHECK(near(upscale_mip_bias(1920, 1080, 0, 2160, UpscaleBackend::Dlss), 0.0f));
 
     bool clamped = false;
     CHECK(near(effective_lod_bias(-2.0f, -3.0f, 0.0f, 2.0f, &clamped), -2.0f));

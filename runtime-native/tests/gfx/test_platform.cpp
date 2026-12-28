@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "nxrt/input.h"
@@ -45,6 +47,24 @@ bool pump_until(Pred pred, uint64_t timeout_ms) {
         if (SDL_GetTicks() >= deadline) return false;
         platform::pump_events(true, 20);
     }
+}
+
+std::string window_title_text() {
+    const char* title = platform::window_title();
+    return title ? std::string(title) : std::string();
+}
+
+std::string sdl_window_title_text() {
+    SDL_Window* window = static_cast<SDL_Window*>(platform::native_window());
+    const char* title = window ? SDL_GetWindowTitle(window) : nullptr;
+    return title ? std::string(title) : std::string();
+}
+
+// Calls set_window_title() from another thread and joins it before returning, so a failing CHECK never leaves a
+// thread behind.
+void set_title_from_other_thread(const char* title) {
+    std::thread worker([title] { platform::set_window_title(title); });
+    worker.join();
 }
 
 // SDL and a hidden 640x360 window for the length of one case. The destructor tears everything down, also when a
@@ -390,7 +410,131 @@ NXTEST(repeated_init_window_shutdown) {
     }
 }
 
-// ---- (10) gamepad poll / sensors / rumble on an id that is not open -------------------------------------------------
+// ---- (10) window title across threads and window lifetimes -----------------------------------------------------------
+
+NXTEST(window_title_off_thread_applies_on_pump) {
+    Session s;
+    REQUIRE(s.ok);
+    REQUIRE(s.window);
+    platform::set_window_title("base title");
+    CHECK_EQ(window_title_text(), std::string("base title"));
+    CHECK_EQ(sdl_window_title_text(), std::string("base title"));
+
+    // The worker request returns without pumping; neither title changes until pump_events() runs on the window thread.
+    set_title_from_other_thread("worker title");
+    CHECK_EQ(window_title_text(), std::string("base title"));
+    CHECK_EQ(sdl_window_title_text(), std::string("base title"));
+    platform::pump_events(false);
+    CHECK_EQ(window_title_text(), std::string("worker title"));
+    CHECK_EQ(sdl_window_title_text(), std::string("worker title"));
+
+    // The waiting path also applies a queued title when the wait times out.
+    set_title_from_other_thread("wait title");
+    platform::pump_events(true, 10);
+    CHECK_EQ(window_title_text(), std::string("wait title"));
+    CHECK_EQ(sdl_window_title_text(), std::string("wait title"));
+}
+
+NXTEST(window_title_off_thread_coalesces_and_direct_update_wins) {
+    Session s;
+    REQUIRE(s.ok);
+    REQUIRE(s.window);
+    platform::set_window_title("start");
+
+    set_title_from_other_thread("first queued");
+    set_title_from_other_thread("second queued");
+    CHECK_EQ(window_title_text(), std::string("start"));
+    platform::pump_events(false);
+    CHECK_EQ(window_title_text(), std::string("second queued"));
+    CHECK_EQ(sdl_window_title_text(), std::string("second queued"));
+
+    // A direct update from the window thread replaces an earlier pending request.
+    set_title_from_other_thread("stale queued");
+    platform::set_window_title("direct title");
+    CHECK_EQ(window_title_text(), std::string("direct title"));
+    CHECK_EQ(sdl_window_title_text(), std::string("direct title"));
+    platform::pump_events(false);
+    CHECK_EQ(window_title_text(), std::string("direct title"));
+    CHECK_EQ(sdl_window_title_text(), std::string("direct title"));
+}
+
+NXTEST(window_title_requests_do_not_cross_window_lifetime) {
+    Session s;
+    REQUIRE(s.ok);
+    REQUIRE(s.window);
+    platform::set_window_title("first window");
+    set_title_from_other_thread("stale first window title");
+
+    platform::destroy_window();
+    platform::WindowDesc second;
+    second.width = 640;
+    second.height = 360;
+    second.hidden = true;
+    second.title = "second window";
+    REQUIRE(platform::create_window(second));
+    platform::pump_events(false);
+    CHECK_EQ(window_title_text(), std::string("second window"));
+    CHECK_EQ(sdl_window_title_text(), std::string("second window"));
+
+    platform::destroy_window();
+    set_title_from_other_thread("orphan title");
+    platform::WindowDesc third;
+    third.width = 640;
+    third.height = 360;
+    third.hidden = true;
+    third.title = "third window";
+    REQUIRE(platform::create_window(third));
+    platform::pump_events(false);
+    CHECK_EQ(window_title_text(), std::string("third window"));
+    CHECK_EQ(sdl_window_title_text(), std::string("third window"));
+}
+
+NXTEST(window_title_handles_utf8_null_and_headless) {
+    Session s;
+    REQUIRE(s.ok);
+    REQUIRE(s.window);
+    const std::string utf8 = "Xenoblade 2 - \xE6\x8E\xA8\xE9\x80\xB2";
+    set_title_from_other_thread(utf8.c_str());
+    platform::pump_events(false);
+    CHECK_EQ(window_title_text(), utf8);
+    CHECK_EQ(sdl_window_title_text(), utf8);
+
+    platform::set_window_title(nullptr);
+    CHECK_EQ(window_title_text(), utf8);
+    CHECK_EQ(sdl_window_title_text(), utf8);
+
+    std::string long_title(190, 'a');
+    long_title += "\xE6\x8E\xA8";
+    platform::set_window_title(long_title.c_str());
+    CHECK_EQ(window_title_text(), std::string(190, 'a'));
+    CHECK_EQ(sdl_window_title_text(), long_title);
+
+    platform::destroy_window();
+    platform::set_window_title("no window direct");
+    set_title_from_other_thread("no window worker");
+    CHECK_EQ(window_title_text(), std::string(190, 'a'));
+    platform::WindowDesc fresh;
+    fresh.width = 640;
+    fresh.height = 360;
+    fresh.hidden = true;
+    fresh.title = "fresh window";
+    REQUIRE(platform::create_window(fresh));
+    platform::pump_events(false);
+    CHECK_EQ(window_title_text(), std::string("fresh window"));
+    CHECK_EQ(sdl_window_title_text(), std::string("fresh window"));
+}
+
+NXTEST(window_title_headless_session_is_safe) {
+    Session s(false);
+    REQUIRE(s.ok);
+    CHECK(!platform::has_window());
+    platform::set_window_title("headless");
+    set_title_from_other_thread("headless worker");
+    platform::pump_events(false);
+    CHECK(!platform::has_window());
+}
+
+// ---- (11) gamepad poll / sensors / rumble on an id that is not open -------------------------------------------------
 
 NXTEST(gamepad_calls_on_unknown_id) {
     Session s(false);

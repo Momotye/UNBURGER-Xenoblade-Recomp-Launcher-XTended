@@ -68,7 +68,7 @@ struct ProgLayout {
     uint16_t ssbo_mask[6] = {};                 // bit k: stage uses SSBO slot k
 };
 
-// [nvn] push_uniforms (default true): programs whose set 0 fits the device's push descriptor limit push it (ProgLayout::push_set0). False when the
+// [nvn] push_uniforms (default false): programs whose set 0 fits the device's push descriptor limit push it (ProgLayout::push_set0). False when the
 // device has no VK_KHR_push_descriptor.
 bool push_uniforms_on();
 
@@ -142,6 +142,14 @@ struct StageModules { VkShaderModule m[5] = {}; };
 bool resolve_stage_modules(const GraphicsKey& key, StageModules* out);
 // The vertex inputs the vertex shader declares as floats that this key feeds with integer attributes (the shader module is then a patched variant).
 std::vector<SpvIntSlot> key_int_slots(const GraphicsKey& key);
+// True when any colour attachment format of the key is an integer format.
+bool key_has_integer_colour(const GraphicsKey& key);
+// The output locations a fragment shader writes, as a bit mask (a location at or above 32, or a missing shader, returns false).
+bool fragment_output_mask(const ShaderInfo* fs, uint32_t* mask);
+// True when fragment_module will compile the pruned variant for this draw and the draw has no other fragment-variant flags
+// (private outputs, dual-source blending, integer-output conversion, uint samplers or the SDR tone-map bit). `outputs` and
+// `attached` receive the output locations and the attached subset; only these draws teach the subset prebuild a variant.
+bool key_fragment_prune_subset(const GraphicsKey& key, uint32_t* outputs, uint32_t* attached);
 // The dynamic state list every graphics pipeline and pipeline library uses.
 const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state();
 // The pNext of every translated shader stage: robust uniform buffer access ([nvn] robust_ubo), or null when off or not supported.
@@ -208,6 +216,12 @@ struct PrewarmStats {
     // Compute pipelines share the queue and workers; these split them out for the log and the tests.
     uint64_t compute_recorded = 0, compute_queued = 0, compute_built = 0, compute_taken = 0, compute_waited = 0, compute_claimed = 0;
     uint64_t compute_failed = 0, compute_missing = 0;
+    // Stream-out templates learned from recorded keys and guessed pipelines built from them: queued, built, failed,
+    // missing a translated shader, claimed by a draw before the worker started, taken by a matching draw, recorded
+    // after that acceptance, skipped by a bound/eligibility check, aborted when the queue is stopped and left unused
+    // at shutdown.
+    uint64_t xfb_queued = 0, xfb_built = 0, xfb_failed = 0, xfb_missing = 0, xfb_claimed = 0, xfb_taken = 0;
+    uint64_t xfb_recorded = 0, xfb_skipped = 0, xfb_aborted = 0, xfb_unused = 0;
     double compute_wait_ms = 0;
     double wait_ms = 0;
 };
@@ -302,7 +316,10 @@ struct GplStats {
     uint64_t draws_deferred = 0, parts_async = 0;    // [nvn] gpl_async: draws skipped while their parts compiled, parts compiled for them
     uint64_t jobs_dropped = 0;                       // speculative cold jobs dropped by [nvn] gpl_cold_max
     uint64_t prog_single = 0;                        // programs with only one of vertex and fragment shader (Pokopia sets them apart): nothing to queue per program
+    uint64_t prog_bound_covered = 0;                 // bound programs the key file covers
+    uint64_t covered_parts_queued = 0;               // covered programs whose shader parts were queued ([nvn] gpl_covered_parts)
     uint64_t prebuild_jobs = 0, prebuild_run = 0;    // key-file keys whose parts were queued, run
+    uint64_t variants_learned = 0, variants_queued = 0, variants_used = 0, variants_skipped = 0, variants_failed = 0;   // learned unattached-output fragment parts
     double link_ms = 0, draw_part_ms = 0, wait_ms = 0, worker_ms = 0;
 };
 GplStats gpl_stats();

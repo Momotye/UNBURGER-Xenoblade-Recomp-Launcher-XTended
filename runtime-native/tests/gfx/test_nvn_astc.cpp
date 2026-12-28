@@ -217,7 +217,7 @@ NXTEST(known_blocks_decode_as_astcenc) {
     if (!have_transcoder()) return;
     const char* name = "?";
     a2b_bc7_encoder(&name);
-    std::printf("    encoder: %s\n", name);
+    const char* isa = nullptr;
     std::vector<uint8_t> px(static_cast<size_t>(kW) * kH * 4);
     for (const Known& k : kKnown) {
         const std::vector<uint8_t> blocks = blocks_of(k);
@@ -226,12 +226,16 @@ NXTEST(known_blocks_decode_as_astcenc) {
             for (int threads : {0, 1}) {
                 const a2b_input in{srgb ? A2B_ASTC_SRGB : A2B_ASTC_UNORM, kW, kH, k.bw, k.bh};
                 std::fill(px.begin(), px.end(), 0);
-                CHECK_EQ(a2b_decode_astc_rgba8(&in, blocks.data(), blocks.size(), threads, px.data(), nullptr), A2B_OK);
+                a2b_stats st{};
+                CHECK_EQ(a2b_decode_astc_rgba8(&in, blocks.data(), blocks.size(), threads, px.data(), &st), A2B_OK);
+                CHECK(st.astc_isa != nullptr && *st.astc_isa);
+                if (!isa) isa = st.astc_isa;
                 const uint64_t want = srgb ? k.hash_srgb : k.hash_linear;
                 CHECK_MSG(fnv1a(px.data(), px.size()) == want, std::to_string(k.bw) + "x" + std::to_string(k.bh) + (srgb ? " sRGB" : " linear") +
                                                                   ": decode differs from astcenc's");
             }
     }
+    std::printf("    encoder: %s, astc decoder ISA: %s\n", name, isa ? isa : "?");
 }
 
 // Every ASTC format of the NVN format table through prepare_texture: RGBA8 decode and BC7 transcode of the known blocks.

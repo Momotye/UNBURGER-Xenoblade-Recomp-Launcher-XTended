@@ -1330,21 +1330,24 @@ def build_context(args) -> dict:
     provenance_status = {name: provenance["module_status"].get(name, "unverified-incomplete")
                          for name in modules}
     profile = args.profile or "none"
+    flags = list(args.flag)
+    lift_flags = list(getattr(args, "lift_flag", []) or []) or flags
+    cpu_variant = getattr(args, "cpu_variant", "") or ""
 
     lift_compile = compile_action(
-        "lift", title, compiler, list(args.flag), [],
+        "lift", title, compiler, lift_flags, [],
         list(args.lift_include), profile, headers, roots
     )
     lift_compile_scoped = compile_action_scoped(
-        "lift", title, compiler, list(args.flag), [],
+        "lift", title, compiler, lift_flags, [],
         list(args.lift_include), profile, roots
     )
     boot_compile = compile_action(
-        "boot", title, compiler, list(args.flag), list(args.define),
+        "boot", title, compiler, flags, list(args.define),
         list(args.include), profile, headers, roots
     )
     boot_compile_scoped = compile_action_scoped(
-        "boot", title, compiler, list(args.flag), list(args.define),
+        "boot", title, compiler, flags, list(args.define),
         list(args.include), profile, roots
     )
     lift_sig = lift_action_spec(title, lift_compile, extras, lifter, lifter_record_label)
@@ -1512,7 +1515,9 @@ def build_context(args) -> dict:
         "module_archives": module_archives,
         "link_args": link_args_norm,
         "profile": profile,
-        "flags": [roots.normalize_flag(token) for token in args.flag],
+        "cpu_variant": cpu_variant,
+        "flags": [roots.normalize_flag(token) for token in flags],
+        "lift_flags": [roots.normalize_flag(token) for token in lift_flags],
         "defines": [roots.normalize_flag(token) for token in args.define],
         "include_args": roots.normalize_includes(list(args.include)),
         "lift_include_args": roots.normalize_includes(list(args.lift_include)),
@@ -1720,6 +1725,8 @@ def context_cli(argv: list[str]) -> int:
     parser.add_argument("--runtime-build", default="")
     parser.add_argument("--compiler", required=True)
     parser.add_argument("--flag", action="append", default=[])
+    parser.add_argument("--lift-flag", action="append", default=[])
+    parser.add_argument("--cpu-variant", default="")
     parser.add_argument("--define", action="append", default=[])
     parser.add_argument("--include", action="append", default=[])
     parser.add_argument("--lift-include", action="append", default=[])
@@ -2315,6 +2322,7 @@ def signature_cli(argv: list[str]) -> int:
     parser.add_argument("--title", default="")
     parser.add_argument("--compiler", default=os.environ.get("CODEGEN_CXX", "clang++"))
     parser.add_argument("--flag", action="append", default=[])
+    parser.add_argument("--lift-flag", action="append", default=[])
     parser.add_argument("--define", action="append", default=[])
     parser.add_argument("--include", action="append", default=[])
     parser.add_argument("--extra-file", action="append", default=[])
@@ -2331,8 +2339,11 @@ def signature_cli(argv: list[str]) -> int:
     ])
     compiler = compiler_identity(args.compiler, roots)
     headers = header_inventory(rt, roots, list(args.extra_header_root))
+    action_flags = list(args.flag)
+    if args.kind == "lift" and args.lift_flag:
+        action_flags = list(args.lift_flag)
     action = compile_action(
-        args.kind, args.title, compiler, list(args.flag), list(args.define),
+        args.kind, args.title, compiler, action_flags, list(args.define),
         list(args.include), args.profile, headers, roots,
     )
     if args.kind == "boot":

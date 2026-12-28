@@ -64,7 +64,7 @@ struct Info {
     uint32_t pool_mirror_igpu_mb = 0;       // [nvn] pool_mirror_mb default on an integrated GPU with >=16 GiB device-local memory (0: none)
     bool present_ahead_auto_nvidia_only = false;  // [nvn] present_ahead = auto leads by one frame only on NVIDIA. Set by a title whose
                                                   // cutscenes showed the live-read race while the guest ran ahead: a storage range past the
-                                                  // capture's 64 MiB bind cap is still read from live guest memory (Xenoblade 3; accepted on NVIDIA).
+                                                  // mirror bind cap is still read from live guest memory (Xenoblade 3; accepted on NVIDIA).
     int present_interval_hz = 0;            // the game paces itself by the console's vsync and steps its logic by a fixed amount per frame:
                                             // the frame limiter holds it to this rate / the NVN window's present interval (60: interval 2 is
                                             // 30 fps), as the console's display does ([nvn] present_interval_hz, gfx/nvn/nvn_present.cpp). 0 = off

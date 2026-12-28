@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Native XC2 ELF boot: compile the unchanged upstream boot + the xc2ns2 adapter,
+# Native XB2 ELF boot: compile the unchanged upstream boot + the xc2ns2 adapter,
 # recompile the portable lifted C++ for x86_64-linux, and link one monolithic xc2_boot.
 #
-# Inputs (read-only):
+# Inputs:
 #   runtime-native/vendor/xc2/src/           the upstream boot sources, unchanged
 #   <install>/build/lift/<module>/           the player's lifted C++ (Windows target produced it)
 #   <ExeFS input>                            the tree the lift consumed: build/exefs-patched
 #                                            while an ExeFS code patch is active, otherwise
 #                                            <install>/exefs. XC2_EXEFS names it explicitly.
 #   <runtime build>                          the NXRT_BUILD_GFX=ON runtime archives (prepared here)
-# Outputs (new files only):
+# The upstream boot sources, lifted C++ and ExeFS input are read-only.
+# Outputs (the previous verified generation is replaced):
 #   <install>/xc2_boot                       the native ELF (no .exe)
 #   <install>/build/native/                  map, lifted archives, install manifest
 #   <install>/work/native/                   objects, markers, logs, build identity
@@ -125,6 +126,11 @@ setup_toolchain() {
         -DXC2_MODULES_7=1 '-DXC2_BUILD_STAMP="native-xc2"')
   mapfile -t FLAGS < <(codegen_flags)
   CXX="${CXX:-clang++}"
+  CPU_VARIANT="$(native_cpu_variant "$CXX")"
+  LIFT_FLAGS=("${FLAGS[@]}")
+  while IFS= read -r _cpu_flag; do
+    [[ -n "$_cpu_flag" ]] && LIFT_FLAGS+=("$_cpu_flag")
+  done < <(native_cpu_variant_flags "$CPU_VARIANT")
   codegen_prepare_env
 }
 
@@ -185,9 +191,10 @@ boot_compile_signature() {
 # Fill ID_COMMON_ARGS with the common builder identity options.
 fill_common_identity_args() {
   ID_COMMON_ARGS=(context --title xc2ns2 --rt "$RT" --install "$GAME" --runtime-build "$RUNTIME_BUILD"
-    --compiler "$CXX")
+    --compiler "$CXX" --cpu-variant "$CPU_VARIANT")
   local item
   for item in "${FLAGS[@]}"; do ID_COMMON_ARGS+=("--flag=$item"); done
+  for item in "${LIFT_FLAGS[@]}"; do ID_COMMON_ARGS+=("--lift-flag=$item"); done
   for item in "${DEFS[@]}"; do ID_COMMON_ARGS+=("--define=$item"); done
   for item in "${INCS[@]}"; do ID_COMMON_ARGS+=("--include=$item"); done
   ID_COMMON_ARGS+=("--lift-include=-I$RT/recomp/include")
@@ -513,7 +520,7 @@ for m in "${MODULES[@]}"; do
     else
       echo "-- lift compile: $m/$obj_name (${DEC_LIFT_OBJECT_REASON[$key]:-stale})"
       task="$STAGE/lift-tasks/$m-$base.sh"
-      nxrt_write_task_script "$task" "$CXX" "${FLAGS[@]}" -I"$RT/recomp/include" -I"$dir" \
+      nxrt_write_task_script "$task" "$CXX" "${LIFT_FLAGS[@]}" -I"$RT/recomp/include" -I"$dir" \
         -MMD -MP -MF "$dep" -c "$src" -o "$obj"
       lift_tasks+=("$task")
       compiled=$((compiled + 1))
@@ -622,7 +629,7 @@ mkdir -p "$STAGE_INSTALL/build/native"
 ln -sfn "$GAME/app" "$STAGE_INSTALL/app"
 ln -sfn "$GAME/build/lift" "$STAGE_INSTALL/build/lift"
 ln -sfn "$GAME/build/install-manifest.json" "$STAGE_INSTALL/build/install-manifest.json"
-"$PY" "$HERE/write_native_manifest.py" --install "$STAGE_INSTALL" --exefs "$EXEFS" --runtime-native "$RT" --upstream "$RT/vendor/xc2" --runtime-build "$RUNTIME_BUILD" --compiler "$CXX" --nav-patch "$NAV_PATCH"
+"$PY" "$HERE/write_native_manifest.py" --install "$STAGE_INSTALL" --exefs "$EXEFS" --runtime-native "$RT" --upstream "$RT/vendor/xc2" --runtime-build "$RUNTIME_BUILD" --compiler "$CXX" --cpu-variant "$CPU_VARIANT" --nav-patch "$NAV_PATCH"
 verify_archives_unchanged "between the link and the manifest write"
 
 # ---- final identity context and markers -------------------------------------------------------

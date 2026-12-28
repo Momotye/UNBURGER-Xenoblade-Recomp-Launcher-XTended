@@ -179,7 +179,7 @@ private:
                 s = g_sink;
             }
             if (s) {
-                const uint32_t q = s->queued_frames();
+                const uint32_t q = s->buffered_frames();
                 sum += q;
                 samples++;
                 qmin = std::min(qmin, q);

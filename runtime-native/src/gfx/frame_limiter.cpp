@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// FrameLimiter: schedule on QueryPerformanceCounter; coarse wait on a high-resolution waitable timer; spin for the last
-// stretch. The behaviour and the thread rules are the contract in include/nxrt/frame_limiter.h.
+// FrameLimiter: schedule on the monotonic clock; coarse wait on a high-resolution waitable timer (Windows) or
+// clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME) (Linux); spin for the last stretch. The behaviour and the thread rules
+// are the contract in include/nxrt/frame_limiter.h.
 #include "nxrt/frame_limiter.h"
 
 #include "nxrt/log.h"
@@ -8,7 +9,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
-#include "nxrt/win_compat.h"
+#include <cerrno>
+#include <time.h>
 #endif
 #include <emmintrin.h>  // _mm_pause
 
@@ -38,7 +40,9 @@ struct FrameLimiter::Impl {
     std::atomic<double> game_fps{0.0};
     std::atomic<FrameLimiter::PreFrameFn> pre_fn{nullptr};
     std::atomic<void*> pre_user{nullptr};
+#ifdef _WIN32
     HANDLE timer = nullptr;  // high-resolution waitable timer; null means the Sleep(1) coarse wait
+#endif
 
     // Guards the state below. begin_frame holds it only for bookkeeping, never during the wait.
     std::mutex mu;
@@ -72,7 +76,9 @@ struct FrameLimiter::Impl {
         return static_cast<uint64_t>(m);
     }
 
-    // Sleeps on the timer for coarse_ns (relative), then updates the overshoot average. False if the timer call failed.
+    // Sleeps for coarse_ns (relative) with the platform coarse wait, then updates the overshoot average. False if the
+    // sleep call failed.
+#ifdef _WIN32
     // The timer is per thread: the main and render threads can both pace on one limiter, and a shared auto-reset timer wakes only one
     // waiter, leaving the other blocked for good (the window-play hang at frame 4). The wait is also bounded so a lost signal can't hang.
     bool coarse_wait_timer(uint64_t coarse_ns) {
@@ -90,6 +96,22 @@ struct FrameLimiter::Impl {
         overshoot_ema_ns = overshoot_ema_ns * 0.875 + over * 0.125;
         return true;
     }
+#else
+    bool coarse_wait_timer(uint64_t coarse_ns) {
+        const uint64_t set_at = FrameLimiter::now_ns();
+        const uint64_t requested = set_at + coarse_ns;
+        const timespec ts{static_cast<time_t>(requested / 1000000000ull), static_cast<long>(requested % 1000000000ull)};
+        int rc;
+        do {
+            rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+        } while (rc == EINTR);
+        if (rc != 0) return false;
+        const uint64_t woke = FrameLimiter::now_ns();
+        const double over = woke > requested ? static_cast<double>(woke - requested) : 0.0;
+        overshoot_ema_ns = overshoot_ema_ns * 0.875 + over * 0.125;
+        return true;
+    }
+#endif
 
     // Returns once the monotonic clock has reached target (absolute ns).
     void wait_until(uint64_t target) {
@@ -98,6 +120,7 @@ struct FrameLimiter::Impl {
             if (t >= target) return;
             const uint64_t remaining = target - t;
             if (remaining > margin_ns()) {
+#ifdef _WIN32
                 if (timer) {
                     if (coarse_wait_timer(remaining - margin_ns())) continue;
                     // The timer call failed: spin the rest.
@@ -105,6 +128,10 @@ struct FrameLimiter::Impl {
                     Sleep(1);  // fallback when no high-resolution timer exists; no timeBeginPeriod
                     continue;
                 }
+#else
+                if (coarse_wait_timer(remaining - margin_ns())) continue;
+                // clock_nanosleep failed: spin the rest.
+#endif
             }
             while (FrameLimiter::now_ns() < target) _mm_pause();
             return;
@@ -113,11 +140,15 @@ struct FrameLimiter::Impl {
 };
 
 FrameLimiter::FrameLimiter() : impl_(new Impl) {
+#ifdef _WIN32
     impl_->timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#endif
 }
 
 FrameLimiter::~FrameLimiter() {
+#ifdef _WIN32
     if (impl_->timer) CloseHandle(impl_->timer);
+#endif
     delete impl_;
 }
 
@@ -305,6 +336,7 @@ uint64_t FrameLimiter::last_late_ns() const {
 }
 
 uint64_t FrameLimiter::now_ns() {
+#ifdef _WIN32
     static const uint64_t freq = [] {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
@@ -315,6 +347,11 @@ uint64_t FrameLimiter::now_ns() {
     const uint64_t q = static_cast<uint64_t>(c.QuadPart);
     // Split so the multiplication cannot overflow: (q % freq) < freq, so the product stays below 1e9 * freq.
     return (q / freq) * 1000000000ull + ((q % freq) * 1000000000ull) / freq;
+#else
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+#endif
 }
 
 double suggest_vrr_cap(double refresh_hz) {

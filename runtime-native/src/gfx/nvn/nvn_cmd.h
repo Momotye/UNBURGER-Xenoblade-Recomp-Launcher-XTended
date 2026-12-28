@@ -157,6 +157,7 @@ public:
     CmdList() : Obj(kKind) {}
     CmdBytes bytes;
     std::vector<Ref<Obj>> held;           // objects the payloads point to
+    Obj* hold_seen[64] = {};              // direct-mapped filter of objects already in `held` for this list
     uint64_t handle = 0;                  // NVNcommandHandle (0 until EndRecording)
     uint32_t record_count = 0;
     uint32_t draw_count = 0;
@@ -201,12 +202,25 @@ public:
         ++record_count;
     }
     void emit_empty(Op op) { append(op, nullptr, 0, nullptr, 0); }
+    // Objects are never removed from `held` before reset(), so a pointer in hold_seen is still held by this list. A
+    // hash collision only falls through to a second hold() of the same object, which is safe.
     void hold(Obj* o) {
         if (!o) return;
+        const size_t slot = (reinterpret_cast<uintptr_t>(o) >> 6) & 63u;
+        if (hold_seen[slot] == o) return;
+        hold_seen[slot] = o;
         o->ref();
         held.emplace_back(o);
     }
-    void reset() { bytes.clear(); held.clear(); fence_syncs.clear(); called_handles.clear(); record_count = draw_count = 0; handle = 0; }
+    void reset() {
+        bytes.clear();
+        held.clear();
+        std::memset(hold_seen, 0, sizeof hold_seen);
+        fence_syncs.clear();
+        called_handles.clear();
+        record_count = draw_count = 0;
+        handle = 0;
+    }
 
 private:
     inline void charge_fast(Op op, uint32_t blob_size);

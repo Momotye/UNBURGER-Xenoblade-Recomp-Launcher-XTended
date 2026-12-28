@@ -20,6 +20,22 @@ GPL-3.0 text is the `LICENSE` file at the repository root. The rest of the gener
 project's or the upstream v0.4.0 PBR composite's, covered by
 `vendor/xc2/UPSTREAM-PROVENANCE.md`.
 
+## Upstream XC2 native runtime fixes (`weile10000/xc2-ns2-recomp` v0.5.0 and v0.5.1, GPL-3.0-or-later)
+
+The native runtime applies selected fixes from upstream `weile10000/xc2-ns2-recomp` v0.5.0 (tag
+commit `b18359b3c0ccd53ab841d5976e7ccbeaa9702c64`) and v0.5.1 (tag commit
+`1e1c3e2264b5ec66dbea72978fe20acb41ade0e0`), distributed under GPL-3.0-or-later: the NaN-safe
+min/max SPIR-V rewrite (issue #249, credited by upstream `MODIFICATIONS.md` to Smoothtalk and
+BlankWhite), the oversized memory-pool split (issue #251, upstream community PR by ItsPoofy),
+the handheld display override fix (issue #257, upstream community PR by ItsPoofy), the wardrobe
+F1 live row binding (issue #246), the native-AA mip-bias correction, the Deep Pick unlimited
+hit list and per-target blend-state export (upstream community PR #254 by ItsPoofy), the
+mirror-capture 64-page block skip (REP-02, credited to Puddz), the wider GetWriteWatch span
+coalescing (`[memory] ww_gap_words`, REP-04, credited by upstream release notes to leitoga and
+Cybermoon14), and the `set:sys` `GetAudioOutputMode` handler for the configured 5.1 or stereo
+output mode. The affected files and local adaptations are recorded in
+`vendor/xc2/UPSTREAM-PROVENANCE.md`. The production bootstrap and package pin remains v0.4.0.
+
 ## XC2 PBR workbench tools (`weile10000/xc2-ns2-recomp` v0.4.1, GPL-3.0-or-later)
 
 `tools/pbr/` contains the Python workbench scripts from the upstream `tools/pbr/` directory and
@@ -193,7 +209,7 @@ Copyright 2015-2026 The Khronos Group Inc. Files fall under Apache-2.0 or MIT (S
 
 ### Tools linked at build time
 
-`nxrt_gfx` links `tools/textures` (astc2bc7, GPL-3.0-or-later; it bundles ARM astcenc 5.7.0, Apache-2.0, loaded as decoder DLLs next to the executable, and bc7e from bc7enc_rdo, Apache-2.0) and `tools/tiling` (GPL-3.0-or-later). Their notices are in those folders.
+`nxrt_gfx` links `tools/textures` (astc2bc7, GPL-3.0-or-later; it bundles ARM astcenc 5.7.0, Apache-2.0, and bc7e from bc7enc_rdo, Apache-2.0) and `tools/tiling` (GPL-3.0-or-later). The shipped source build links the astcenc decoder statically and does not load decoder DLLs; an optional prebuilt ISPC build can copy and load `astcdec-*-shared.dll` beside the executable. Their notices are in those folders.
 ## libvpx 1.16.0 (BSD-3-Clause; x86inc assembly macros ISC)
 
 Linked statically into Switch 2 builds for the host nn::codec VP9/VP8 decoders (src/media/video_codec.cpp, cmake/media_deps.cmake). The

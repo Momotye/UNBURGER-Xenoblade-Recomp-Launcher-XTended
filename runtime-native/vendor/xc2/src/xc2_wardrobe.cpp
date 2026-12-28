@@ -666,6 +666,16 @@ struct F1Rows {
 // The publish from discovery is deferred to the GameApplet tick (see g_f1_publish_pending): mutating the rows
 // while the play overlay boots alongside the modules is what stopped the F1 menu from opening on 2026-12-03.
 F1Rows* g_f1_rows = nullptr;
+nxrt::play::GameChoice* g_bound_f1_choices = nullptr;
+unsigned g_bound_f1_count = 0;
+
+void sync_bound_f1_choices() {
+    if (!g_f1_rows || !g_bound_f1_choices) return;
+    // Populate metadata and options pointer before option_count so play_ui on the render thread never observes a
+    // half-initialized dynamic row.
+    nxrt::play::publish_live_choice_rows(g_bound_f1_choices, g_bound_f1_count, g_f1_rows->rows.data(),
+                                         g_f1_rows->rows.size());
+}
 
 void publish_mod_options() {
     if (!g_f1_rows || g_f1_rows->mods_published || !g_mods_ready.load(std::memory_order_acquire)) return;
@@ -710,6 +720,7 @@ void publish_mod_options() {
         row.options = opts.data();
         row.option_count = static_cast<unsigned>(opts.size());
     }
+    sync_bound_f1_choices();
     if (added || dyn_count) {
         NXLOG_I("wardrobe", "published %u mod option(s) into the F1 rows (%zu dynamic character row(s))",
                 added, dyn_count);
@@ -766,6 +777,12 @@ const nxrt::play::GameChoice* f1_choices(unsigned* count) {
     const F1Rows& r = f1_rows();
     if (count) *count = static_cast<unsigned>(r.rows.size());
     return r.rows.data();
+}
+
+void bind_f1_choices(nxrt::play::GameChoice* dst, unsigned count) {
+    g_bound_f1_choices = dst;
+    g_bound_f1_count = count;
+    sync_bound_f1_choices();
 }
 
 void arm_301(uint64_t main_base) {

@@ -304,9 +304,9 @@ NXTEST(every_adapter_defaults_table_is_terminated_complete_and_attached) {
             }
         }
     }
-    CHECK_EQ(tables, 3);   // Xenoblade 1, Xenoblade 3 and Xenoblade X register a table
+    CHECK_EQ(tables, 4);   // Xenoblade 1, Xenoblade 2, Xenoblade 3 and Xenoblade X register a table
 
-    const char* with_table[] = {"xc1de", "xc3ns2", "xcxns2"};
+    const char* with_table[] = {"xc1de", "xc2ns2", "xc3ns2", "xcxns2"};
     for (const char* id : with_table) {
         CHECK_MSG(tree_contains(games / id, "g.ini_defaults = kIniDefaults;"),
                   std::string(id) + " defines a defaults table but never attaches it");

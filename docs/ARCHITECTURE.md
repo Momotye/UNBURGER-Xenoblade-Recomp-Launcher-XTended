@@ -246,10 +246,11 @@ ExeFS modules and `<install>/romfs` content. When the portable package is discov
 package identity and shader readiness checks must also pass. The plan runs from the install root
 with an absolute effective `--exefs`, `<install>/romfs`, and logs under
 `work/native-windows/logs`. It sets the shared `NXRT_*` paths and the native base environment
-(skipping the Xenoblade 2 display-version and supported-language keys for the other titles), then
-applies `launch.env` and explicit overrides, removes POSIX loader variables, `XC2_SHADER_HARNESS`
-and Proton/Wine switches, and exports `NXRT_NVN_SHADER_HARNESS` when a verified win-x64 harness is
-found. No Wine, Proton or UMU process or prefix is used; `prepare` creates only
+(skipping the Xenoblade 2 display-version, supported-language and quad-subdivision
+(`NXRT_NVN_QUAD_SPLIT`) keys for the other titles), then applies `launch.env` and explicit
+overrides, removes POSIX loader variables, `XC2_SHADER_HARNESS` and Proton/Wine switches, and
+exports `NXRT_NVN_SHADER_HARNESS` when a verified win-x64 harness is found. No Wine, Proton or UMU
+process or prefix is used; `prepare` creates only
 `work/native-windows/state`. The exact arguments and precedence are in
 [`LAUNCH_CONTRACT.md`](LAUNCH_CONTRACT.md).
 

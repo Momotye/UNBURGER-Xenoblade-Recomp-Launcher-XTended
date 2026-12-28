@@ -18,5 +18,17 @@ Upstream READMEs, command-line tools, tests, benchmark data, generated binaries 
 toolchain are not copied. `astcenccli_internal.h` was removed because no retained source
 includes it.
 
+Local project changes in this subset: `textures/src/bc7e_cpp.cpp` and
+`textures/src/bc7e_cpp_dispatch.cpp` hold the local C++ port of bc7e and its CPUID dispatch;
+`textures/src/a2b.cpp` and `textures/cmake/a2b_cpp.cmake` build and use that port with the
+`A2B_ASTC_STATIC` path, and `textures/src/a2b.cpp` carries the Linux `HMODULE` shim.
+`textures/src/astcenc_avx2.h` declares the prefixed entry points and
+`textures/src/astcenc_avx2_prefix.h` maps the astcenc C names to them for a second compilation
+of the unmodified ARM astcenc 5.7.0 sources with AVX2, F16C and POPCNT, in a private namespace;
+that copy is built only when the compiler accepts the AVX2 flags. `textures/src/a2b.cpp` selects
+SSE2 or AVX2 on first decoder initialization by CPUID, with the `A2B_ASTC_SSE2` environment
+override. The local additions carry GPL-3.0-or-later headers and do not change the upstream
+licences above.
+
 The runtime build selects this copy with `NXRT_TOOLS_DIR`; it does not read a `tools/`
 checkout or any private reference at build or run time.

@@ -13,6 +13,8 @@
 //            while held), toggle (each press flips it), doubletap (a second quick press, while held).
 // A binding says "in this context, this input drives this action with this trigger".
 #pragma once
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -370,6 +372,30 @@ struct GameChoice {
     const GameChoiceOption* options = nullptr;  // options[0] is the default (used when the key is absent or unknown)
     unsigned option_count = 0;
 };
+
+// Copies live choice rows into a bound destination slice. Metadata and the options pointer are written
+// before option_count, with a release fence between them, so another thread that observes the new count
+// also observes the rest of the row. Copies at most min(dst_count, src_count) rows and returns the count.
+inline size_t publish_live_choice_rows(GameChoice* dst, size_t dst_count, const GameChoice* src, size_t src_count) {
+    if (!dst || !src) return 0;
+    const size_t n = dst_count < src_count ? dst_count : src_count;
+    for (size_t i = 0; i < n; ++i) {
+        const GameChoice& from = src[i];
+        GameChoice& to = dst[i];
+        to.id = from.id;
+        to.section = from.section;
+        to.key = from.key;
+        to.parent_key = from.parent_key;
+        to.label_zh = from.label_zh;
+        to.label_en = from.label_en;
+        to.desc_zh = from.desc_zh;
+        to.desc_en = from.desc_en;
+        to.options = from.options;
+        std::atomic_thread_fence(std::memory_order_release);
+        to.option_count = from.option_count;
+    }
+    return n;
+}
 
 // One row of a title's character appearance section. The title owns the row and its name pointer; both stay valid until the next
 // rows() call. `name` is the game's own text (UTF-8) and must be shown byte for byte. The Avatar row has no data name and sets

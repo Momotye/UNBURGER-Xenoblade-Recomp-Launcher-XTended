@@ -24,6 +24,7 @@
 #include "nvn_core.h"
 #include "nvn_gpu.h"
 #include "nvn_impl.h"
+#include "nvn_texprep.h"
 
 namespace nxrt::media {
 bool media_film_range_hit(uint64_t addr, uint64_t size);   // video_codec.cpp: was a film frame read into this range
@@ -422,6 +423,7 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
     be::tev(t, "init", static_cast<uint64_t>(info.offset), t->storage_size);
     be::tx_mark("tx.init", t);
     be::g_tex_scan_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (be::texprep::texture_prep_candidate(t)) be::g_tex_prep_epoch.fetch_add(1, std::memory_order_relaxed);
     return 1;
 }
 

@@ -69,6 +69,18 @@ bool is_mapped(uint64_t addr, uint64_t size);                // every byte of th
 bool heap_create(uint64_t reserve_bytes);       // 0 = use the configured size; a second call is ignored
 bool heap_exists();
 bool heap_has_section();                        // false: private memory, no other views of the heap pages
+// Set by the graphics device on a Linux host whose selected Vulkan device/driver refuses external import of a shared
+// mapping through VK_EXT_external_memory_host while accepting private anonymous host memory. heap_create with
+// [memory] heap_section = auto then uses private memory (no alias or private views); explicit 0/1 and an explicit
+// mirror capture request still select their paths. heap_private_fallback() reports whether the live heap was created
+// by that automatic fallback.
+void set_shared_host_import_unavailable(bool unavailable);
+bool shared_host_import_unavailable();
+bool heap_private_fallback();
+// Changes whenever the heap or its automatic fallback state changes: creation, release, or a new device probe result.
+// Policy code that caches capture-dependent defaults keys its cache on this counter instead of freezing a value before
+// the heap exists.
+uint64_t heap_policy_epoch();
 uint64_t heap_reserved();                       // section size
 bool heap_commit(uint64_t offset, uint64_t size);     // commit [kHeapBase+offset, +size) (page granularity)
 bool heap_decommit(uint64_t offset, uint64_t size);

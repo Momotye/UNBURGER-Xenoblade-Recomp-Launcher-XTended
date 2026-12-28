@@ -46,16 +46,18 @@ struct Tuning {
 
 Tuning& tuning();                          // process-wide
 
-// Shared temporal-upscaler mip bias: log2(in_w / out_w) plus the reconstruction filter's step (0 for TAAU, -1 for
-// DLSS/FSR3), quantised to 0.25 and clamped to [-3, 0]. Bilinear, disabled and invalid inputs give 0.
+// Shared temporal-upscaler mip bias: log2(in_w / out_w) plus the reconstruction filter's step. TAAU keeps the
+// Nyquist ratio (0 at 1:1, negative only when upscaling); DLSS and FSR3 use -0.5 at native 1:1 (in_w >= out_w)
+// and keep -1 when upscaling. Quantised to 0.25 and clamped to [-3, 0]. Bilinear, disabled and invalid inputs give 0.
 enum class UpscaleBackend : uint8_t { Off = 0, Taau, Fsr3, Dlss, Bilinear };
 
 inline float upscale_mip_bias(int in_w, int in_h, int out_w, int out_h, UpscaleBackend backend, bool auto_mip_bias = true) {
     if (!auto_mip_bias || (backend != UpscaleBackend::Taau && backend != UpscaleBackend::Fsr3 && backend != UpscaleBackend::Dlss))
         return 0.0f;
     if (in_w <= 0 || in_h <= 0 || out_w <= 0 || out_h <= 0) return 0.0f;
-    const float extra = backend == UpscaleBackend::Taau ? 0.0f : -1.0f;
-    const float raw = std::log2(static_cast<float>(in_w) / static_cast<float>(out_w)) + extra;
+    const float ratio_bias = std::log2(static_cast<float>(in_w) / static_cast<float>(out_w));
+    const float extra = backend == UpscaleBackend::Taau ? 0.0f : ((in_w >= out_w) ? -0.5f : -1.0f);
+    const float raw = ratio_bias + extra;
     const float q = std::round(raw * 4.0f) * 0.25f;
     return std::max(-3.0f, std::min(0.0f, q));
 }

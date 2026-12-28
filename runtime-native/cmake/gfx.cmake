@@ -126,10 +126,15 @@ if(NXRT_BUILD_TESTS)
 
     # One set of shared test objects, linked into the base executable and into each title executable. The test
     # main is compiled per executable because NXRT_TEST_GAME_REGISTER differs between them.
-    add_library(nxrt_gfx_test_objects OBJECT ${NXRT_GFX_SHARED_TEST_SOURCES})
+    # The command-queue test hooks are compiled into this object copy only; the production nxrt_gfx object
+    # stays without them. The executable links this object file before the static library, so the library's
+    # copy of nvn_cmdq.cpp is not selected.
+    add_library(nxrt_gfx_test_objects OBJECT ${NXRT_GFX_SHARED_TEST_SOURCES}
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/nvn/nvn_cmdq.cpp")
     target_include_directories(nxrt_gfx_test_objects PRIVATE tests src/gfx src/gfx/nvn)
     target_link_libraries(nxrt_gfx_test_objects PRIVATE nxrt_gfx)
-    target_compile_definitions(nxrt_gfx_test_objects PRIVATE NXRT_GFX_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/gfx")
+    target_compile_definitions(nxrt_gfx_test_objects PRIVATE NXRT_CMD_TEST_HOOKS=1
+        NXRT_GFX_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/gfx")
     if(NOT MSVC)
         # the tests drive the real GPU path; the Windows build maps a private 8 MiB stack and a symbol map
         target_compile_options(nxrt_gfx_test_objects PRIVATE -fno-pie)

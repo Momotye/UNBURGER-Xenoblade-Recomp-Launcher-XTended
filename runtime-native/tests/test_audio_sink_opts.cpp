@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "nxrt/audio_sdl_opts.h"
 #include "nxrt/audio_sink.h"
 #include "test_framework.h"
 
@@ -259,4 +260,79 @@ NXTEST(list_output_devices_does_not_crash) {
     const auto second = nxrt::audio::list_output_devices();
     CHECK(first.size() < 4096);
     CHECK(second.size() < 4096);
+}
+
+NXTEST(sdl_preroll_clamps_and_gain_changes_are_filtered) {
+    using namespace nxrt::audio;
+    CHECK_EQ(sdl_preroll_ms_clamped(-10), 0);
+    CHECK_EQ(sdl_preroll_ms_clamped(0), 0);
+    CHECK_EQ(sdl_preroll_ms_clamped(24), 24);
+    CHECK_EQ(sdl_preroll_ms_clamped(80), 80);
+    CHECK_EQ(sdl_preroll_ms_clamped(500), 80);
+    // 24 ms at 48 kHz is 1152 frames; 6 channels are still counted in frames, not samples.
+    CHECK_EQ(sdl_preroll_frames(48000, 24), 1152u);
+    CHECK_EQ(sdl_preroll_frames(48000, 0), 0u);
+    CHECK_EQ(sdl_preroll_frames(48000, 80), 3840u);
+    CHECK_EQ(sdl_preroll_frames(44100, 24), 1058u);
+    // Gain is re-applied only after a change above the threshold, not for float noise.
+    CHECK(!sdl_gain_changed(1.0f, 1.0f));
+    CHECK(!sdl_gain_changed(1.0f, 1.0f - 5e-5f));
+    CHECK(sdl_gain_changed(1.0f, 1.0f - 2e-4f));
+    CHECK(sdl_gain_changed(0.0f, 0.5f));
+}
+
+NXTEST(sdl_headroom_defaults_clamps_frames_and_guest_queue) {
+    using namespace nxrt::audio;
+    CHECK_EQ(kSdlHeadroomDefaultMs, 64);
+    CHECK_EQ(sdl_headroom_ms_clamped(-10), 0);
+    CHECK_EQ(sdl_headroom_ms_clamped(0), 0);
+    CHECK_EQ(sdl_headroom_ms_clamped(64), 64);
+    CHECK_EQ(sdl_headroom_ms_clamped(160), 160);
+    CHECK_EQ(sdl_headroom_ms_clamped(500), 160);
+    // Frame conversions for 0, 64 and 160 ms at the two audio rates; frames are counted per channel.
+    CHECK_EQ(sdl_frames_for_ms(48000, 0), 0u);
+    CHECK_EQ(sdl_frames_for_ms(48000, 64), 3072u);
+    CHECK_EQ(sdl_frames_for_ms(48000, 160), 7680u);
+    CHECK_EQ(sdl_frames_for_ms(44100, 0), 0u);
+    CHECK_EQ(sdl_frames_for_ms(44100, 64), 2822u);
+    CHECK_EQ(sdl_frames_for_ms(44100, 160), 7056u);
+    CHECK_EQ(sdl_frames_for_ms(48000, -5), 0u);
+    // Default open at 48 kHz: 64 ms of headroom plus the 24 ms pre-roll is 4224 raw frames; the guest sees 1152.
+    const uint32_t headroom = sdl_frames_for_ms(48000, sdl_headroom_ms_clamped(kSdlHeadroomDefaultMs));
+    const uint32_t preroll = sdl_preroll_frames(48000, kSdlPrerollDefaultMs);
+    CHECK_EQ(headroom, 3072u);
+    CHECK_EQ(preroll, 1152u);
+    CHECK_EQ(sdl_initial_silence_frames(headroom, preroll), 4224u);
+    CHECK_EQ(sdl_initial_silence_frames(0, preroll), 1152u);
+    CHECK_EQ(sdl_initial_silence_frames(0, 0), 0u);
+    CHECK_EQ(sdl_initial_silence_frames(0xffffffffu, 1), 0xffffffffu);
+    // The guest-visible queue hides the headroom and never goes below zero.
+    CHECK_EQ(sdl_guest_queued_frames(0, 3072), 0u);
+    CHECK_EQ(sdl_guest_queued_frames(3072, 3072), 0u);
+    CHECK_EQ(sdl_guest_queued_frames(3000, 3072), 0u);
+    CHECK_EQ(sdl_guest_queued_frames(3073, 3072), 1u);
+    CHECK_EQ(sdl_guest_queued_frames(4992, 3072), 1920u);
+    CHECK_EQ(sdl_guest_queued_frames(4992, 0), 4992u);
+}
+
+namespace {
+
+class FixedQueueSink final : public nxrt::audio::AudioSink {
+public:
+    bool open(uint32_t, uint32_t) override { return true; }
+    void close() override {}
+    uint32_t write(const int16_t*, uint32_t frames) override { return frames; }
+    uint32_t queued_frames() override { return 120; }
+    uint32_t buffered_frames() override { return 320; }
+    const char* name() const override { return "fixed"; }
+};
+
+}  // namespace
+
+NXTEST(wav_tee_forwards_buffered_frames) {
+    const std::string path = temp_wav("tee_buffered");
+    std::shared_ptr<nxrt::audio::AudioSink> tee = nxrt::audio::make_wav_tee(std::make_shared<FixedQueueSink>(), path);
+    CHECK_EQ(tee->queued_frames(), 120u);
+    CHECK_EQ(tee->buffered_frames(), 320u);
+    tee->close();
 }

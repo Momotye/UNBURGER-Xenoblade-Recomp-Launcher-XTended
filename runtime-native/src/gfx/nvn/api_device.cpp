@@ -116,7 +116,7 @@ void nvnDeviceGetInteger(const NVNdevice* device, NVNdeviceInfo info, int* out) 
     if (!out) return;
     (void)device;   // the values do not depend on the device (the game asks before and after nvnDeviceInitialize)
     if (game::info().platform == game::Platform::Switch2) {
-    // NVN2 (Switch 2 SDK 20.5): the values that differ from NVN1; the rest keep NVN1's numbering. The
+        // NVN2 (Switch 2 SDK 20.5): the values that differ from NVN1; the rest keep NVN1's numbering. The
         // driver is the game's own (game::Info nvn_api_minor): 231.40 loads shader binaries up to 201.20, 231.30 up to 201.17.
         const int minor = game::info().nvn_api_minor;
         switch (static_cast<int>(info)) {
@@ -266,8 +266,8 @@ struct GuestNvnProf {
     using clk = std::chrono::steady_clock;
     clk::time_point win_start{};
     clk::time_point last_present{};
-    uint64_t frames = 0, submits = 0, syncs = 0, rec_lists = 0, rec_cmds = 0;
-    int64_t frame_ns = 0, submit_ns = 0, present_ns = 0, acquire_ns = 0, sync_ns = 0, rec_ns = 0;
+    uint64_t frames = 0, submits = 0, syncs = 0, rec_lists = 0, rec_cmds = 0, host_rec_calls = 0;
+    int64_t frame_ns = 0, submit_ns = 0, present_ns = 0, acquire_ns = 0, sync_ns = 0, rec_ns = 0, host_rec_ns = 0;
 };
 thread_local GuestNvnProf t_gprof;
 
@@ -277,6 +277,10 @@ void gprof_note_recording(int64_t elapsed_ns, uint32_t cmds) {
     t_gprof.rec_ns += elapsed_ns;
     ++t_gprof.rec_lists;
     t_gprof.rec_cmds += cmds;
+    t_gprof.host_rec_ns += abi::t_host_rec_ns;
+    t_gprof.host_rec_calls += abi::t_host_rec_calls;
+    abi::t_host_rec_ns = 0;
+    abi::t_host_rec_calls = 0;
 }
 
 namespace {
@@ -345,13 +349,16 @@ NVNwindowAcquireTextureResult acquire_texture(be::Window* w, NVNsync* sync, int*
     // submitting; returning early lets the CPU overwrite live GPU UBOs/VBs in flight.
     // Release w->lock first because present_on_render_thread() acquires w->lock while completing the slot.
     // [nvn] acquire_wait = auto | on | off. auto skips the wait while mirror_capture is on (submissions own their bytes; the wait only cost fps).
-    static const bool wait_on = [] {
-        const std::string v = nxrt::config_get_str("nvn", "acquire_wait", "auto");
-        const bool on = v == "auto" ? !be::gpu::mirror_capture_on() : nxrt::config_get_bool("nvn", "acquire_wait", true);
-        NXLOG_I(kTag, "acquire_wait: %s ([nvn] acquire_wait = %s)", on ? "on (an acquire waits for the slot's last frame)" : "off (mirror_capture holds the bytes)",
-                v.c_str());
-        return on;
-    }();
+    static const std::string acquire_mode = nxrt::config_get_str("nvn", "acquire_wait", "auto");
+    static const bool explicit_wait = acquire_mode == "auto" ? false : nxrt::config_get_bool("nvn", "acquire_wait", true);
+    const bool wait_on = acquire_mode == "auto" ? !be::gpu::mirror_capture_on() : explicit_wait;
+    {
+        static std::atomic<int> logged{-1};
+        const int state = wait_on ? 1 : 0;
+        if (logged.load(std::memory_order_relaxed) != state && logged.exchange(state, std::memory_order_relaxed) != state)
+            NXLOG_I(kTag, "acquire_wait: %s ([nvn] acquire_wait = %s)", wait_on ? "on (an acquire waits for the slot's last frame)" : "off (mirror_capture holds the bytes)",
+                    acquire_mode.c_str());
+    }
     if (slot_serial && wait_on) be::gpu::wait_serial(slot_serial, UINT64_MAX);
     if (index) *index = slot;
     if (be::Sync* s = be::host_of<be::Sync>(sync)) {
@@ -400,15 +407,27 @@ void nvnQueuePresentTexture(NVNqueue* queue, NVNwindow* window, int index) {
         const double yms = t_gprof.sync_ns * inv;
         const double rms = t_gprof.rec_ns * inv;
         const double oms = fms - sms - pms - ams - yms;
-        NXLOG_I("nvn.gprof", "%llu frames (mean %.2f ms = %.1f fps): submit %.2f (%.1f/f), present %.2f, acquire %.2f, sync %.2f (%.1f/f), rec %.2f (%.1f lists, %.0f cmds/f), guest_other %.2f ms/frame",
-                static_cast<unsigned long long>(t_gprof.frames), fms, fms > 0.0 ? 1000.0 / fms : 0.0,
-                sms, static_cast<double>(t_gprof.submits) / static_cast<double>(t_gprof.frames),
-                pms, ams, yms, static_cast<double>(t_gprof.syncs) / static_cast<double>(t_gprof.frames),
-                rms, static_cast<double>(t_gprof.rec_lists) / static_cast<double>(t_gprof.frames),
-                static_cast<double>(t_gprof.rec_cmds) / static_cast<double>(t_gprof.frames), oms);
+        const double lists = static_cast<double>(t_gprof.rec_lists) / static_cast<double>(t_gprof.frames);
+        const double cmds = static_cast<double>(t_gprof.rec_cmds) / static_cast<double>(t_gprof.frames);
+        if (abi::g_gprof_rec_split.load(std::memory_order_relaxed)) {
+            const double hms = t_gprof.host_rec_ns * inv;
+            const double gms = rms > hms ? rms - hms : 0.0;
+            const double calls = static_cast<double>(t_gprof.host_rec_calls) / static_cast<double>(t_gprof.frames);
+            NXLOG_I("nvn.gprof", "%llu frames (mean %.2f ms = %.1f fps): submit %.2f (%.1f/f), present %.2f, acquire %.2f, sync %.2f (%.1f/f), rec %.2f (host_nvn %.2f / guest_cpu %.2f, %.0f calls/f, %.1f lists, %.0f cmds/f), guest_other %.2f ms/frame",
+                    static_cast<unsigned long long>(t_gprof.frames), fms, fms > 0.0 ? 1000.0 / fms : 0.0,
+                    sms, static_cast<double>(t_gprof.submits) / static_cast<double>(t_gprof.frames),
+                    pms, ams, yms, static_cast<double>(t_gprof.syncs) / static_cast<double>(t_gprof.frames),
+                    rms, hms, gms, calls, lists, cmds, oms);
+        } else {
+            NXLOG_I("nvn.gprof", "%llu frames (mean %.2f ms = %.1f fps): submit %.2f (%.1f/f), present %.2f, acquire %.2f, sync %.2f (%.1f/f), rec %.2f (%.1f lists, %.0f cmds/f), guest_other %.2f ms/frame",
+                    static_cast<unsigned long long>(t_gprof.frames), fms, fms > 0.0 ? 1000.0 / fms : 0.0,
+                    sms, static_cast<double>(t_gprof.submits) / static_cast<double>(t_gprof.frames),
+                    pms, ams, yms, static_cast<double>(t_gprof.syncs) / static_cast<double>(t_gprof.frames),
+                    rms, lists, cmds, oms);
+        }
         t_gprof.win_start = t1;
-        t_gprof.frames = t_gprof.submits = t_gprof.syncs = t_gprof.rec_lists = t_gprof.rec_cmds = 0;
-        t_gprof.frame_ns = t_gprof.submit_ns = t_gprof.present_ns = t_gprof.acquire_ns = t_gprof.sync_ns = t_gprof.rec_ns = 0;
+        t_gprof.frames = t_gprof.submits = t_gprof.syncs = t_gprof.rec_lists = t_gprof.rec_cmds = t_gprof.host_rec_calls = 0;
+        t_gprof.frame_ns = t_gprof.submit_ns = t_gprof.present_ns = t_gprof.acquire_ns = t_gprof.sync_ns = t_gprof.rec_ns = t_gprof.host_rec_ns = 0;
     }
 }
 
