@@ -639,6 +639,7 @@ int64_t g_trigger_present = -1;
 int g_trace_n = 0;
 std::atomic<bool> g_trace_req{false};   // backend_trace_next_frame(): trace the first whole frame after this flag is seen
 std::atomic<int64_t> g_trace_span{0};    // backend_trace_frames(n): trace this many consecutive frames (no RT dumps unless asked)
+std::atomic<bool> g_companion_ui_only{false};   // set_companion_ui_only(): skip 3D G-buffer & shadow draws in companion map process
 #define TRACE(...) do { if (g_trace) NXLOG_I("nvn.trace", __VA_ARGS__); } while (0)
 
 // [nvn] trace_compact = 0|1|2 (NXRT_NVN_TRACE_COMPACT, default 0 = auto): what a traced draw prints.
@@ -5768,6 +5769,13 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         return false;
     }
     if (!S.render_enable) return false;
+    if (g_companion_ui_only.load(std::memory_order_relaxed)) {
+        if ((S.ncolor >= 3 && S.depth_tex && S.ds.depth_test) ||
+            (S.ncolor == 0 && S.depth_tex && S.ds.depth_test && S.ds.depth_write)) {
+            ++counters().draws_skipped;
+            return false;
+        }
+    }
     ++g_draw_idx;
     if (S.stage[kFragment] && skip_fs_draw(S.stage[kFragment]->hash)) return false;
     // [nvn] skip_light0 (diagnostic, default 0): drop the light-list draw whose per-light block (fs bank c4) carries index 0.
@@ -11775,3 +11783,15 @@ bool take_scene_camera(float out_vp[16], bool consume) {
 }
 
 }  // namespace nxrt::nvn::be::gpu
+
+namespace nxrt::nvn {
+
+void set_companion_ui_only(bool on) {
+    be::gpu::g_companion_ui_only.store(on, std::memory_order_relaxed);
+}
+
+bool companion_ui_only() {
+    return be::gpu::g_companion_ui_only.load(std::memory_order_relaxed);
+}
+
+}  // namespace nxrt::nvn

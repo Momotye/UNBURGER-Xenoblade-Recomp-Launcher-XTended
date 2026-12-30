@@ -145,25 +145,20 @@ inline constexpr play::GameToggle kXcxToggles[] = {
         "xcx",
         "second_screen",
         false,
-        "FrontierNav 副屏窗口 (Wii U GamePad)",
-        "FrontierNav Second Screen (Wii U GamePad)",
-        "在独立窗口 / 副显示器上开启 Wii U GamePad 风格的 FrontierNav 副屏（Phase 3 原型：独立线程 + Direct2D 渲染，默认点击不抢夺主游戏焦点）。"
-        "写入 [xcx] second_screen，实时生效。",
-        "Opens a dedicated second-screen window for Wii U GamePad FrontierNav (Phase 3 prototype: independent Direct2D thread, "
-        "click-without-stealing-focus by default). Writes [xcx] second_screen; applies live.",
-        "FrontierNav 副屏已开启",
-        "FrontierNav second screen on",
-        "FrontierNav 副屏已关闭",
-        "FrontierNav second screen off",
+        "FrontierNav 副屏地图 (双实例原生 UI)",
+        "FrontierNav Second Screen (Native Companion Map)",
+        "启动轻量级伴生游戏实例，在独立窗口 / 副显示器上常驻运行游戏原生的 FrontierNav / 地图界面，通过共享内存实时同步主角位置、朝向、视野扇区、探针与地图进度，"
+        "并将传送（Skip Travel）与数据探针安装动作转发回主实例执行（独立临时存档副本、静音、手柄隔离、默认点击不抢焦点）。写入 [xcx] second_screen，实时生效。",
+        "Launches a lightweight companion game instance dedicated permanently to the native in-game FrontierNav / Map UI on a second window or monitor, "
+        "syncing live position, heading, camera cone, probes, and flags over shared memory while forwarding Skip Travel and Probe actions back to the main game "
+        "(isolated temp save, muted audio, gamepad isolation, click-without-stealing-focus by default). Writes [xcx] second_screen; applies live.",
+        "FrontierNav 原生副屏已启动",
+        "FrontierNav companion second screen on",
+        "FrontierNav 原生副屏已关闭",
+        "FrontierNav companion second screen off",
         false,
         &xcx_second_screen_draw_custom,
     },
-};
-
-inline constexpr play::GameChoiceOption kSecondScreenSkinOpts[] = {
-    {"placeholder", "基础占位图（Placeholder）", "Basic Placeholder"},
-    {"wiiu", "Wii U 忠实复刻（854×480）", "Wii U Faithful"},
-    {"modern", "Switch 2 现代风格（Modern）", "Switch 2 Modern"},
 };
 
 inline constexpr play::GameChoiceOption kSecondScreenModeOpts[] = {
@@ -180,19 +175,6 @@ inline constexpr play::GameChoiceOption kSecondScreenMonitorOpts[] = {
 };
 
 inline constexpr play::GameChoice kXcxChoices[] = {
-    {
-        "second_screen_skin",
-        "xcx",
-        "second_screen_skin",
-        "second_screen",
-        "副屏界面皮肤",
-        "Second-screen skin",
-        "选择副屏界面主题：基础占位图、Wii U GamePad 忠实布局或 Switch 2 现代风格。写入 [xcx] second_screen_skin，实时生效。",
-        "Choose the second-screen UI theme: Basic Placeholder, Wii U Faithful (854×480 rail layout), or Switch 2 Modern. "
-        "Writes [xcx] second_screen_skin; applies live.",
-        kSecondScreenSkinOpts,
-        static_cast<unsigned>(sizeof kSecondScreenSkinOpts / sizeof kSecondScreenSkinOpts[0]),
-    },
     {
         "second_screen_mode",
         "xcx",

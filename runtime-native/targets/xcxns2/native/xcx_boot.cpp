@@ -219,9 +219,11 @@ int main(int argc, char** argv) {
 
     nxrt_register_game_xcxns2_core();
 
+    const bool is_companion = nxrt::games::xcxns2::second_screen::is_companion_process();
     nxrt::InitOptions init;
     init.log_path = log_path;
     if (!nxrt::init(init)) die("runtime start-up failed (address-space layout)");
+    if (is_companion) nxrt::games::xcxns2::second_screen::companion_configure_boot();
     nxrt::play::load();
 
     // The character appearance hook needs the main image the lift was built from. A different
@@ -256,11 +258,15 @@ int main(int argc, char** argv) {
         // and only a windowed boot presents. A headless boot keeps the offscreen device that shader
         // discovery measures.
         if (windowed) {
-            if (!nxrt::platform::init()) die("cannot initialize the window platform");
+            nxrt::platform::InitOptions plat_options;
+            plat_options.gamepads = !is_companion;
+            if (!nxrt::platform::init(plat_options)) die("cannot initialize the window platform");
             nxrt::platform::WindowDesc window_desc;
-            window_desc.title = nxrt::game::info().title;
+            window_desc.title = is_companion
+                                    ? "Xenoblade Chronicles X - FrontierNav Second Screen"
+                                    : nxrt::game::info().title;
             const bool borderless = display.window_mode == "borderless";
-            const bool exclusive = display.window_mode == "exclusive";
+            const bool exclusive = !is_companion && display.window_mode == "exclusive";
             const bool fullscreen = borderless || exclusive;
             int desktop_w = 0, desktop_h = 0;
             nxrt::platform::desktop_size(&desktop_w, &desktop_h);
@@ -271,8 +277,8 @@ int main(int argc, char** argv) {
                 display.width, display.height, desktop_w, desktop_h);
             window_desc.width = boot.width;
             window_desc.height = boot.height;
-            NXLOG_I("boot", "window %dx%d (%s)", window_desc.width, window_desc.height,
-                    display.window_mode.c_str());
+            NXLOG_I("boot", "%swindow %dx%d (%s)", is_companion ? "companion " : "",
+                    window_desc.width, window_desc.height, display.window_mode.c_str());
             if (!nxrt::platform::create_window(window_desc)) die("cannot create the window");
         }
         nxrt::gfx::DeviceDesc device_desc;
@@ -316,14 +322,17 @@ int main(int argc, char** argv) {
             play_options.device = gfx_device.get();
             play_options.renderer = gfx_renderer.get();
             play_options.window = true;
-            play_options.overlay = true;
+            play_options.overlay = !is_companion;
             // Play mode pumps the window and its input while the guest boots, installs the frame
             // limiter and the F1 overlay, and quits the process when the window is closed.
             if (!nxrt::play::start(play_options)) die("play mode failed to start");
             started_play = true;
-            // The second screen ([xcx] second_screen = 1): its own window and thread, see
-            // games/xcxns2/xcxns2_second_screen.h. The provider runs on that thread; the renderer's
-            // counters are plain 64-bit values, read without a lock for display only.
+            // Dual-instance FrontierNav second screen ([xcx] second_screen = 1):
+            //   - Primary instance creates shared memory, installs telemetry/action hooks, and
+            //     spawns/supervises the companion xcx_boot.exe child process.
+            //   - Companion instance connects to shared memory, positions its window on the target
+            //     monitor with optional focus-free mouse control, auto-loads into MenuMapRoot, and
+            //     syncs live position, flags, and map actions.
             nxrt::games::xcxns2::second_screen::Options screen2;
             screen2.game_hwnd = nxrt::platform::native_hwnd();
             const std::string screen2_root = nxrt::config_file_path().empty()

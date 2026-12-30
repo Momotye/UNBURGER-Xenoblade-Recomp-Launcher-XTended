@@ -48,6 +48,11 @@ void backend_trace_frames(int count);   // trace the next `count` presented fram
 // Updates keep-aspect letterboxing live on the presenting thread (also initialized from BackendDesc::keep_aspect).
 void set_keep_aspect(bool on);
 
+// Companion second-screen optimization: when enabled, skips heavy 3D G-buffer (3+ MRT + depth) and
+// shadow-map (depth-only) draws while keeping all single-target 2D LAPS UI / map passes intact.
+void set_companion_ui_only(bool on);
+bool companion_ui_only();
+
 // [nvn] prep_mode for the running background pipeline workers. `value` is "balanced" or "smooth"; false for an unknown value or
 // before the workers start. Safe on any thread; a switch keeps every queued job and its order. `prep_mode_live` reports the order
 // the workers use now ("balanced" or "smooth").

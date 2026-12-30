@@ -17,14 +17,8 @@ target_compile_features(nxrt_game_xcxns2_data PUBLIC cxx_std_20)
 
 add_library(nxrt_game_xcxns2_core STATIC "${_g}/xcxns2_core.cpp" "${_g}/xcxns2_character.cpp"
                                         "${_g}/xcxns2_character_data.cpp" "${_g}/xcxns2_character_overlay.cpp"
-                                        "${_g}/xcxns2_wilay.cpp"
-                                        "${_g}/xcxns2_second_screen_map.cpp" "${_g}/xcxns2_second_screen_state.cpp"
+                                        "${_g}/xcxns2_second_screen_state.cpp"
                                         "${_g}/xcxns2_second_screen.cpp")
-# The second screen (Phase 4 MVP) draws its own Win32 window with Direct2D/DirectWrite on its own
-# thread, with optional WIC loading for user-supplied/runtime-extracted map image overrides.
-if(WIN32)
-    target_link_libraries(nxrt_game_xcxns2_core PRIVATE d2d1 dwrite windowscodecs ole32)
-endif()
 # The play-mode table (game::Info::play_defaults) is declared in src/gfx/play/play_types.h. Only
 # the header is needed here: the struct is data, and the shared play library supplies its readers.
 target_include_directories(nxrt_game_xcxns2_core PRIVATE "${_rt}/src/gfx")
@@ -34,6 +28,9 @@ target_include_directories(nxrt_game_xcxns2_core PRIVATE "${_rt}/src/gfx")
 if(TARGET nxrt_zstd)
     target_link_libraries(nxrt_game_xcxns2_core PRIVATE nxrt_zstd)
     target_compile_definitions(nxrt_game_xcxns2_core PRIVATE NXRT_XCX_HAVE_ZSTD=1)
+endif()
+if(TARGET nxrt_gfx)
+    target_compile_definitions(nxrt_game_xcxns2_core PRIVATE NXRT_WITH_GFX=1)
 endif()
 target_link_libraries(nxrt_game_xcxns2_core PUBLIC nxrt_game_xcxns2_data nxrt)
 

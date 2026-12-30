@@ -627,6 +627,46 @@ std::shared_ptr<ipc::Service> make_static(const char* name, uint32_t perm) {
             write_shm(st);
             return 0;
         });
+        // CalculateStandardUserSystemClockDifferenceByUser(buffer<ClockSnapshot, 0x19> a, buffer<ClockSnapshot, 0x19> b) -> s64 ns.
+        s.add_cmd(500, "CalculateStandardUserSystemClockDifferenceByUser", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            const ipc::Buffer ba = req.in_buf(0);
+            const ipc::Buffer bb = req.in_buf(1);
+            if (!ba.addr || ba.size < sizeof(ClockSnapshot) || !bb.addr || bb.size < sizeof(ClockSnapshot)) {
+                return err_out_of_range();
+            }
+            ClockSnapshot a{}, b{};
+            std::memcpy(&a, buf_ptr(ba), sizeof a);
+            std::memcpy(&b, buf_ptr(bb), sizeof b);
+            int64_t diff_ns = 0;
+            if (std::memcmp(a.user_ctx.source, b.user_ctx.source, 16) == 0 &&
+                a.user_ctx.offset != b.user_ctx.offset) {
+                const int64_t diff_s = b.user_ctx.offset - a.user_ctx.offset;
+                diff_ns = diff_s * 1000000000LL;
+            }
+            rsp.push<int64_t>(diff_ns);
+            return 0;
+        });
+        // CalculateSpanBetween(buffer<ClockSnapshot, 0x19> a, buffer<ClockSnapshot, 0x19> b) -> s64 ns.
+        s.add_cmd(501, "CalculateSpanBetween", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            const ipc::Buffer ba = req.in_buf(0);
+            const ipc::Buffer bb = req.in_buf(1);
+            if (!ba.addr || ba.size < sizeof(ClockSnapshot) || !bb.addr || bb.size < sizeof(ClockSnapshot)) {
+                return err_out_of_range();
+            }
+            ClockSnapshot a{}, b{};
+            std::memcpy(&a, buf_ptr(ba), sizeof a);
+            std::memcpy(&b, buf_ptr(bb), sizeof b);
+            int64_t diff_s = 0;
+            if (std::memcmp(a.steady_source, b.steady_source, 16) == 0) {
+                diff_s = b.steady_time_point - a.steady_time_point;
+            } else if (a.network_time != 0 && b.network_time != 0) {
+                diff_s = b.network_time - a.network_time;
+            } else {
+                diff_s = b.user_time - a.user_time;
+            }
+            rsp.push<int64_t>(diff_s * 1000000000LL);
+            return 0;
+        });
     });
 }
 
