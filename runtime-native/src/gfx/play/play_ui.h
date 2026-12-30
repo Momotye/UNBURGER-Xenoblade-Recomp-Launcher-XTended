@@ -4,6 +4,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "play_engine.h"
 #include "play_types.h"
@@ -13,6 +14,8 @@ class Overlay;
 }
 
 namespace nxrt::play {
+
+struct GamePlay;
 
 struct LiveStatus {
     Ctx ctx = Ctx::Menu;               // the context the engine is in now
@@ -62,6 +65,46 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov);
 // The category tab the page is showing (0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Gameplay, 5 Overlay). The page keeps it for the life
 // of the process; tests use it to check the category bar, and a caller can use it to report where the player left the page.
 int settings_page_tab();
+
+struct SceneSizeChoice {
+    int preset = 0;
+    std::string label;
+};
+
+// The VRR-friendly cap the F1 Display page offers for a refresh rate: 0 when no refresh is usable. A title whose
+// logic step follows an explicit limit (XC3) is clamped to its 30..240 range; a value above 60 is an explicit
+// high-rate choice.
+int vrr_cap_choice(double refresh_hz, bool title_frame_limit);
+
+// Render-quality choices for a title with a fixed scene callback: one entry per distinct rendered scene
+// size at out_w x out_h (the published start-up scene scaled to each share while the verified host-scale
+// opt-in is active), with the selected preset mapped to its displayed row. render_above_1080p reflects
+// the verified host-scale opt-in active in this session.
+std::vector<SceneSizeChoice> scene_size_choices(const GamePlay* game, int out_w, int out_h, int selected_preset,
+                                                int* selected_index, bool render_above_1080p = false);
+
+// F1 Graphics state of one Xenoblade 3 shader-fix switch. saved is the effective saved value (environment
+// wins over nxrt.ini); session is the value frozen when the game session started (saved before a session
+// starts). restart_pending is true when a saved change is waiting for a restart. outcome reflects only
+// rewrites attempted in this session, never displayed pixels.
+enum class ShaderFixOutcome : uint8_t { Off, Waiting, Patched, Declined, PatchedAndDeclined };
+struct ShaderFixUiInfo {
+    bool visible = false;
+    bool saved = false;
+    bool env_locked = false;
+    bool session_active = false;
+    bool session = false;
+    bool restart_pending = false;
+    ShaderFixOutcome outcome = ShaderFixOutcome::Off;
+};
+ShaderFixUiInfo shader_fix_ui_info(bool shadow);
+// Short status lines for one shader-fix switch: the current outcome first, then an environment lock notice
+// and a saved-pending line when a restart is needed. zh selects Simplified Chinese.
+std::string shader_fix_status_text(const ShaderFixUiInfo& info, bool shadow, bool zh);
+// Short player tooltip for one shader-fix switch; no configuration keys or shader terms.
+const char* shader_fix_tooltip(bool shadow, bool zh);
+// Complete F1 description body for one shader-fix switch: status lines first, then a blank line and the tooltip.
+std::string shader_fix_description(const ShaderFixUiInfo& info, bool shadow, bool zh);
 
 // The About page (play_ui_about.cpp): version, build and the folders and files in use. Draws into the current window.
 void draw_about_page(const std::string& settings_path);

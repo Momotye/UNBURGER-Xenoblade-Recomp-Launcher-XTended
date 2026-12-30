@@ -24,10 +24,17 @@
 #include "extras/hdr_math.h"
 #include "extras/win_display.h"
 #include "vk_gauges.h"
+#if defined(NXRT_GFX_TEST_HOOKS) && NXRT_GFX_TEST_HOOKS
+#include "gfx/vk_renderer_test.h"
+#endif
 
 namespace nxrt::gfx {
 namespace {
 constexpr const char* kTag = "gfx";
+
+#if defined(NXRT_GFX_TEST_HOOKS) && NXRT_GFX_TEST_HOOKS
+std::atomic<const Renderer*> g_test_fail_present_renderer{nullptr};
+#endif
 
 // Where a presented frame waits to hand its work to the driver: the queue mutex wait, the fence
 // reset and submit under it, and the present call. The hitch log reports each one's growth in a
@@ -426,6 +433,7 @@ struct Renderer::Impl {
     }
 
     bool recreate(uint32_t want_w, uint32_t want_h) {
+        dirty = true;   // an interrupted recreation leaves the swapchain dirty so the next frame retries it
         dev->wait_idle();
         built_kind = live_kind();
         const extras::OutputKind wanted = built_kind;
@@ -1183,15 +1191,37 @@ void Renderer::set_scene_camera(const float vp[16]) {
 
 bool Renderer::set_present_mode(PresentMode m) {
     Impl& s = *impl_;
+    // Same request is a no-op unless a previous recreation was interrupted; the active mode may be a surface fallback.
+    if (s.requested == m && !s.dirty) return true;
     s.requested = m;
+    if (s.headless) {                    // offscreen targets do not depend on the present mode
+        s.active = m;
+        return true;
+    }
     int pw = static_cast<int>(s.headless_w), ph = static_cast<int>(s.headless_h);
-    if (!s.headless) platform::pixel_size(&pw, &ph);
-    if (!s.headless && (pw == 0 || ph == 0)) {   // minimised: applied when the window is back
+    platform::pixel_size(&pw, &ph);
+    if (pw == 0 || ph == 0) {   // minimised: applied when the window is back
         s.dirty = true;
         return true;
     }
-    return s.recreate(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph));
+#if defined(NXRT_GFX_TEST_HOOKS) && NXRT_GFX_TEST_HOOKS
+    if (g_test_fail_present_renderer.exchange(nullptr, std::memory_order_acq_rel) == this) {
+        s.dirty = true;
+        return false;
+    }
+#endif
+    if (!s.recreate(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph))) {
+        s.dirty = true;
+        return false;
+    }
+    return true;
 }
+
+#if defined(NXRT_GFX_TEST_HOOKS) && NXRT_GFX_TEST_HOOKS
+void test_fail_next_present_mode_recreate(Renderer& renderer) {
+    g_test_fail_present_renderer.store(&renderer, std::memory_order_release);
+}
+#endif
 
 PresentMode Renderer::requested_present_mode() const { return impl_->requested; }
 PresentMode Renderer::present_mode() const { return impl_->active; }

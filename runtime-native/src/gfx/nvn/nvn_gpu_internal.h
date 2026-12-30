@@ -290,10 +290,13 @@ float output_scale_live();                              // active output-side sc
 uint32_t quality_output_height_live();                  // [upscale] render_quality output height (0 if unset/console)
 bool render_quality_bypass_live();                      // true while live render_quality is in 1.0x in-engine bypass
 bool has_scaled_textures();                             // true while any live TexGpu has scale != 1.0f
+bool rendered_scene_size_impl(int* w, int* h);          // fixed-scene title's live rendered extent; false: not such a title
 bool render_quality_live_supported_impl();
 bool set_render_quality_live_impl(int out_h, const char* quality_key);
 bool set_render_quality_bypass_live_impl();
 uint64_t render_quality_applied_epoch_impl();
+void cancel_pending_render_quality();                   // drops a queued live request; the active state stays
+void reset_render_quality_state();                      // drops queued and active live state; next query re-reads config
 void apply_pending_render_quality();                    // render thread, at frame boundary (after present)
 // Pure helper shared by attachment_scale() and unit tests to decide the resolution scale of a target texture.
 float compute_attachment_scale(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
@@ -301,11 +304,14 @@ float compute_attachment_scale(int width, int height, int target, int flags, boo
 // The same decision with the target's role made explicit (fixed-resolution scene, upscaler output, present/window target). The plain
 // compute_attachment_scale is this with no role (fixed 0, not reconstruction, not display). `present_base_w/h` + `apply_present_crop`
 // are the guest's base output size and whether presentation crops to it (ultrawide/tall): a display target that is smaller than the
-// base is scaled up to cover it instead of being left at an image size the present crop would read past.
+// base is scaled up to cover it instead of being left at an image size the present crop would read past. `fixed_host` other than
+// 1 (0.25..4.0) is the verified opt-in that renders the fixed scene and its half/quarter targets at the selected size, larger or
+// smaller than the guest's own 1920x1080 cap (1 = stock).
 float compute_attachment_scale_roles(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
                                      float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h,
                                      int fixed_scene_w, int fixed_scene_h, bool is_reconstruction_output,
-                                     bool is_display, int present_base_w, int present_base_h, bool apply_present_crop);
+                                     bool is_display, int present_base_w, int present_base_h, bool apply_present_crop,
+                                     float fixed_host = 1.0f);
 // True while any attachment scaling is in force, including the output-height lock that shrinks a 4K post-process target to the
 // selected output even when both scales read 1 (1080p Quality). The support buffer's texelFetch/gl_FragCoord scales follow this.
 bool attachment_scaling_active();

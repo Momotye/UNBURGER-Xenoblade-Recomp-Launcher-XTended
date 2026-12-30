@@ -45,6 +45,11 @@ DisplayConfig display();
 FrameLimiter* limiter();                    // owned by play mode; pass to nvn::BackendDesc::limiter
 std::string settings_path();
 
+// The effective frame rate in Hz for a title whose logic step follows the frame limit (GamePlay::steps_at_frame_limit).
+// 60 stays 60. Any other 30..240 value applies only when the title's high-rate hooks are ready; auto (-1), 0,
+// out-of-range values and a request whose hooks are not ready fall back to 60.
+double resolve_steps_at_frame_limit_hz(int fps_cap, bool high_rate_ready);
+
 struct StartOptions {
     gfx::Device* device = nullptr;          // needed for the overlay
     gfx::Renderer* renderer = nullptr;      // needed for the overlay and for present-mode changes; null = no graphics (unit tests)

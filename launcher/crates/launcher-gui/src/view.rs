@@ -23,10 +23,11 @@ use crate::app::App;
 use crate::character_customization::{CharacterCustomizationPage, CharacterRow};
 use crate::message::Message;
 use crate::model::{
-    about_facts, action_groups, filter_supported_actions, format_size, page_actions_with_downloads,
-    play_card_order, setting_def, setting_matches_query, Action, ActionGroup, LogLevelChoice,
-    PlayCard, StepState, TranslationSelection, UNBURGER_FORCE_TOOLTIP, UNBURGER_MOD_NAME,
-    UNBURGER_VOICE_NAME, UNBURGER_VOICE_STEM,
+    about_facts, action_groups, existing_install_heading, existing_install_next_step_label,
+    filter_supported_actions, format_size, launch_request_lines, linux_native_play_guidance,
+    page_actions_with_downloads, play_card_order, setting_def, setting_matches_query, Action,
+    ActionGroup, LogLevelChoice, PlayCard, StepState, TranslationSelection, UNBURGER_FORCE_TOOLTIP,
+    UNBURGER_MOD_NAME, UNBURGER_VOICE_NAME, UNBURGER_VOICE_STEM,
 };
 use crate::nav::Tab;
 use crate::theme::{self, GameThemeChoice, MotionChoice, StatusTone, ThemeChoice};
@@ -455,8 +456,12 @@ fn page(app: &App, size: iced::Size) -> Element<'_, Message> {
         Tab::Graphics => settings_page(
             app,
             "Graphics",
-            "Edits nxrt.ini graphics keys and writes them only when you press Save.",
-            crate::model::graphics_setting_ids(),
+            if app.selected_game == crate::model::GameKind::Xc3 {
+                "Edits nxrt.ini and controls.ini graphics keys and writes them only when you press Save."
+            } else {
+                "Edits nxrt.ini graphics keys and writes them only when you press Save."
+            },
+            &crate::model::graphics_setting_ids(app.selected_game),
         ),
         Tab::Audio => settings_page(
             app,
@@ -465,6 +470,7 @@ fn page(app: &App, size: iced::Size) -> Element<'_, Message> {
             &[
                 "settings.audio_device",
                 "settings.audio_channels",
+                "settings.bass_management",
                 "settings.out_latency",
             ],
         ),
@@ -1293,6 +1299,15 @@ fn play_intro_card(app: &App) -> Element<'_, Message> {
             text("3. Press Launch game. The launcher starts the game only after an explicit installation choice and an existing executable.")
                 .size(scale * 12.5),
         );
+    let executable_present = app
+        .readiness
+        .check("executable")
+        .is_some_and(|check| check.ok);
+    if let Some(guidance) =
+        linux_native_play_guidance(app.host_is_linux, app.selected_backend, executable_present)
+    {
+        body = body.push(text(guidance).size(scale * 12.0).color(muted(app)));
+    }
     if let Some(snapshot) = &app.play_snapshot {
         body = body.push(
             text(format!(
@@ -1360,21 +1375,9 @@ fn execution_backend_details(app: &App) -> Element<'_, Message> {
 fn launch_request_card(app: &App) -> Element<'_, Message> {
     let scale = app.prefs.scale;
     let mut request = Column::new().spacing(scale * 4.0);
-    request = request.push(text(format!(
-        "FPS request: {}",
-        app.request
-            .fps
-            .map(|fps| fps.to_string())
-            .unwrap_or_else(|| "60/60 default".into())
-    )));
-    request = request.push(text(format!(
-        "Language request: {}",
-        app.request.language.as_deref().unwrap_or("not set")
-    )));
-    request = request.push(text(format!(
-        "launch.env entries: {}",
-        app.request.launch_env.len()
-    )));
+    for line in launch_request_lines(app.selected_game, &app.request) {
+        request = request.push(text(line));
+    }
     card(app, "Launch request", request.into())
 }
 
@@ -2533,23 +2536,15 @@ fn dump_card(app: &App) -> Element<'_, Message> {
 fn existing_install_card(app: &App) -> Element<'_, Message> {
     let scale = app.prefs.scale;
     let mut col = Column::new().spacing(scale * 4.0);
-    col = col.push(
-        text(if app.existing_install.importable_without_rebuild {
-            "An existing install can be imported without recompiling; Start resumes at the missing step."
-        } else if app.existing_install.available {
-            "An existing install was found, but it does not satisfy the no-recompile import rules."
-        } else {
-            "No existing install was found under the selected root."
-        })
-        .size(scale * 11.5),
-    );
+    col = col.push(text(existing_install_heading(&app.existing_install)).size(scale * 11.5));
     for line in &app.existing_install.lines {
         col = col.push(list_text(app, line));
     }
     col.push(
         text(format!(
             "Import offer: next step {}, migration needed {}.",
-            app.existing_install.next_step, app.existing_install.needs_migration
+            existing_install_next_step_label(&app.existing_install),
+            app.existing_install.needs_migration
         ))
         .size(scale * 11.0)
         .color(muted(app)),
@@ -3630,6 +3625,16 @@ fn setting_control<'a>(app: &'a App, id: &'a str, draft: &str) -> Element<'a, Me
             .color(muted(app))
             .into();
     }
+    if crate::model::is_xb3_controls_setting(def.id) {
+        let process_controls = launcher_core::config::model::process_play_controls_override();
+        if let Some(reason) = crate::model::xb3_controls_switch_reason(
+            &app.settings,
+            &app.request.launch_env,
+            process_controls.as_deref(),
+        ) {
+            return text(reason).size(scale * 11.0).color(muted(app)).into();
+        }
+    }
     if def.file == launcher_core::config::model::SettingFile::ControlsIni
         && !app.settings.controls_enabled()
     {
@@ -3728,7 +3733,7 @@ fn controls_page(app: &App) -> Element<'_, Message> {
             "controls.ini boundary",
             column![
                 text(launcher_core::config::writer::CONTROLS_MISSING).size(scale * 12.0),
-                text("The launcher never creates controls.ini; the game writes it on its first start. Until then HDR and the audio device stay read-only.")
+                text("The launcher never creates controls.ini; the game writes it on its first start. Until then HDR, the audio device and the Xenoblade 3 display switches stay read-only.")
                     .size(scale * 11.5)
                     .color(muted(app)),
             ]

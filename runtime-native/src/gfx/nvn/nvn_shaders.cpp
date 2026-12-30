@@ -10,6 +10,7 @@
 // neither the names nor the numbers carry is the c[0] offset a storage buffer's address was loaded from; that comes
 // from the harness's results.tsv (apply_harness).
 #include "nvn_shaders.h"
+#include "nvn_xb3_shaders.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -1441,6 +1442,10 @@ bool ShaderCache::open(const std::string& dir) {
     resources_col_ = resources_col;
     dir_ = dir;
     open_ = true;
+    // Freeze the Xenoblade 3 shader-fix toggles before preload, normal load or on-demand install can
+    // apply a rewrite; a saved change in the F1 menu or nxrt.ini takes effect after a restart. An
+    // active session (for example begun by play::start) keeps its frozen values and outcomes.
+    xb3_shader_fix_session_begin();
     NXLOG_I("nvn", "shader cache %s: %zu records", dir.c_str(), lines_.size());
     pack_open();
     start_preload();
@@ -1748,6 +1753,8 @@ const ShaderInfo* ShaderCache::load(const std::string& hash, const uint8_t* code
     auto info = std::make_unique<ShaderInfo>();
     std::string error;
     if (!make_shader_info(code, control, std::move(words), record_ptr, *info, &error, pre ? &pre->refl : nullptr)) return miss(error);
+    // In-memory rewrite only: the .spv file and the preload pack keep the raw translation.
+    xb3_apply_shader_fixes(info->hash, info->stage, info->spirv);
     std::string flush;
     const ShaderInfo* out;
     {
@@ -1830,6 +1837,7 @@ bool ShaderCache::reload_spirv(ShaderInfo& s, const std::string& hash) {
                        "the old words stay", hash.c_str());
         return false;
     }
+    xb3_apply_shader_fixes(hash, s.stage, words);
     s.spirv = std::move(words);
     s.refl = std::move(refl);
     ++s.gen;
@@ -1910,6 +1918,7 @@ const ShaderInfo* ShaderCache::load_stub(const std::string& hash) {
     if (existing) {                         // the words were dropped: put them back (the reflection is kept)
         ShaderReflection again = existing->refl;
         if (!move_pool_arrays(words, again)) return existing;
+        xb3_apply_shader_fixes(hash, existing->stage, words);
         std::lock_guard lk(lock_);
         if (existing->spirv.empty()) existing->spirv = std::move(words);
         return existing;
@@ -1926,6 +1935,7 @@ const ShaderInfo* ShaderCache::load_stub(const std::string& hash) {
     if (info && !move_pool_arrays(words, info->refl, &error)) info.reset();
     if (info) {
         info->stage = info->refl.stage;
+        xb3_apply_shader_fixes(hash, info->stage, words);
         info->spirv = std::move(words);
     }
     std::lock_guard lk(lock_);
@@ -2353,6 +2363,8 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
                             std::error_code ec;
                             std::filesystem::remove(host::path_from_utf8(dir_ + "/" + h + ".spv"), ec);   // never leave an orphan `.spv`
                         }
+                        // The cache file above holds the raw translation; apply the opt-in rewrites to the in-memory copy only.
+                        xb3_apply_shader_fixes(info->hash, info->stage, info->spirv);
                         std::string flush;
                         {
                             std::lock_guard lk(lock_);

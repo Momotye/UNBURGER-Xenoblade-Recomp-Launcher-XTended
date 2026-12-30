@@ -2065,8 +2065,9 @@ void Overlay::Impl::draw_perf_hud(const FrameInfo& f, double now_s) {
     const nvn::GameViewportInfo gvi = nvn::scaled_game_viewport_info();
     const uint32_t game_w = gvi.base_w > 0 ? gvi.base_w : f.extent.width;
     const uint32_t game_h = gvi.base_h > 0 ? gvi.base_h : f.extent.height;
-    const uint32_t scn_w = gvi.render_w > 0 ? gvi.render_w : game_w;
-    const uint32_t scn_h = gvi.render_h > 0 ? gvi.render_h : game_h;
+    const nvn::SceneDisplayExtent scene = nvn::display_scene_extent(gvi, f.extent.width, f.extent.height);
+    const uint32_t scn_w = scene.width;
+    const uint32_t scn_h = scene.height;
     const int pct = game_w > 0 ? static_cast<int>(std::lround(100.0 * static_cast<double>(scn_w) / static_cast<double>(game_w))) : 100;
 
     std::snprintf(buf1, sizeof buf1, "%ux%u", f.extent.width, f.extent.height);

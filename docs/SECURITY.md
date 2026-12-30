@@ -41,10 +41,10 @@ turn a report or an archive into a code path.
     verified current payload is reused; normal Linux Setup migrates a missing, incomplete,
     supported older or unknown payload.
   - **Launcher release updater:** reads the official GitHub Releases API at startup and on an
-    explicit check; downloading or replacing requires user action. It requires an advertised
-    SHA-256 digest, verifies the downloaded image against it and verifies the AppImage structure,
-    and replaces only a managed Linux AppImage. `XC2_LAUNCHER_RELEASE_INDEX` replaces discovery
-    with a local JSON file or an HTTPS index.
+    explicit check; the check is read-only for images and state, and downloading or replacing
+    requires user action. It requires an advertised SHA-256 digest, verifies the downloaded image
+    against it and verifies the AppImage structure, and replaces only a managed Linux AppImage.
+    `XC2_LAUNCHER_RELEASE_INDEX` replaces discovery with a local JSON file or an HTTPS index.
   - **UNBURGER provider:** reads the per-title official GitHub release lists and downloads the
     selected translation archive from an official release URL, or the standalone voice-subtitle
     JSON from the project repository. When the release metadata publishes an asset size or SHA-256
@@ -93,9 +93,14 @@ turn a report or an archive into a code path.
   only `_order.json` under the configured texture folder.
 - A launcher release changes only the managed AppImage and its own state, download and backup files
   under the launcher release state root after checksum and payload verification, keeps the previous
-  image for rollback, and touches no game, save, configuration or UNBURGER path. A development,
-  extracted or Windows executable is not replaced in place and is offered the official release
-  entry instead; a Windows portable package is replaced from the official release archive.
+  image for rollback, and touches no game, save, configuration or UNBURGER path. State, backups and
+  pending records are scoped to the normalized absolute executable path and recorded image SHA-256;
+  unbound, foreign or legacy shared records are not used to replace the image or report another
+  image's installed version. Backups must be normalized direct regular children of the instance
+  previous directory, and recovery preserves an unrecognized existing image for manual
+  restoration. A development, extracted or Windows executable is not replaced in place and is
+  offered the official release entry instead; a Windows portable package is replaced from the
+  official release archive.
 - Proton runners install under the managed XDG data root; staging and backup paths are siblings of
   the final directory so renames stay on one filesystem. Native Windows Setup reads its portable
   package without modifying it and writes only the managed payload, tools, artifacts and state
@@ -176,7 +181,7 @@ turn a report or an archive into a code path.
 | Pinned Setup package | pinned SHA-256, ZIP entry and size limits, safe extraction, payload identity, `app/`-only write |
 | UNBURGER archive | official repository metadata; asset size and digest when published; archive limits; Switch 2 structure; IPS Build ID; re-inspection from disk before install |
 | Upscaler assets | pinned URL, fixed size and SHA-256, archive extraction bounds |
-| Launcher release | stable numeric tag, compatible asset name, advertised SHA-256, downloaded image hash and structure |
+| Launcher release | stable numeric tag, compatible asset name, advertised SHA-256, downloaded image hash and structure; state bound to executable path and current image hash |
 | Mod ZIP/folder | traversal, absolute paths, duplicates, size, name |
 | Voice JSON/ZIP | schema version, required fields, path/symlink/size |
 | Config files | typed parse; unknown keys/comments preserved |

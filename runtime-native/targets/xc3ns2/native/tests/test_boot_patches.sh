@@ -68,6 +68,27 @@ require_line 'nxrt::play::binding_output(' "$WORK/xc3_boot.cpp" \
     "patched source reads the binding engine"
 require_line 'nxrt::play::start(po);' "$WORK/xc3_boot.cpp" \
     "patched source keeps the play start order"
+require_line 'for (const ModEntry &g : module_table())' "$WORK/xc3_boot.cpp" \
+    "patched source keeps the module map and register loop"
+require_line 'nxmodule_register(m, g.nx, *g.abi);' "$WORK/xc3_boot.cpp" \
+    "patched source registers the lifted modules before play starts"
+require_line 'nxrt::hid::set_input_source(input_src);' "$WORK/xc3_boot.cpp" \
+    "patched source registers the live input source after play starts"
+require_order() { # <first> <second> <file> <label>
+    local a b
+    a="$(grep -nF -- "$1" "$3" | head -n 1 | cut -d: -f1)"
+    b="$(grep -nF -- "$2" "$3" | head -n 1 | cut -d: -f1)"
+    if [[ -z "$a" || -z "$b" || "$a" -ge "$b" ]]; then fail "$4 ($a !< $b)"; fi
+    ok "$4"
+}
+require_order 'nxrt::Module *m = nxrt::module_load_nso_file(' 'nxrt::play::start(po);' "$WORK/xc3_boot.cpp" \
+    "play::start runs after the main NSO is mapped and its build id registered"
+require_order 'nxrt::nxmodule_register(' 'nxrt::play::start(po);' "$WORK/xc3_boot.cpp" \
+    "play::start runs after the lifted functions are registered for fn_lookup"
+require_order 'nxrt::play::start(po);' 'nxrt::hid::set_input_source(input_src);' "$WORK/xc3_boot.cpp" \
+    "the live input source is registered after play::start"
+[[ "$(grep -cF 'nxrt::play::start(po);' "$WORK/xc3_boot.cpp")" == 1 ]] || fail "patched source has one play::start call"
+ok "patched source has one play::start call"
 forbid_line 'write_raw_frame' "$WORK/xc3_boot.cpp" \
     "patched source has no duplicate local raw screenshot writer"
 forbid_line 'NXRT_SHOT_BURST' "$WORK/xc3_boot.cpp" \

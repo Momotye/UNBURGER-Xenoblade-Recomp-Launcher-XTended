@@ -130,24 +130,20 @@ impl ExecutionBackend for Xb3NativeBackend {
             // A non-existent path overrides `[fs] mods` without editing `nxrt.ini`.
             env.insert("NXRT_FS_MODS".into(), "__safe_mode_no_mods__".into());
         }
-        // Pacing. Xenoblade 3 advances its logic by a fixed 1/60 s per presented frame, so the
-        // present rate is the game's speed: at 30 presents/s the world and the controls run at half
-        // rate. The shipped `xc3_boot` is built from the reference boot body, whose active `main`
-        // still carries the XC2-era fallback
+        // Legacy pacing bootstrap. The backend maps `[xc2] fps` (0/30 -> 30, 60/90/120 -> that
+        // rate, unset -> 60; the same mapping XB2 uses) to `NXRT_XC2_FPS` and
+        // `NXRT_NVN_PRESENT_INTERVAL_HZ`. The launch plan sets the present interval explicitly
+        // because the boot body's active `main` still carries the fallback
         // `if (!config_has("nvn","present_interval_hz")) config_set("nvn","present_interval_hz","30")`
-        // (the XC3 `arm_frame_rate` path that would override it is inside `#if 0`). XC3's own `Info`
-        // leaves `present_interval_hz = 0`, so that fallback would be the only rate source and would
-        // pin the game to 30. The same author's XC3 `run/nxrt.ini` ships `present_interval_hz = 60`,
-        // so the backend sets that rate explicitly.
+        // and the title `Info` leaves `present_interval_hz = 0`.
         //
-        // `[xc2] fps` still decides it (0/30 -> 30, 60/90/120 -> that rate, unset -> 60), the
-        // same mapping XB2 uses, so a player who asks for 30 gets 30.
-        //
-        // It has to be an environment variable, not a profile field: the runtime's config
-        // lookup is `env > ini > default` (runtime-native/src/diag/config.cpp:71-76), and the
-        // boot body writes its 30 through `config_set`, i.e. into the ini map. Only the env
-        // entry outranks it, and it also reaches `vi_nv.cpp active_vsync_hz()`, which defaults
-        // to 60 but clamps anything it is given up to at least 30.
+        // The runtime config lookup is `env > ini > default`
+        // (runtime-native/src/diag/config.cpp:71-76), so these environment entries outrank the
+        // ini map and the boot fallback above. Xenoblade 3's effective frame limit is F1
+        // Display's Frame limit in `controls.ini` (`[display] fps_limit`): auto and 0 keep
+        // 60 fps, an explicit 30..240 value applies live, and values other than 60 require
+        // verified high-rate hooks and otherwise fall back to 60. `play.cpp` applies that limit
+        // to the present-interval and vsync rate, overriding these legacy environment values.
         let (fps, present_hz) = super::fps_environment(request.fps);
         env.insert("NXRT_XC2_FPS".into(), fps);
         env.insert("NXRT_NVN_PRESENT_INTERVAL_HZ".into(), present_hz);
@@ -260,8 +256,8 @@ mod tests {
             .expect("a ready install must plan")
     }
 
-    /// XB3 advances its logic 1/60 s per presented frame, so a 30 Hz present interval is half
-    /// speed. The default plan must ask for 60, and `[xc2] fps` must still be honoured.
+    /// The default plan must export the 60 Hz bootstrap values, and the legacy `[xc2] fps`
+    /// mapping is exported unchanged.
     #[test]
     fn the_plan_asks_for_60hz_not_the_boot_bodys_30hz_fallback() {
         let root = temp_root("pace");
@@ -274,14 +270,14 @@ mod tests {
                 .get("NXRT_NVN_PRESENT_INTERVAL_HZ")
                 .map(String::as_str),
             Some("60"),
-            "an unset fps must not fall back to the boot body's 30 Hz XC2 default"
+            "an unset fps must export the 60 Hz bootstrap values"
         );
         assert_eq!(
             default.env.get("NXRT_XC2_FPS").map(String::as_str),
             Some("60")
         );
 
-        // The player's own request still wins: 30 really means 30.
+        // The legacy request still maps 30 to the 30 Hz bootstrap value.
         let thirty = plan(&root, Some(30));
         assert_eq!(
             thirty

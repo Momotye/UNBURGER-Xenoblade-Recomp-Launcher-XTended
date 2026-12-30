@@ -9,15 +9,22 @@
 #include "nxrt/win_compat.h"
 #endif
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "nxrt/config.h"
+#include "nxrt/game.h"
 #include "nxrt/input_source.h"
+#include "nvn/nvn_xb3_shaders.h"
 #include "play/play_ui.h"
 
 NXTEST_GROUP(play_ui)
@@ -115,6 +122,64 @@ bool draw_all_tabs(play::UiHost& host) {
     return ok;
 }
 
+struct ScopedTitle {
+    const nxrt::game::Info* previous = nxrt::game::current();
+    nxrt::game::Info info;
+    ScopedTitle(const char* id, const char* version, uint64_t program_id) {
+        info.id = id;
+        info.version = version;
+        info.program_id = program_id;
+        nxrt::game::set_current(&info);
+    }
+    ~ScopedTitle() { nxrt::game::set_current(previous); }
+};
+
+struct FixConfigGuard {
+    std::string ao, shadow;
+    FixConfigGuard()
+        : ao(nxrt::config_get_str("nvn", "xb3_ao_grid_fix", "0")),
+          shadow(nxrt::config_get_str("nvn", "xb3_shadow_edge_fix", "0")) {
+        nxrt::nvn::be::xb3_shader_fix_session_reset();
+    }
+    ~FixConfigGuard() {
+        nxrt::nvn::be::xb3_shader_fix_session_reset();
+        nxrt::config_set("nvn", "xb3_ao_grid_fix", ao.c_str());
+        nxrt::config_set("nvn", "xb3_shadow_edge_fix", shadow.c_str());
+    }
+};
+
+struct EnvVarGuard {
+    std::string name, previous;
+    bool had_previous = false;
+    EnvVarGuard(const char* n, const char* value) : name(n) {
+        const char* old = std::getenv(n);
+        if (old) {
+            had_previous = true;
+            previous = old;
+        }
+        _putenv_s(name.c_str(), value);
+    }
+    ~EnvVarGuard() { _putenv_s(name.c_str(), had_previous ? previous.c_str() : ""); }
+};
+
+struct TempIni {
+    std::filesystem::path root, path;
+    bool ok = false;
+    TempIni() {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        root = std::filesystem::temp_directory_path() /
+               ("nxrt_play_ui_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(stamp));
+        path = root / "nxrt.ini";
+        std::error_code ec;
+        std::filesystem::create_directories(root, ec);
+        ok = !ec;
+    }
+    ~TempIni() {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+};
+
 }  // namespace
 
 NXTEST(default_settings_draw_20_frames) {
@@ -125,12 +190,36 @@ NXTEST(default_settings_draw_20_frames) {
     CHECK_EQ(host.begins, 0);
 }
 
+NXTEST(vrr_cap_bounds_xc3_and_keeps_the_shared_formula) {
+    CHECK_EQ(play::vrr_cap_choice(0.0, true), 0);
+    CHECK_EQ(play::vrr_cap_choice(-60.0, false), 0);
+    CHECK_EQ(play::vrr_cap_choice(60.0, false), 57);
+    CHECK_EQ(play::vrr_cap_choice(360.0, false), 324);
+    CHECK_EQ(play::vrr_cap_choice(120.0, true), 116);
+    CHECK_EQ(play::vrr_cap_choice(60.0, true), 57);
+    CHECK_EQ(play::vrr_cap_choice(360.0, true), 240);   // clamped to XC3's 30..240 limit range
+    CHECK_EQ(play::vrr_cap_choice(20.0, true), 30);
+}
+
 NXTEST(every_tab_draws_with_default_settings) {
     Headless ui;
     FakeHost host;
     CHECK(draw_all_tabs(host));
     CHECK_EQ(host.applies, 0);
     CHECK_EQ(host.begins, 0);
+}
+
+NXTEST(audio_tab_draws_with_51_and_bass_controls) {
+    Headless ui;
+    FakeHost host;
+    nxrt::config_set("audio", "channels", "6");
+    nxrt::config_set("audio", "bass_management", "1");
+    nxrt::config_set("audio", "bass_crossover_hz", "120");
+    nxrt::config_set("audio", "bass_level_db", "-10");
+    CHECK(draw_all_tabs(host));
+    CHECK_EQ(host.applies, 0);
+    CHECK_EQ(host.begins, 0);
+    nxrt::config_clear();
 }
 
 // The page keeps its working copy for the life of the process, so the binding counts run in a fresh process each.
@@ -315,4 +404,145 @@ NXTEST(gamepad_dpad_nav_stays_in_rows_pane) {
     // ZR (GamepadR2) applies & saves settings cleanly from gamepad.
     press_key(ImGuiKey_GamepadR2);
     CHECK(host.applies >= 1);
+}
+
+// The two shader-fix switches belong to the exact Xenoblade 3 build, show saved vs frozen session
+// values, lock when the environment sets the key, and report only the per-session rewrite outcome.
+NXTEST(shader_fix_rows_are_xc3_only_and_show_frozen_state) {
+    FixConfigGuard fix_cfg;
+    EnvVarGuard env_ao("NXRT_NVN_XB3_AO_GRID_FIX", "");
+    EnvVarGuard env_shadow("NXRT_NVN_XB3_SHADOW_EDGE_FIX", "");
+    {
+        ScopedTitle other("xc2ns2", "3.0.0", 0x010074F013262000ull);
+        nxrt::config_set("nvn", "xb3_ao_grid_fix", "1");
+        nxrt::config_set("nvn", "xb3_shadow_edge_fix", "1");
+        nxrt::nvn::be::xb3_shader_fix_session_reset();
+        nxrt::nvn::be::xb3_shader_fix_session_begin();
+        CHECK(!play::shader_fix_ui_info(false).visible);
+        CHECK(!play::shader_fix_ui_info(true).visible);
+        CHECK(!play::shader_fix_ui_info(false).session);
+    }
+    ScopedTitle title("xc3ns2", "3.0.0", 0x010074F013262000ull);
+    nxrt::config_set("nvn", "xb3_ao_grid_fix", "0");
+    nxrt::config_set("nvn", "xb3_shadow_edge_fix", "0");
+    nxrt::nvn::be::xb3_shader_fix_session_reset();
+    nxrt::nvn::be::xb3_shader_fix_session_begin();
+    play::ShaderFixUiInfo info = play::shader_fix_ui_info(false);
+    CHECK(info.visible);
+    CHECK(!info.saved);
+    CHECK(!info.env_locked);
+    CHECK(info.session_active);
+    CHECK(!info.session);
+    CHECK(!info.restart_pending);
+    CHECK(info.outcome == play::ShaderFixOutcome::Off);
+    std::string text = play::shader_fix_status_text(info, false, false);
+    CHECK(text == "Off");
+    CHECK(play::shader_fix_status_text(info, false, true) == "关闭");
+
+    // A saved change after the session started is pending until a restart; current status stays first.
+    nxrt::config_set("nvn", "xb3_ao_grid_fix", "1");
+    info = play::shader_fix_ui_info(false);
+    CHECK(info.saved);
+    CHECK(!info.session);
+    CHECK(info.restart_pending);
+    CHECK(info.outcome == play::ShaderFixOutcome::Off);
+    text = play::shader_fix_status_text(info, false, false);
+    CHECK(text == "Off\nSaved: On. Restart the game to apply.");
+    CHECK(text.find("Restart the game to apply") != std::string::npos);
+    CHECK(play::shader_fix_status_text(info, false, true) == "关闭\n已保存：开启。重启游戏后生效。");
+
+    nxrt::nvn::be::xb3_shader_fix_session_reset();
+    nxrt::nvn::be::xb3_shader_fix_session_begin();
+    info = play::shader_fix_ui_info(false);
+    CHECK(info.saved && info.session && !info.restart_pending);
+    CHECK(info.outcome == play::ShaderFixOutcome::Waiting);
+    text = play::shader_fix_status_text(info, false, false);
+    CHECK(text == "Waiting for a matching shader");
+    CHECK(play::shader_fix_status_text(info, false, true) == "正在等待匹配的着色器");
+
+    // The tooltip is short, starts below the status, and contains no config keys or shader terms.
+    const std::string desc = play::shader_fix_description(info, false, false);
+    CHECK(desc.rfind("Waiting for a matching shader\n\n", 0) == 0);
+    CHECK(desc.find(play::shader_fix_tooltip(false, false)) != std::string::npos);
+    CHECK(std::string(play::shader_fix_tooltip(false, false)) ==
+          "Removes a grid pattern that can appear on flat surfaces after scaling. Look near corners and where objects meet the ground.");
+    CHECK(std::string(play::shader_fix_tooltip(true, false)) ==
+          "Reduces stray pixels along shadow edges. It does not change shadow distance.");
+    for (const std::string& d : {desc, play::shader_fix_description(info, false, true),
+                                 play::shader_fix_description(info, true, false),
+                                 play::shader_fix_description(info, true, true)}) {
+        CHECK(d.find("[nvn]") == std::string::npos);
+        CHECK(d.find("nxrt.ini") == std::string::npos);
+        CHECK(d.find("displayed pixels") == std::string::npos);
+        CHECK(d.find("sampling") == std::string::npos);
+    }
+
+    // An environment override locks the row and determines the frozen value.
+    _putenv_s("NXRT_NVN_XB3_AO_GRID_FIX", "1");
+    nxrt::config_set("nvn", "xb3_ao_grid_fix", "0");
+    nxrt::nvn::be::xb3_shader_fix_session_reset();
+    nxrt::nvn::be::xb3_shader_fix_session_begin();
+    info = play::shader_fix_ui_info(false);
+    CHECK(info.saved);
+    CHECK(info.env_locked);
+    CHECK(info.session);
+    text = play::shader_fix_status_text(info, false, false);
+    CHECK(text.rfind("Waiting for a matching shader\n", 0) == 0);
+    CHECK(text.find("NXRT_NVN_XB3_AO_GRID_FIX") != std::string::npos);
+    CHECK(text.find("locked") != std::string::npos);
+    CHECK(play::shader_fix_status_text(info, false, true).find("开关已锁定") != std::string::npos);
+    _putenv_s("NXRT_NVN_XB3_AO_GRID_FIX", "");
+
+    // The short status distinguishes all outcomes without promising displayed pixels.
+    play::ShaderFixUiInfo outcome;
+    outcome.session_active = true;
+    outcome.session = true;
+    outcome.saved = true;
+    outcome.outcome = play::ShaderFixOutcome::Patched;
+    text = play::shader_fix_status_text(outcome, true, false);
+    CHECK(text == "Applied to matching shaders");
+    CHECK(play::shader_fix_status_text(outcome, true, true) == "已应用于匹配的着色器");
+    outcome.outcome = play::ShaderFixOutcome::Declined;
+    CHECK(play::shader_fix_status_text(outcome, true, false) == "No matching shader could be patched");
+    CHECK(play::shader_fix_status_text(outcome, true, true) == "没有匹配的着色器可修补");
+    outcome.outcome = play::ShaderFixOutcome::PatchedAndDeclined;
+    text = play::shader_fix_status_text(outcome, true, false);
+    CHECK(text == "Applied to some shaders; others were skipped");
+    CHECK(play::shader_fix_status_text(outcome, true, true) == "已应用于部分着色器；其他被跳过");
+    CHECK(text.find("improved") == std::string::npos);
+    CHECK(text.find("pixels") == std::string::npos);
+    nxrt::nvn::be::xb3_shader_fix_session_reset();
+}
+
+// Navigating the F1 page with the Xenoblade 3 rows visible reads the switch values without writing
+// the config file or queueing settings.
+NXTEST(drawing_shader_fix_tabs_does_not_mutate_config) {
+    FixConfigGuard fix_cfg;
+    TempIni ti;
+    REQUIRE(ti.ok);
+    const std::string original = "[nvn]\nxb3_ao_grid_fix = 1\nxb3_shadow_edge_fix = 0\n";
+    {
+        std::ofstream out(ti.path, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out << original;
+    }
+    REQUIRE(nxrt::config_load_file(ti.path.string().c_str()));
+    ScopedTitle title("xc3ns2", "3.0.0", 0x010074F013262000ull);
+    nxrt::nvn::be::xb3_shader_fix_session_reset();
+    nxrt::nvn::be::xb3_shader_fix_session_begin();
+
+    Headless ui;
+    FakeHost host;
+    CHECK(draw_all_tabs(host));
+    CHECK_EQ(host.applies, 0);
+    CHECK_EQ(host.begins, 0);
+    CHECK(nxrt::config_get_bool("nvn", "xb3_ao_grid_fix", false));
+    CHECK(!nxrt::config_get_bool("nvn", "xb3_shadow_edge_fix", true));
+    {
+        std::ifstream in(ti.path, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(text == original);
+    }
+    nxrt::config_load_file("");
+    nxrt::nvn::be::xb3_shader_fix_session_reset();
 }

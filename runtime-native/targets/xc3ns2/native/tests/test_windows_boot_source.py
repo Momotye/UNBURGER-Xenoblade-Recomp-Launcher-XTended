@@ -219,13 +219,17 @@ def main() -> int:
         expect("xc3_rt_main" in generated_text, "generated Windows boot source keeps the xc3_rt entry", results)
         expect("XC3_INPUT_PROBE" in generated_text, "generated Windows boot source keeps the maintained input changes", results)
         module_map = generated_text.find("for (const ModEntry &g : module_table())")
+        module_load = generated_text.find("nxrt::Module *m = nxrt::module_load_nso_file(")
+        module_register = generated_text.find("nxrt::nxmodule_register(")
         play_start = generated_text.find("nxrt::play::start(po);")
         input_source = generated_text.find("nxrt::hid::set_input_source(input_src);")
         expect(
-            module_map >= 0 and play_start > module_map and input_source > play_start,
-            "generated Windows boot source starts play mode after module mapping and registers its input source last",
+            module_map >= 0 and module_load > module_map and module_register > module_load
+            and play_start > module_register and input_source > play_start,
+            "generated Windows boot source starts play mode after module mapping, build-id registration and function registration and registers its input source last",
             results,
         )
+        expect(generated_text.count("nxrt::play::start(po);") == 1, "generated Windows boot source has one play::start call", results)
 
     print("windows boot source: %d passed, 0 failed" % len(results))
     return 0

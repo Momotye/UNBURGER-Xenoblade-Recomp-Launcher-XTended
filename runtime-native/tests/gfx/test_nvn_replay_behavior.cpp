@@ -12,12 +12,16 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 #include "nvn_app.h"
 #include "nvn_gpu_internal.h"
@@ -348,4 +352,147 @@ NXTEST(primitive_counter_windows_use_cpu_counts_for_plain_draws) {
                 static_cast<unsigned long long>(v.warnings), v.first_error.c_str());
     CHECK_EQ(v.errors, 0ull);
     app.shutdown();
+}
+
+// The main draw's production demand decision runs through the real replay: with [nvn] pipe_skip explicitly recent/all
+// and the GPL shader parts still queued (workers resting at present 2), a window-texture draw is deferred and leaves
+// draws_deferred up by one. Missing, empty, off and unrecognised values keep the draw Required, which builds the
+// pipeline at the draw (draws_deferred unchanged). Each case is a fresh process because the decision and the GPL mode
+// are read once at the first draw. Validation stays active.
+namespace {
+int child_exit_code(int rc) {
+#ifdef _WIN32
+    return rc;
+#else
+    return WIFEXITED(rc) ? WEXITSTATUS(rc) : 128 + WTERMSIG(rc);
+#endif
+}
+
+int run_pipe_skip_wiring(const std::string& token) {
+    Fixture& fx = fixture();
+    if (!fx.ok) return 75;
+    const std::string keys = (fx.dir / "pipeline_keys.bin").string();
+    const std::string cache = (fx.dir / "pipeline_cache.bin").string();
+    nxrt::config_set("nvn", "pipeline_keys", keys.c_str());
+    nxrt::config_set("nvn", "pipeline_cache", cache.c_str());
+    nxrt::config_set("nvn", "prewarm", "0");
+    nxrt::config_set("nvn", "gpl", "1");
+    nxrt::config_set("nvn", "gpl_async", "1");
+    nxrt::config_set("nvn", "gpl_ab_pause", "1");
+    nxrt::config_set("nvn", "gpl_pace_ms", "0");
+    if (token != "-") {
+        const std::string mode = token == "empty" ? std::string() : token;
+        nxrt::config_set("nvn", "pipe_skip", mode.c_str());
+    }
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    o.private_pool_memory = true;
+    if (!app.init(o)) return 76;
+    if (!gpu::gpl_active()) {
+        app.shutdown();
+        return 77;
+    }
+    auto& api = app.api;
+    App::ShaderBlob vsA = fx.blob(fx.tri_vs), fsA = fx.blob(fx.tri_fs);
+    auto progA = app.make_program({&vsA, &fsA});
+    if (!progA) { app.shutdown(); return 78; }
+    const float verts[] = {-0.5f, -0.5f, 0.0f, 0.5f, -0.5f, 0.0f, 0.0f, 0.5f, 0.0f};
+    App::Buf vb = app.make_buffer(sizeof verts, verts);
+    auto warm_frame = [&]() -> bool {
+        auto cb = app.make_cmdbuf();
+        if (!cb) return false;
+        NVNcommandBuffer* c = cb->obj.get();
+        const int idx = app.acquire();
+        if (idx < 0) return false;
+        NVNtexture* targets[] = {app.window_textures[idx]->obj.get()};
+        api.nvnCommandBufferBeginRecording(c);
+        api.nvnCommandBufferSetRenderTargets(c, 1, targets, nullptr, nullptr, nullptr);
+        api.nvnCommandBufferSetViewport(c, 0, 0, 64, 48);
+        api.nvnCommandBufferSetScissor(c, 0, 0, 64, 48);
+        const float black[4] = {0, 0, 0, 1};
+        api.nvnCommandBufferClearColor(c, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);
+        bind_defaults(app, c);
+        api.nvnCommandBufferBindProgram(c, progA.get(), NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+        api.nvnCommandBufferBindVertexBuffer(c, 0, vb.address, vb.size);
+        api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        app.end_and_submit(*cb);
+        std::vector<uint8_t> px;
+        return app.present_and_capture(idx, &px);
+    };
+    if (!warm_frame() || !warm_frame()) { app.shutdown(); return 79; }
+    // presents == 2: frames are flowing for the GPL async gate and the pause window rests the workers, so the new
+    // program's shader parts cannot finish before the draw below.
+    App::ShaderBlob vsB = fx.blob(fx.full_vs), fsB = fx.blob(fx.tex_fs);
+    auto progB = app.make_program({&vsB, &fsB});
+    auto tex = app.make_texture_2d(NVN_FORMAT_RGBA8, 64, 48, 0, 1, true);
+    if (!progB || !tex) { app.shutdown(); return 80; }
+    const int smp = app.make_nearest_sampler();
+    const uint64_t th = app.texture_handle(tex->id, smp);
+    const uint64_t deferred_before = gpu::gpl_stats().draws_deferred;
+    auto test_frame = [&]() -> bool {
+        auto cb = app.make_cmdbuf();
+        if (!cb) return false;
+        NVNcommandBuffer* c = cb->obj.get();
+        const int idx = app.acquire();
+        if (idx < 0) return false;
+        NVNtexture* targets[] = {app.window_textures[idx]->obj.get()};
+        api.nvnCommandBufferBeginRecording(c);
+        api.nvnCommandBufferSetRenderTargets(c, 1, targets, nullptr, nullptr, nullptr);
+        api.nvnCommandBufferSetViewport(c, 0, 0, 64, 48);
+        api.nvnCommandBufferSetScissor(c, 0, 0, 64, 48);
+        const float black[4] = {0, 0, 0, 1};
+        api.nvnCommandBufferClearColor(c, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);
+        bind_defaults(app, c);
+        api.nvnCommandBufferBindProgram(c, progB.get(), NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+        api.nvnCommandBufferBindTexture(c, NVN_SHADER_STAGE_FRAGMENT, 0, th);
+        api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP, 0, 4);
+        app.end_and_submit(*cb);
+        std::vector<uint8_t> px;
+        return app.present_and_capture(idx, &px);
+    };
+    if (!test_frame()) { app.shutdown(); return 81; }
+    const uint64_t deferred_after = gpu::gpl_stats().draws_deferred;
+    const auto v = app.validation();
+    const bool want_defer = token == "recent" || token == "any" || token == "all";
+    const bool got_defer = deferred_after == deferred_before + 1;
+    std::printf("    pipe_skip=%s deferred %llu->%llu (want_defer=%d), validation %llu/%llu\n", token.c_str(),
+                static_cast<unsigned long long>(deferred_before), static_cast<unsigned long long>(deferred_after),
+                want_defer ? 1 : 0, static_cast<unsigned long long>(v.errors), static_cast<unsigned long long>(v.warnings));
+    if (got_defer != want_defer || v.errors != 0) {
+        std::fprintf(stderr, "pipe_skip=%s deferred %llu->%llu (want_defer=%d) validation=%llu/%llu %s\n", token.c_str(),
+                     static_cast<unsigned long long>(deferred_before), static_cast<unsigned long long>(deferred_after),
+                     want_defer ? 1 : 0, static_cast<unsigned long long>(v.errors), static_cast<unsigned long long>(v.warnings),
+                     v.first_error.c_str());
+        app.shutdown();
+        return 82;
+    }
+    app.shutdown();
+    return 0;
+}
+
+std::string replay_child_exe() {
+    char exe[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    return exe;
+}
+}  // namespace
+
+NXTEST(main_draw_pipe_skip_opt_in_wiring) {
+    const char* modes[] = {"-", "empty", "off", "unexpected", "recent", "all"};
+    for (const char* mode : modes) {
+        const std::string cmd = "\"" + replay_child_exe() + "\" --child gfx_nvn_pipe_skip_wiring \"" + mode + "\"";
+        const int rc = child_exit_code(std::system(cmd.c_str()));
+        if (rc == 77 || rc == 75) {
+            nxtest::skip("pipeline libraries or the synthetic shader cache are not available");
+            return;
+        }
+        CHECK_MSG(rc == 0, std::string("pipe_skip wiring case ") + mode + " returned " + std::to_string(rc));
+    }
+}
+
+NXTEST_CHILD(gfx_nvn_pipe_skip_wiring) {
+    if (argc < 1) return 2;
+    return run_pipe_skip_wiring(argv[0]);
 }

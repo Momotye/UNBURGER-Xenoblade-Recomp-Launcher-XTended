@@ -134,6 +134,7 @@ std::shared_ptr<nxrt::audio::AudioSink> own_sink() {
     if (!s) s = std::make_shared<nxrt::audio::NullSink>();
     const std::string wav = nxrt::config_get_str("audio", "wav_dump", "");
     if (!wav.empty()) s = nxrt::audio::make_wav_tee(s, wav);
+    if (want != "null") s = nxrt::audio::make_bass_sink(s);   // before the tee in the signal path: the file holds what the device plays
     return s;
 }
 

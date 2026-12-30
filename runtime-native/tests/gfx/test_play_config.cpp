@@ -120,14 +120,15 @@ bool same_settings(const Settings& a, const Settings& b) {
     const TimingSettings &ta = a.timing, &tb = b.timing;
     if (!(ta.tap_ms == tb.tap_ms && ta.hold_ms == tb.hold_ms && ta.double_ms == tb.double_ms && ta.pulse_ms == tb.pulse_ms)) return false;
     const DisplaySettings &da = a.display, &db = b.display;
-    if (!(da.window_mode == db.window_mode && da.vsync == db.vsync && da.fps_cap == db.fps_cap && da.width == db.width &&
-          da.height == db.height && da.keep_aspect == db.keep_aspect))
+    if (!(da.window_mode == db.window_mode && da.vsync == db.vsync && da.vsync_explicit == db.vsync_explicit && da.fps_cap == db.fps_cap &&
+          da.width == db.width && da.height == db.height && da.keep_aspect == db.keep_aspect))
         return false;
     if (!(da.render_scale == db.render_scale && da.render_width == db.render_width && da.render_height == db.render_height &&
           da.aspect == db.aspect && da.fov_offset == db.fov_offset && da.dynamic_resolution == db.dynamic_resolution &&
           da.anisotropy == db.anisotropy && da.anisotropy_scope == db.anisotropy_scope && da.lod_bias == db.lod_bias && da.bloom == db.bloom &&
           da.chromatic_aberration == db.chromatic_aberration && da.fast_gpu_memory == db.fast_gpu_memory &&
-          da.fewer_gpu_waits == db.fewer_gpu_waits))
+          da.fewer_gpu_waits == db.fewer_gpu_waits && da.pin_scene_quality == db.pin_scene_quality &&
+          da.render_above_1080p == db.render_above_1080p))
         return false;
     const nxrt::extras::Settings &ea = a.extras, &eb = b.extras;
     if (!(ea.hdr.mode == eb.hdr.mode && ea.hdr.format == eb.hdr.format && ea.hdr.peak_nits == eb.hdr.peak_nits &&
@@ -876,13 +877,53 @@ NXTEST(display_render_keys_defaults) {
     CHECK(d.fewer_gpu_waits);
 }
 
+NXTEST(pin_scene_quality_defaults_off_and_round_trips) {
+    CHECK(!default_settings().display.pin_scene_quality);
+    Settings s;
+    std::string err;
+    REQUIRE_MSG(parse_settings("[display]\npin_scene_quality = 1\n", &s, &err), err);
+    CHECK(s.display.pin_scene_quality);
+    const std::string text = format_settings(s);
+    CHECK(text.find("\npin_scene_quality = 1\n") != std::string::npos);
+    Settings back;
+    REQUIRE_MSG(parse_settings(text, &back, &err), err);
+    CHECK(back.display.pin_scene_quality);
+    REQUIRE_MSG(parse_settings("[display]\npin_scene_quality = 0\n", &s, &err), err);
+    CHECK(!s.display.pin_scene_quality);
+}
+
+NXTEST(render_above_1080p_defaults_off_and_round_trips) {
+    CHECK(!default_settings().display.render_above_1080p);
+    Settings s;
+    std::string err;
+    REQUIRE_MSG(parse_settings("[display]\nrender_above_1080p = 1\n", &s, &err), err);
+    CHECK(s.display.render_above_1080p);
+    const std::string text = format_settings(s);
+    CHECK(text.find("\nrender_above_1080p = 1\n") != std::string::npos);
+    Settings back;
+    REQUIRE_MSG(parse_settings(text, &back, &err), err);
+    CHECK(back.display.render_above_1080p);
+    REQUIRE_MSG(parse_settings("[display]\nrender_above_1080p = 0\n", &s, &err), err);
+    CHECK(!s.display.render_above_1080p);
+    // A file without the key keeps the opt-in off.
+    REQUIRE_MSG(parse_settings("[display]\nwindow_mode = windowed\n", &s, &err), err);
+    CHECK(!s.display.render_above_1080p);
+    // Both new display booleans take part in the round-trip comparison.
+    Settings both;
+    REQUIRE_MSG(parse_settings("[display]\npin_scene_quality = 1\nrender_above_1080p = 1\n", &both, &err), err);
+    Settings both_back;
+    REQUIRE_MSG(parse_settings(format_settings(both).c_str(), &both_back, &err), err);
+    CHECK(both_back.display.pin_scene_quality && both_back.display.render_above_1080p);
+    CHECK(same_settings(both, both_back));
+}
+
 NXTEST(default_settings_text_has_display_keys) {
     // The shared writer, not a title's hand-written factory text, is what carries the display options.
     const Settings s = default_settings();
     const std::string text = format_settings(s);
     const char* lines[] = {"render_scale = 100", "render_width = 0",  "render_height = 0", "aspect = auto",     "fov_offset = 0",
                            "dynamic_resolution = 0", "anisotropy = 0", "anisotropy_scope = all", "lod_bias = 0",    "bloom = 1",       "chromatic_aberration = 1",
-                           "fast_gpu_memory = 1",    "fewer_gpu_waits = 1"};
+                           "fast_gpu_memory = 1",    "fewer_gpu_waits = 1", "pin_scene_quality = 0", "render_above_1080p = 0"};
     for (const char* l : lines) CHECK_MSG(text.find(std::string("\n") + l + "\n") != std::string::npos, l);
     // Every display value comes back from the written file.
     Settings back;
@@ -898,6 +939,23 @@ NXTEST(default_settings_text_has_display_keys) {
     CHECK(back.display.bloom == s.display.bloom);
     CHECK(back.display.fast_gpu_memory == s.display.fast_gpu_memory);
     CHECK(back.display.fewer_gpu_waits == s.display.fewer_gpu_waits);
+}
+
+NXTEST(vsync_explicit_is_optional_and_round_trips) {
+    Settings s;
+    std::string err;
+    REQUIRE_MSG(parse_settings("[display]\nvsync = 0\n", &s, &err), err);
+    CHECK(!s.display.vsync_explicit);
+    REQUIRE_MSG(parse_settings("[display]\nvsync = 1\nvsync_explicit = 1\n", &s, &err), err);
+    CHECK(s.display.vsync);
+    CHECK(s.display.vsync_explicit);
+    const std::string text = format_settings(s);
+    CHECK(text.find("\nvsync_explicit = 1\n") != std::string::npos);
+    Settings r;
+    REQUIRE_MSG(parse_settings(text, &r, &err), err);
+    CHECK(r.display.vsync_explicit);
+    CHECK(same_settings(s, r));
+    CHECK_EQ(format_settings(r), text);
 }
 
 NXTEST(display_render_keys_parse) {

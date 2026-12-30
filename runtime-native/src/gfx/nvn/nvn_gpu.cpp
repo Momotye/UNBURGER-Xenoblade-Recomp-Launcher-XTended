@@ -45,6 +45,7 @@
 #include "nvn_gpu_internal.h"
 #include "nvn_impl.h"
 #include "nvn_pipeline.h"
+#include "nvn_xb3_shaders.h"
 #include "nvn_pool_policy.h"
 #include "nvn_present_pass.h"
 #include "extras/output_pass.h"
@@ -2082,6 +2083,8 @@ void tear_down() {
     gp->qcv.notify_all();
     if (gp->th.joinable()) gp->th.join();
     cmdq::stop();
+    reset_render_quality_state();
+    xb3_shader_fix_session_reset();
     nxrt::screenshot::shutdown();   // joins the PNG worker before the read-back buffers' device is destroyed
     gfx::Device& d = *gp->dev;
     vkDeviceWaitIdle(d.device());
@@ -2247,6 +2250,28 @@ uint64_t render_quality_applied_epoch() {
 bool render_quality_live_supported() {
     return be::gpu::render_quality_live_supported_impl();
 }
+
+bool rendered_scene_size(int* w, int* h) {
+    return be::gpu::rendered_scene_size_impl(w, h);
+}
+
+void cancel_render_quality_live() {
+    be::gpu::cancel_pending_render_quality();
+}
+
+void reset_render_quality_live() {
+    be::gpu::reset_render_quality_state();
+}
+
+SceneDisplayExtent display_scene_extent(const GameViewportInfo& gvi, uint32_t frame_w, uint32_t frame_h) {
+    const uint32_t game_w = gvi.base_w > 0 ? gvi.base_w : frame_w;
+    const uint32_t game_h = gvi.base_h > 0 ? gvi.base_h : frame_h;
+    int own_w = 0, own_h = 0;
+    if (rendered_scene_size(&own_w, &own_h) && own_w > 0 && own_h > 0)
+        return {static_cast<uint32_t>(own_w), static_cast<uint32_t>(own_h)};
+    return {gvi.render_w > 0 ? gvi.render_w : game_w, gvi.render_h > 0 ? gvi.render_h : game_h};
+}
+
 BackendStats backend_stats() {
     BackendStats s;
     if (!be::gpu::active()) return s;

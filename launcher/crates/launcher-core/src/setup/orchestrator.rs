@@ -3055,7 +3055,13 @@ impl SetupOrchestrator<'_> {
                 .native_build_script
                 .clone()
                 .or_else(|| std::env::var_os("XC3_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
-            let script = crate::setup::xb3::resolve_xb3_build_script(explicit.as_deref(), None);
+            let script = match crate::setup::xb3::resolve_xb3_build_script_state(
+                explicit.as_deref(),
+                None,
+            ) {
+                Ok(script) => script,
+                Err(detail) => return Err(fail(SetupFailure::NativeBuild, detail)),
+            };
             let capability = crate::setup::xb3::probe_xb3_native_build(
                 self.native.host_is_linux,
                 &request.install_root,
@@ -3067,7 +3073,13 @@ impl SetupOrchestrator<'_> {
                 .native_build_script
                 .clone()
                 .or_else(|| std::env::var_os("XC1_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
-            let script = crate::setup::xb1::resolve_xb1_build_script(explicit.as_deref(), None);
+            let script = match crate::setup::xb1::resolve_xb1_build_script_state(
+                explicit.as_deref(),
+                None,
+            ) {
+                Ok(script) => script,
+                Err(detail) => return Err(fail(SetupFailure::NativeBuild, detail)),
+            };
             let capability = crate::setup::xb1::probe_xb1_native_build(
                 self.native.host_is_linux,
                 &request.install_root,
@@ -3079,7 +3091,13 @@ impl SetupOrchestrator<'_> {
                 .native_build_script
                 .clone()
                 .or_else(|| std::env::var_os("XCX_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
-            let script = crate::setup::xcx::resolve_xcx_build_script(explicit.as_deref(), None);
+            let script = match crate::setup::xcx::resolve_xcx_build_script_state(
+                explicit.as_deref(),
+                None,
+            ) {
+                Ok(script) => script,
+                Err(detail) => return Err(fail(SetupFailure::NativeBuild, detail)),
+            };
             let capability = crate::setup::xcx::probe_xcx_native_build(
                 self.native.host_is_linux,
                 &request.install_root,
@@ -3091,8 +3109,13 @@ impl SetupOrchestrator<'_> {
                 .native_build_script
                 .clone()
                 .or_else(|| std::env::var_os("XC2_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
-            let script =
-                crate::setup::native_build::resolve_build_script(explicit.as_deref(), None);
+            let script = match crate::setup::native_build::resolve_build_script_state(
+                explicit.as_deref(),
+                None,
+            ) {
+                Ok(script) => script,
+                Err(detail) => return Err(fail(SetupFailure::NativeBuild, detail)),
+            };
             let capability = crate::setup::native_build::probe_native_build(
                 self.native.host_is_linux,
                 &request.install_root,
@@ -6438,12 +6461,20 @@ fn xb3_current_identity(
             ));
         }
     }
-    let Some(script) = crate::setup::xb3::resolve_xb3_build_script(explicit.as_deref(), None)
-    else {
-        return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
-            "no XC3 native build script: a packaged deploy has no sources to recompute the link identity from"
-                .into(),
-        ));
+    let script = match crate::setup::xb3::resolve_xb3_build_script_state(explicit.as_deref(), None)
+    {
+        Ok(Some(script)) => script,
+        Ok(None) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
+                "no XC3 native build script: a packaged deploy has no sources to recompute the link identity from"
+                    .into(),
+            ));
+        }
+        Err(detail) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                detail,
+            ));
+        }
     };
     let (runtime_native, upstream) = match xb3_build_roots(&script, options) {
         Ok(roots) => roots,
@@ -6493,12 +6524,22 @@ fn xb2_current_identity(
             ));
         }
     }
-    let Some(script) = crate::setup::native_build::resolve_build_script(explicit.as_deref(), None)
-    else {
-        return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
-            "no XC2 native build script: a packaged deploy has no sources to recompute the link identity from"
-                .into(),
-        ));
+    let script = match crate::setup::native_build::resolve_build_script_state(
+        explicit.as_deref(),
+        None,
+    ) {
+        Ok(Some(script)) => script,
+        Ok(None) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
+                "no XC2 native build script: a packaged deploy has no sources to recompute the link identity from"
+                    .into(),
+            ));
+        }
+        Err(detail) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                detail,
+            ));
+        }
     };
     let (runtime_native, upstream) = match native_build_roots(&script, options) {
         Ok(roots) => roots,
@@ -6577,12 +6618,20 @@ fn xb1_current_identity(
             ));
         }
     }
-    let Some(script) = crate::setup::xb1::resolve_xb1_build_script(explicit.as_deref(), None)
-    else {
-        return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
-            "no XB1 native build script: a packaged deploy has no sources to recompute the link identity from"
-                .into(),
-        ));
+    let script = match crate::setup::xb1::resolve_xb1_build_script_state(explicit.as_deref(), None)
+    {
+        Ok(Some(script)) => script,
+        Ok(None) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
+                "no XB1 native build script: a packaged deploy has no sources to recompute the link identity from"
+                    .into(),
+            ));
+        }
+        Err(detail) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                detail,
+            ));
+        }
     };
     let (runtime_native, upstream) = match xb1_build_roots(&script, options) {
         Ok(roots) => roots,
@@ -6661,12 +6710,20 @@ fn xcx_current_identity(
             ));
         }
     }
-    let Some(script) = crate::setup::xcx::resolve_xcx_build_script(explicit.as_deref(), None)
-    else {
-        return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
-            "no XBX native build script: a packaged deploy has no sources to recompute the link identity from"
-                .into(),
-        ));
+    let script = match crate::setup::xcx::resolve_xcx_build_script_state(explicit.as_deref(), None)
+    {
+        Ok(Some(script)) => script,
+        Ok(None) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
+                "no XBX native build script: a packaged deploy has no sources to recompute the link identity from"
+                    .into(),
+            ));
+        }
+        Err(detail) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                detail,
+            ));
+        }
     };
     let (runtime_native, upstream) = match xcx_build_roots(&script, options) {
         Ok(roots) => roots,

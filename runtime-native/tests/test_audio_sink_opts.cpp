@@ -315,6 +315,69 @@ NXTEST(sdl_headroom_defaults_clamps_frames_and_guest_queue) {
     CHECK_EQ(sdl_guest_queued_frames(4992, 0), 4992u);
 }
 
+NXTEST(sdl_output_layout_guard_requires_current_51_with_lfe) {
+    using namespace nxrt::audio;
+    SdlLayoutFacts base;
+    base.requested_channels = 6;
+    base.resolved_device_format_ok = true;
+    base.resolved_device_channels = 6;
+    base.opened_device_present = true;
+    base.device_format_ok = true;
+    base.opened_device_channels = 6;
+    base.stream_format_ok = true;
+    base.stream_input_channels = 6;
+    base.stream_output_channels = 6;
+    CHECK(sdl_layout_is_51(base));
+
+    SdlLayoutFacts f = base;
+    f.requested_channels = 2;   // stereo game stream
+    CHECK(!sdl_layout_is_51(f));
+    f = base;
+    f.resolved_device_format_ok = false;   // resolved device format query failed
+    CHECK(!sdl_layout_is_51(f));
+    f = base;
+    f.resolved_device_channels = 2;   // default or selected device moved to stereo or headphones
+    CHECK(!sdl_layout_is_51(f));
+    f = base;
+    f.opened_device_present = false;   // missing stream device id
+    CHECK(!sdl_layout_is_51(f));
+    f = base;
+    f.device_format_ok = false;   // opened device format query failed
+    CHECK(!sdl_layout_is_51(f));
+    f = base;
+    f.opened_device_channels = 2;   // stereo or headphones on the opened logical device
+    CHECK(!sdl_layout_is_51(f));
+    f = base;
+    f.stream_format_ok = false;   // stream format query failed
+    CHECK(!sdl_layout_is_51(f));
+    f = base;
+    f.stream_input_channels = 2;
+    CHECK(!sdl_layout_is_51(f));
+    f = base;
+    f.stream_output_channels = 2;   // SDL downmixes the stream output
+    CHECK(!sdl_layout_is_51(f));
+    f = base;
+    f.opened_device_channels = 8;   // a 7.1 layout is not the 5.1 layout
+    CHECK(!sdl_layout_is_51(f));
+    f = base;
+    f.stream_output_channels = 8;
+    CHECK(!sdl_layout_is_51(f));
+    f = base;
+    CHECK(sdl_layout_is_51(f));   // a later verified 5.1 transition returns to 5.1
+
+    const int identity[] = {0, 1, 2, 3, 4, 5};
+    const int muted_lfe[] = {0, 1, 2, -1, 4, 5};
+    const int swapped[] = {0, 1, 2, 4, 3, 5};
+    const int short_map[] = {0, 1, 2, 3};
+    CHECK(sdl_channel_map_preserves_lfe(nullptr, 0, false));   // SDL default identity map
+    CHECK(!sdl_channel_map_preserves_lfe(nullptr, 0, true));   // NULL with an SDL error is unverified
+    CHECK(sdl_channel_map_preserves_lfe(identity, 6));
+    CHECK(sdl_channel_map_preserves_lfe(identity, 6, true));   // a returned map remains inspectable
+    CHECK(!sdl_channel_map_preserves_lfe(muted_lfe, 6));
+    CHECK(!sdl_channel_map_preserves_lfe(swapped, 6));
+    CHECK(!sdl_channel_map_preserves_lfe(short_map, 4));
+}
+
 namespace {
 
 class FixedQueueSink final : public nxrt::audio::AudioSink {

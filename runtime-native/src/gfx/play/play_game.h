@@ -77,9 +77,26 @@ struct GamePlay {
     uint64_t frame_update = 0;       // entry hook site (offset in main): once per rendered frame, on the main thread; 0 = play mode is never pumped
     // The game layer sizes its 3D scene targets itself from the F1 render-quality preset (and publishes the exact size through
     // gfx::tuning fixed_scene_width/height). NVN must then not scale that scene a second time: the live render-quality state keeps the
-    // published size (or derives it from the preset) and attachment_scale() leaves a scene texture of exactly that size at 1x, while the
-    // upscaler's output (Texture::is_reconstruction_output) still resolves to the output size. False = the shared NVN scaling path.
+    // published size (or derives it from the preset) and attachment_scale() leaves a scene texture of exactly that size at 1x on the
+    // stock path, or applies the verified host factor up or down, while the upscaler's output (Texture::is_reconstruction_output)
+    // still resolves to the output size. False = the shared NVN scaling path.
     bool fixed_render_resolution = false;
+    // With fixed_render_resolution: the title also supports the share-less console preset (its own dynamic resolution).
+    // Without this, a saved console choice is hydrated as native because the title only knows fixed presets.
+    bool fixed_render_resolution_console = false;
+    // The game takes its frame rate and the length of its logic step from the frame limit ([display] fps_limit), so the limit can be
+    // above 60 without speeding the game up. 0 and auto mean the game's own 60 fps. Every other limit needs the title's high-rate
+    // hooks installed and verified: high_rate_ready reports that. nullptr = only 60 fps.
+    bool steps_at_frame_limit = false;
+    bool (*high_rate_ready)() = nullptr;
+    // The title supports the explicit scene-quality pin ([display] pin_scene_quality), off by default.
+    bool scene_quality_pin = false;
+    // The title supports the explicit host-scale opt-in ([display] render_above_1080p), off by default.
+    bool render_above_1080p = false;
+    // With fixed_render_resolution: the scene size the title builds (or, with the verified host-scale opt-in, renders from the
+    // scene published at start-up, including a live switch to a lower share) for a render-quality share at an output size (its
+    // floor and cap applied). F1 then lists the sizes that really differ in place of percentages. nullptr = percentages.
+    bool (*scene_size)(int out_w, int out_h, double share, bool render_above_1080p, int* w, int* h) = nullptr;
     // Before the frame-boundary hook is added: hooks that do not need the host (display options, the tone curve). window_w/h: the client size.
     void (*install_render)(uint64_t base, const DisplaySettings& d, int window_w, int window_h) = nullptr;
     // After it: input, camera, lock-on, menu widgets.

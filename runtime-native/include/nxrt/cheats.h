@@ -46,6 +46,8 @@ void init_from_config(uint64_t main_base = 0);
 
 // Records the mapped `main` NSO build_id and `.text` end offset directly from nso.cpp (used when `--exefs` is passed on CLI without `[fs] exefs`).
 void register_main_nso(const std::string& build_id, uint64_t text_end);
+// The build id recorded for the mapped main NSO, lower-case hex; empty when no main NSO was recorded.
+std::string main_build_id();
 
 // Executes all loaded cheat programs once using `held_buttons` (nn::hid::NpadButton bits) and active region bases.
 void tick_with_buttons(uint64_t held_buttons);

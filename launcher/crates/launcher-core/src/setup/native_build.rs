@@ -586,49 +586,145 @@ impl NativeBuildCapability {
     }
 }
 
-/// Resolve the build script from an explicit path, the repository root, the launcher's working
-/// directory or the source closure a packaged launcher carries beside its executable
-/// (`usr/share/xenoblade-launcher/runtime-native`). `None` means the native build cannot be
-/// started; no Windows fallback is attempted.
-pub fn resolve_build_script(explicit: Option<&Path>, repo_root: Option<&Path>) -> Option<PathBuf> {
+/// Resolve a native Linux title build script.
+///
+/// Resolution order:
+///
+/// 1. a valid explicit path; an invalid explicit path is refused without a fallback;
+/// 2. a supplied repository root and its ancestors;
+/// 3. a recognized packaged launcher layout: the running executable under `usr/bin`, or a sibling
+///    `usr/share/xenoblade-launcher` or legacy `usr/share/xc2-launcher`. Only the exact
+///    `<share>/<script_rel>` path is accepted, and a recognized package with a missing script is
+///    refused without a checkout fallback;
+/// 4. the current working directory and its ancestors;
+/// 5. the running executable's directory and its ancestors in a development layout.
+///
+/// `Ok(None)` means no script was found outside a recognized package layout. `Err` means an
+/// explicit path or a recognized package is broken and must not fall back.
+pub(crate) fn resolve_native_build_script(
+    script_rel: &str,
+    explicit: Option<&Path>,
+    repo_root: Option<&Path>,
+    exe: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
     if let Some(path) = explicit {
-        return path.is_file().then(|| path.to_path_buf());
+        if path.is_file() {
+            return Ok(Some(path.to_path_buf()));
+        }
+        return Err(format!(
+            "native build script {} does not exist",
+            path.display()
+        ));
     }
-    let mut roots = Vec::new();
     if let Some(root) = repo_root {
-        roots.push(root.to_path_buf());
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            roots.extend(packaged_runtime_roots(parent));
-            roots.push(parent.to_path_buf());
+        if let Some(found) = find_script_in_ancestors(root, script_rel) {
+            return Ok(Some(found));
         }
     }
-    for root in roots {
-        for ancestor in root.ancestors() {
-            let candidate = ancestor.join(NATIVE_BUILD_SCRIPT_REL);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    let exe = exe.map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+    if let Some(exe) = exe.as_deref() {
+        if let Some(resolution) = packaged_build_script(exe, script_rel) {
+            return resolution.map(Some);
         }
     }
-    None
+    if let Some(root) = cwd {
+        if let Some(found) = find_script_in_ancestors(root, script_rel) {
+            return Ok(Some(found));
+        }
+    }
+    if let Some(parent) = exe.as_deref().and_then(Path::parent) {
+        if let Some(found) = find_script_in_ancestors(parent, script_rel) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+fn find_script_in_ancestors(root: &Path, script_rel: &str) -> Option<PathBuf> {
+    root.ancestors()
+        .map(|ancestor| ancestor.join(script_rel))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Source-closure roots a packaged launcher carries next to its executable. An AppImage mounts
 /// the launcher at `<root>/usr/bin/xenoblade-launcher` and the runtime sources at
 /// `<root>/usr/share/xenoblade-launcher/runtime-native`; the legacy directory name is accepted
-/// for an older install. The returned paths are only candidates; the caller checks the script.
+/// for an older install. The returned paths are exact existing roots, not their ancestors.
 pub(crate) fn packaged_runtime_roots(exe_dir: &Path) -> Vec<PathBuf> {
-    let share = exe_dir.join("..").join("share");
+    let Some(usr) = exe_dir.parent() else {
+        return Vec::new();
+    };
+    let share = usr.join("share");
     ["xenoblade-launcher", "xc2-launcher"]
         .iter()
         .map(|name| share.join(name))
         .filter(|path| path.is_dir())
         .collect()
+}
+
+/// Resolve the packaged script when the running executable belongs to a packaged launcher layout.
+/// `None` means this is not a recognized package layout and source discovery may proceed.
+fn packaged_build_script(exe: &Path, script_rel: &str) -> Option<Result<PathBuf, String>> {
+    let exe_dir = exe.parent()?;
+    let usr = exe_dir.parent()?;
+    let roots = packaged_runtime_roots(exe_dir);
+    let usr_bin = exe_dir.file_name().and_then(|name| name.to_str()) == Some("bin")
+        && usr.file_name().and_then(|name| name.to_str()) == Some("usr");
+    if !usr_bin && roots.is_empty() {
+        return None;
+    }
+    let Some(root) = roots.first() else {
+        return Some(Err(format!(
+            "the packaged launcher at {} has no sibling share/xenoblade-launcher or share/xc2-launcher runtime sources; refusing to use a checkout runtime-native",
+            usr.display()
+        )));
+    };
+    let candidate = root.join(script_rel);
+    if candidate.is_file() {
+        Some(Ok(candidate))
+    } else {
+        Some(Err(format!(
+            "the packaged launcher at {} is missing {}; refusing to use a checkout runtime-native",
+            usr.display(),
+            candidate.display()
+        )))
+    }
+}
+
+/// Resolve the current process's native Linux build script through the shared resolver.
+pub(crate) fn resolve_build_script_for_current_process(
+    script_rel: &str,
+    explicit: Option<&Path>,
+    repo_root: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    resolve_native_build_script(
+        script_rel,
+        explicit,
+        repo_root,
+        exe.as_deref(),
+        cwd.as_deref(),
+    )
+}
+
+/// Resolve the XC2 build script from an explicit path, the repository root, a recognized packaged
+/// launcher source closure, the launcher's working directory or executable ancestry. `None` means
+/// the native build cannot be started; no Windows fallback is attempted.
+pub fn resolve_build_script(explicit: Option<&Path>, repo_root: Option<&Path>) -> Option<PathBuf> {
+    resolve_build_script_state(explicit, repo_root)
+        .ok()
+        .flatten()
+}
+
+/// Resolver result used by Setup to keep an invalid explicit path or a broken packaged script
+/// distinct from a development launcher with no script available.
+pub(crate) fn resolve_build_script_state(
+    explicit: Option<&Path>,
+    repo_root: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    resolve_build_script_for_current_process(NATIVE_BUILD_SCRIPT_REL, explicit, repo_root)
 }
 
 /// Derive the `runtime-native` source root from the build script location the same way Setup
@@ -642,9 +738,10 @@ pub fn runtime_native_root_for_script(script: &Path) -> Option<PathBuf> {
 }
 
 /// Resolve the `runtime-native` source root used for the last native build. The resolution order
-/// matches Setup: `XC2_NATIVE_BUILD_SCRIPT` when set, else the repository, working directory or
-/// packaged launcher source closure. The runtime reads `XC2_RUNTIME_NATIVE_DIR` to find
-/// `tools/pbr` when no launcher environment is inherited from the AppImage mount.
+/// matches Setup: `XC2_NATIVE_BUILD_SCRIPT` when set, else a recognized packaged launcher source
+/// closure, the working directory or executable ancestry. The runtime reads
+/// `XC2_RUNTIME_NATIVE_DIR` to find `tools/pbr` when no launcher environment is inherited from the
+/// AppImage mount.
 pub fn resolve_runtime_native_root() -> Option<PathBuf> {
     let explicit = std::env::var_os("XC2_NATIVE_BUILD_SCRIPT").map(PathBuf::from);
     let script = resolve_build_script(explicit.as_deref(), None)?;
@@ -2205,6 +2302,228 @@ mod tests {
         )
         .unwrap();
         assert_eq!(packaged_runtime_roots(&bin).len(), 2);
+    }
+
+    const TITLE_SCRIPT_RELS: [&str; 4] = [
+        NATIVE_BUILD_SCRIPT_REL,
+        crate::setup::xb1::XB1_NATIVE_BUILD_SCRIPT_REL,
+        crate::setup::xb3::XB3_NATIVE_BUILD_SCRIPT_REL,
+        crate::setup::xcx::XCX_NATIVE_BUILD_SCRIPT_REL,
+    ];
+
+    type BuildScriptResolver = fn(Option<&Path>, Option<&Path>) -> Option<PathBuf>;
+
+    fn write_title_scripts(root: &Path) -> Vec<PathBuf> {
+        TITLE_SCRIPT_RELS
+            .iter()
+            .map(|rel| {
+                let path = root.join(rel);
+                write(&path, b"#!/bin/sh\n");
+                path
+            })
+            .collect()
+    }
+
+    fn packaged_executable(root: &Path, name: &str) -> PathBuf {
+        let exe = root.join("package/usr/bin/xenoblade-launcher");
+        write(&exe, b"#!/bin/sh\n");
+        if name == "legacy" {
+            let legacy = root.join("package/usr/share/xc2-launcher");
+            write_title_scripts(&legacy);
+        } else {
+            let share = root.join("package/usr/share/xenoblade-launcher");
+            write_title_scripts(&share);
+        }
+        exe
+    }
+
+    #[test]
+    fn packaged_resolution_prefers_exact_share_for_all_titles_over_checkout() {
+        let root = TempDir::new("resolver-packaged");
+        let package = root.path().join("package");
+        let exe = packaged_executable(root.path(), "current");
+        let share = package.join("usr/share/xenoblade-launcher");
+        let cwd = root.path().join("checkout");
+        write_title_scripts(&cwd);
+        write_title_scripts(&package);
+        for rel in TITLE_SCRIPT_RELS {
+            let expected = share.join(rel);
+            let got = resolve_native_build_script(rel, None, None, Some(&exe), Some(&cwd)).unwrap();
+            assert_eq!(got.as_deref(), Some(expected.as_path()), "{rel}");
+            assert_eq!(
+                runtime_native_root_for_script(expected.as_path()),
+                Some(share.join("runtime-native")),
+                "{rel}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_apprun_resolves_packaged_runtime_without_checkout() {
+        use std::os::unix::fs::symlink;
+        let root = TempDir::new("resolver-apprun");
+        let _ = packaged_executable(root.path(), "current");
+        let apprun = root.path().join("package/AppRun");
+        symlink("usr/bin/xenoblade-launcher", &apprun).unwrap();
+        let share = root.path().join("package/usr/share/xenoblade-launcher");
+        let cwd = root.path().join("checkout");
+        write_title_scripts(&cwd);
+        for rel in TITLE_SCRIPT_RELS {
+            let expected = share.join(rel);
+            let got =
+                resolve_native_build_script(rel, None, None, Some(&apprun), Some(&cwd)).unwrap();
+            assert_eq!(got.as_deref(), Some(expected.as_path()), "{rel}");
+        }
+    }
+
+    #[test]
+    fn legacy_packaged_share_root_is_supported_for_all_titles() {
+        let root = TempDir::new("resolver-legacy");
+        let exe = packaged_executable(root.path(), "legacy");
+        let legacy = root.path().join("package/usr/share/xc2-launcher");
+        let cwd = root.path().join("checkout");
+        write_title_scripts(&cwd);
+        for rel in TITLE_SCRIPT_RELS {
+            let expected = legacy.join(rel);
+            let got = resolve_native_build_script(rel, None, None, Some(&exe), Some(&cwd)).unwrap();
+            assert_eq!(got.as_deref(), Some(expected.as_path()), "{rel}");
+        }
+    }
+
+    #[test]
+    fn recognized_packaged_layout_with_missing_script_fails_closed() {
+        let root = TempDir::new("resolver-broken-package");
+        let package = root.path().join("package");
+        let exe = package.join("usr/bin/xenoblade-launcher");
+        write(&exe, b"#!/bin/sh\n");
+        let cwd = root.path().join("checkout");
+        write_title_scripts(&cwd);
+        write_title_scripts(&package);
+        for rel in TITLE_SCRIPT_RELS {
+            let error =
+                resolve_native_build_script(rel, None, None, Some(&exe), Some(&cwd)).unwrap_err();
+            assert!(error.contains("packaged launcher"), "{error}");
+            assert!(
+                error.contains("refusing to use a checkout runtime-native"),
+                "{error}"
+            );
+        }
+        let share = package.join("usr/share/xenoblade-launcher");
+        write(&share.join("manifest.json"), b"{}\n");
+        let legacy = package.join("usr/share/xc2-launcher");
+        write_title_scripts(&legacy);
+        for rel in TITLE_SCRIPT_RELS {
+            let error =
+                resolve_native_build_script(rel, None, None, Some(&exe), Some(&cwd)).unwrap_err();
+            assert!(error.contains("packaged launcher"), "{error}");
+            assert!(error.contains("missing"), "{error}");
+        }
+    }
+
+    #[test]
+    fn explicit_build_script_override_wins_and_invalid_override_does_not_fall_back() {
+        let root = TempDir::new("resolver-explicit");
+        let exe = packaged_executable(root.path(), "current");
+        let cwd = root.path().join("checkout");
+        write_title_scripts(&cwd);
+        let explicit = root.path().join("custom-build-script.sh");
+        write(&explicit, b"#!/bin/sh\n");
+        let missing = root.path().join("missing-build-script.sh");
+        for rel in TITLE_SCRIPT_RELS {
+            let got =
+                resolve_native_build_script(rel, Some(&explicit), None, Some(&exe), Some(&cwd))
+                    .unwrap();
+            assert_eq!(got.as_deref(), Some(explicit.as_path()), "{rel}");
+            let error =
+                resolve_native_build_script(rel, Some(&missing), None, Some(&exe), Some(&cwd))
+                    .unwrap_err();
+            assert!(error.contains("native build script"), "{error}");
+            assert!(error.contains("does not exist"), "{error}");
+        }
+    }
+
+    #[test]
+    fn title_resolver_wrappers_keep_explicit_override_and_failure_semantics() {
+        let root = TempDir::new("resolver-wrappers");
+        let explicit = root.path().join("custom-build-script.sh");
+        write(&explicit, b"#!/bin/sh\n");
+        let missing = root.path().join("missing-build-script.sh");
+        let resolvers: [BuildScriptResolver; 4] = [
+            resolve_build_script,
+            crate::setup::xb1::resolve_xb1_build_script,
+            crate::setup::xb3::resolve_xb3_build_script,
+            crate::setup::xcx::resolve_xcx_build_script,
+        ];
+        for resolver in resolvers {
+            assert_eq!(
+                resolver(Some(&explicit), None).as_deref(),
+                Some(explicit.as_path())
+            );
+            assert_eq!(resolver(Some(&missing), None), None);
+        }
+    }
+
+    #[test]
+    fn source_development_resolution_keeps_repo_cwd_and_executable_fallback() {
+        let root = TempDir::new("resolver-source");
+        let repo = root.path().join("repo");
+        let cwd = root.path().join("cwd");
+        let dev = root.path().join("dev");
+        write_title_scripts(&repo);
+        write_title_scripts(&cwd);
+        write_title_scripts(&dev);
+        let exe = dev.join("target/debug/xenoblade-launcher");
+        write(&exe, b"#!/bin/sh\n");
+        for rel in TITLE_SCRIPT_RELS {
+            let from_repo =
+                resolve_native_build_script(rel, None, Some(&repo), Some(&exe), Some(&cwd));
+            assert_eq!(
+                from_repo.unwrap().as_deref(),
+                Some(repo.join(rel).as_path()),
+                "{rel}"
+            );
+            let from_cwd = resolve_native_build_script(rel, None, None, Some(&exe), Some(&cwd));
+            assert_eq!(
+                from_cwd.unwrap().as_deref(),
+                Some(cwd.join(rel).as_path()),
+                "{rel}"
+            );
+            let from_exe = resolve_native_build_script(rel, None, None, Some(&exe), None);
+            assert_eq!(
+                from_exe.unwrap().as_deref(),
+                Some(dev.join(rel).as_path()),
+                "{rel}"
+            );
+        }
+        let empty = TempDir::new("resolver-empty");
+        for rel in TITLE_SCRIPT_RELS {
+            assert_eq!(
+                resolve_native_build_script(rel, None, None, None, Some(empty.path())).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn packaged_resolution_keeps_existing_native_manifest_paths() {
+        let root = Path::new("/g");
+        for game in [
+            crate::game::GameKind::Xc1,
+            crate::game::GameKind::Xc2,
+            crate::game::GameKind::Xc3,
+            crate::game::GameKind::Xcx,
+        ] {
+            assert_eq!(
+                crate::setup::target_manifest_path(
+                    root,
+                    game,
+                    crate::runtime::BuildTarget::LinuxGnu
+                ),
+                root.join("build/native/install-manifest.json"),
+                "{game}"
+            );
+        }
     }
 
     #[test]

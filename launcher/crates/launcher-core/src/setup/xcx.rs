@@ -469,37 +469,28 @@ pub fn xcx_prepare_command(
     command
 }
 
-/// Resolve the XBX native build script from an explicit path, the repository root, the current
-/// working directory or the source closure a packaged launcher carries beside its executable.
+/// Resolve the XBX native build script from an explicit path, the repository root, a recognized
+/// packaged launcher source closure, the current working directory or executable ancestry.
 pub fn resolve_xcx_build_script(
     explicit: Option<&Path>,
     repo_root: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(path) = explicit {
-        return path.is_file().then(|| path.to_path_buf());
-    }
-    let mut roots = Vec::new();
-    if let Some(root) = repo_root {
-        roots.push(root.to_path_buf());
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            roots.extend(crate::setup::native_build::packaged_runtime_roots(parent));
-            roots.push(parent.to_path_buf());
-        }
-    }
-    for root in roots {
-        for ancestor in root.ancestors() {
-            let candidate = ancestor.join(XCX_NATIVE_BUILD_SCRIPT_REL);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    resolve_xcx_build_script_state(explicit, repo_root)
+        .ok()
+        .flatten()
+}
+
+/// Resolver result used by Setup to distinguish an invalid explicit path or a broken packaged
+/// script from a development launcher with no script available.
+pub(crate) fn resolve_xcx_build_script_state(
+    explicit: Option<&Path>,
+    repo_root: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    crate::setup::native_build::resolve_build_script_for_current_process(
+        XCX_NATIVE_BUILD_SCRIPT_REL,
+        explicit,
+        repo_root,
+    )
 }
 
 /// Locate the XBX lift sites directory. The build script stages `<install>/app/xcx/sites`;

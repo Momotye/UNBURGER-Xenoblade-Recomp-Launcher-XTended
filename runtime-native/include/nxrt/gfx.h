@@ -352,7 +352,8 @@ public:
     void set_scene_camera(const float vp[16]);
 
     // Present mode. The request is remembered; the mode in use is the closest the surface supports (Mailbox -> Immediate ->
-    // Fifo, Immediate -> Mailbox -> Fifo, FifoRelaxed -> Fifo). Recreates the swapchain; false if recreation failed.
+    // Fifo, Immediate -> Mailbox -> Fifo, FifoRelaxed -> Fifo). Recreates the swapchain; false if recreation failed,
+    // in which case the request stays pending for a later call or the next begin_frame.
     bool set_present_mode(PresentMode m);
     PresentMode requested_present_mode() const;
     PresentMode present_mode() const;                 // in use

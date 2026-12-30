@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <set>
@@ -36,9 +37,12 @@
 #include "nvn_texdata.h"
 #include "nvn_texprep.h"
 #include "nvn_texture_layout.h"
+#include "nxrt/game.h"
 #include "nxrt/gfx.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/nvn_backend.h"
+#include "nxrt/render_quality.h"
+#include "play/play_game.h"
 #include "tegra_tiling.h"
 #include "test_framework.h"
 NXTEST_GROUP(gfx_nvn_texgpu)
@@ -223,6 +227,43 @@ void teardown(Rig& r) {
     CHECK_EQ(r.dev->memory_stats().allocations, r.baseline_allocs);
     r.dev.reset();
 }
+
+// A synthetic fixed-scene title configured through the same game, tuning, config and NVN calls the game build uses; the
+// fixture restores the process state after the case.
+struct FixedSceneQualityFixture {
+    const nxrt::game::Info* previous_game = nxrt::game::current();
+    nxrt::play::GamePlay game_play;
+    nxrt::game::Info game_info;
+    int previous_w = 0, previous_h = 0;
+    bool previous_host = false;
+
+    FixedSceneQualityFixture(const char* config_text, int fixed_w, int fixed_h, bool host_enabled,
+                             bool fixed_resolution = true) {
+        auto& t = nxrt::gfx::tuning();
+        previous_w = t.fixed_scene_width.load(std::memory_order_relaxed);
+        previous_h = t.fixed_scene_height.load(std::memory_order_relaxed);
+        previous_host = t.fixed_scene_host_scale_enabled.load(std::memory_order_relaxed);
+        game_play.fixed_render_resolution = fixed_resolution;
+        game_info.id = "fixed-scene-test";
+        game_info.play = &game_play;
+        nxrt::game::set_current(&game_info);
+        nxrt::config_load_string(config_text);
+        t.fixed_scene_width.store(fixed_w, std::memory_order_relaxed);
+        t.fixed_scene_height.store(fixed_h, std::memory_order_relaxed);
+        t.fixed_scene_host_scale_enabled.store(host_enabled, std::memory_order_release);
+        nxrt::nvn::reset_render_quality_live();
+    }
+
+    ~FixedSceneQualityFixture() {
+        nxrt::nvn::reset_render_quality_live();
+        auto& t = nxrt::gfx::tuning();
+        t.fixed_scene_width.store(previous_w, std::memory_order_relaxed);
+        t.fixed_scene_height.store(previous_h, std::memory_order_relaxed);
+        t.fixed_scene_host_scale_enabled.store(previous_host, std::memory_order_release);
+        nxrt::config_clear();
+        nxrt::game::set_current(previous_game);
+    }
+};
 
 }  // namespace
 
@@ -605,6 +646,71 @@ NXTEST(sampler_tuning) {
         CHECK(gpu::sampler_for(Lin) == lin0);
         set_tuning(0, 1.0f);
         CHECK(gpu::sampler_for(Lin) == lin0);
+    });
+    teardown(r);
+}
+
+// ---- 8c: the XC3 off-upscaler negative material bias drops only material samplers and invalidates the sampler cache -------
+NXTEST(sampler_drop_game_lod_bias) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    gpu::run_on_render_thread([&] {
+        struct Reset {
+            ~Reset() {
+                gfx::tuning().anisotropy.store(0);
+                gfx::tuning().lod_bias.store(0.0f);
+                gfx::tuning().upscale_lod_bias.store(0.0f);
+                gfx::tuning().drop_game_lod_bias.store(false);
+            }
+        } reset;
+        SamplerInfo material;
+        material.min_filter = NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR;
+        material.mag_filter = NVN_MAG_FILTER_LINEAR;
+        material.max_anisotropy = 4.0f;
+        material.lod_bias = -1.5f;
+        SamplerInfo non_material = material;
+        non_material.max_anisotropy = 1.0f;
+        SamplerInfo positive = material;
+        positive.lod_bias = 1.0f;
+        auto set_drop = [](bool value) { gfx::tuning().drop_game_lod_bias.store(value, std::memory_order_relaxed); };
+
+        set_drop(false);
+        const VkSampler base_material = gpu::sampler_for(material);
+        const VkSampler base_non_material = gpu::sampler_for(non_material);
+        const VkSampler base_positive = gpu::sampler_for(positive);
+        CHECK(base_material != VK_NULL_HANDLE);
+        CHECK(base_non_material != VK_NULL_HANDLE);
+        CHECK(base_positive != VK_NULL_HANDLE);
+
+        set_drop(true);
+        const VkSampler dropped_material = gpu::sampler_for(material);
+        CHECK(dropped_material != VK_NULL_HANDLE);
+        CHECK(dropped_material != base_material);
+        CHECK(gpu::sampler_for(non_material) == base_non_material);
+        CHECK(gpu::sampler_for(positive) == base_positive);
+        set_drop(false);
+        CHECK(gpu::sampler_for(material) == base_material);   // cache reuses the original state
+
+        // The player's manual bias still applies with the game's bias cleared.
+        gfx::tuning().lod_bias.store(0.25f, std::memory_order_relaxed);
+        set_drop(false);
+        const VkSampler manual_base = gpu::sampler_for(material);
+        set_drop(true);
+        const VkSampler manual_dropped = gpu::sampler_for(material);
+        CHECK(manual_dropped != manual_base);
+        CHECK(manual_dropped != dropped_material);
+        set_drop(false);
+        gfx::tuning().lod_bias.store(0.0f, std::memory_order_relaxed);
+
+        // The automatic temporal bias still adds on material samplers after the drop.
+        gfx::tuning().upscale_lod_bias.store(-0.5f, std::memory_order_relaxed);
+        set_drop(true);
+        CHECK(gpu::sampler_for(material) != dropped_material);
+        gfx::tuning().upscale_lod_bias.store(0.0f, std::memory_order_relaxed);
+        set_drop(false);
     });
     teardown(r);
 }
@@ -1536,8 +1642,8 @@ NXTEST(attachment_scale_1440p_quality_output_set) {
 }
 
 
-// scale it; the upscaler's output of the same size does not; a non-matching scene still scales; and the present/window target is raised to
-// cover the guest base when presentation crops.
+// A fixed scene of the exact size stays at 1x even when the plain rules would scale it; the upscaler's output of the same size does
+// not; a non-matching scene still scales; and the present/window target is raised to cover the guest base when presentation crops.
 NXTEST(attachment_scale_role_classification) {
     constexpr int T2D = NVN_TEXTURE_TARGET_2D;
     auto near_f = [](float got, float want) { return std::fabs(got - want) < 1e-4f; };
@@ -1562,6 +1668,115 @@ NXTEST(attachment_scale_role_classification) {
     // A window texture larger than the base is left alone (never scaled above 1x by the crop).
     CHECK(near_f(gpu::compute_attachment_scale_roles(1920, 1080, T2D, 0, false, 1, 1, 1.0f, 1.0f, 1920, 0, false, 0,
                                                      0, 0, false, true, 1280, 720, true), 1.0f));
+}
+
+// A verified fixed-scene title (XC3) may opt in to host rendering its 1920x1080 scene and its half/quarter targets at another
+// size, larger or smaller. The stock path (host = 1) stays exactly as before; the opt-in scales those targets uniformly,
+// leaves reconstruction output, display/UI and unrelated targets on their own rules, draws tall display targets at the output
+// height, and still raises a cropped display target to cover the guest base. Other titles publish no fixed scene and are unchanged.
+NXTEST(attachment_scale_fixed_scene_host_scale) {
+    constexpr int T2D = NVN_TEXTURE_TARGET_2D;
+    auto near_f = [](float got, float want) { return std::fabs(got - want) < 1e-4f; };
+    CHECK(near_f(nxrt::fixed_scene_host_scale(1440, 1.0, 1080), 4.0f / 3.0f));
+    CHECK(near_f(nxrt::fixed_scene_host_scale(2160, 1.0, 1080), 2.0f));
+    CHECK(near_f(nxrt::fixed_scene_host_scale(1080, 1.0, 1080), 1.0f));
+    CHECK(near_f(nxrt::fixed_scene_host_scale(1440, 0.5, 720), 1.0f));   // built at the size asked for
+    CHECK(near_f(nxrt::fixed_scene_host_scale(1440, 0.5, 1080), 2.0f / 3.0f));   // live switch down from a 1080-line scene
+    CHECK(near_f(nxrt::fixed_scene_host_scale(1440, 1.0 / 3.0, 1080), 4.0f / 9.0f));
+    CHECK(near_f(nxrt::fixed_scene_host_scale(720, 1.0 / 3.0, 1080), 0.25f));    // lower bound
+    CHECK(near_f(nxrt::fixed_scene_host_scale_for(false, 1440, 0.5, 1080), 1.0f));
+    CHECK(near_f(nxrt::fixed_scene_host_scale(0, 1.0, 1080), 1.0f));
+    CHECK(near_f(nxrt::fixed_scene_host_scale(1440, 0.0, 1080), 1.0f));
+    CHECK(near_f(nxrt::fixed_scene_host_scale(1440, 1.0, 0), 1.0f));
+    CHECK(near_f(nxrt::fixed_scene_host_scale(1440, std::numeric_limits<double>::quiet_NaN(), 1080), 1.0f));
+    CHECK(near_f(nxrt::fixed_scene_host_scale(20000, 1.0, 1080), 4.0f));   // bounded
+    // The generic attachment rule accepts a downscale too, not only the fixed-scene helper.
+    CHECK(near_f(gpu::compute_attachment_scale(1920, 1080, T2D, 0, false, 1, 1, 2.0f / 3.0f, 2.0f / 3.0f, 1920, 0, false, 0),
+                 2.0f / 3.0f));
+    CHECK(near_f(gpu::compute_attachment_scale(960, 540, T2D, 0, false, 1, 1, 2.0f / 3.0f, 2.0f / 3.0f, 1920, 0, false, 0),
+                 2.0f / 3.0f));
+    auto roles = [&](int w, int h, bool recon, bool display, float host, int base_w = 0, int base_h = 0, bool crop = false,
+                     float out = 4.0f / 3.0f, int qh = 1440, int fw = 1920, int fh = 1080, int flags = 0, bool compressed = false) {
+        return gpu::compute_attachment_scale_roles(w, h, T2D, flags, compressed, 1, 1, 1.0f, out, 1920, 0, true, qh, fw, fh,
+                                                   recon, display, base_w, base_h, crop, host);
+    };
+    // Disabled: the 1920x1080-capped scene and every role keep the stock result.
+    CHECK(near_f(roles(1920, 1080, false, false, 1.0f), 1.0f));
+    CHECK(near_f(roles(1920, 1080, false, true, 1.0f), 1.0f));
+    CHECK(near_f(roles(960, 540, false, false, 1.0f), 1.0f));
+    CHECK(near_f(roles(480, 270, false, false, 1.0f), 1.0f));
+    CHECK(near_f(roles(3840, 2160, false, true, 1.0f), 1.0f));
+    CHECK(near_f(roles(1920, 1080, true, false, 1.0f), 4.0f / 3.0f));   // reconstruction output still resolves to the output
+
+    // 1440p native: scene and its half/quarter (including row-aligned) targets; unrelated and rejected targets stay at 1x.
+    const float host1440 = 4.0f / 3.0f;
+    CHECK(near_f(roles(1920, 1080, false, false, host1440), host1440));
+    CHECK(near_f(roles(960, 540, false, false, host1440), host1440));
+    CHECK(near_f(roles(960, 544, false, false, host1440), host1440));    // rows aligned up
+    CHECK(near_f(roles(480, 270, false, false, host1440), host1440));
+    CHECK(near_f(roles(480, 272, false, false, host1440), host1440));
+    CHECK(near_f(roles(1280, 720, false, false, host1440), 1.0f));
+    CHECK(near_f(roles(640, 360, false, false, host1440), 1.0f));        // not a half/quarter scene target
+    CHECK(near_f(roles(320, 180, false, false, host1440), 1.0f));
+    CHECK(near_f(roles(240, 135, false, false, host1440), 1.0f));
+    CHECK(near_f(roles(960, 540, false, false, host1440, 0, 0, false, 4.0f / 3.0f, 1440, 1920, 1080, 0, true), 1.0f));
+    CHECK(near_f(roles(960, 540, false, false, host1440, 0, 0, false, 4.0f / 3.0f, 1440, 1920, 1080, NVN_TEXTURE_FLAGS_LINEAR), 1.0f));
+    CHECK(near_f(roles(960, 544, false, false, host1440), host1440));
+    // Display/UI: an exact-size display target resolves to the output, the 4K-side window target is drawn at 1440p, and the
+    // crop raise still wins when presentation needs to cover a wider/taller base.
+    CHECK(near_f(roles(1920, 1080, false, true, host1440), host1440));
+    CHECK(near_f(roles(3840, 2160, false, true, host1440), 2.0f / 3.0f));
+    CHECK(near_f(roles(3840, 2160, false, true, host1440, 3440, 1440, true), 3440.0f / 3840.0f));
+    CHECK(near_f(roles(3840, 2160, false, true, host1440, 1280, 720, true), 2.0f / 3.0f));
+    CHECK(near_f(roles(960, 540, false, true, host1440, 1920, 1080, true), 1.0f));   // display never takes the scene scale
+
+    // 4K Quality asks for a 2560x1440 rendered scene from the 1920x1080 guest scene; reconstruction and display targets
+    // resolve to the 4K output rather than taking the 4/3 scene factor.
+    const float host4kq = nxrt::fixed_scene_host_scale(2160, 2.0 / 3.0, 1080);
+    CHECK(near_f(host4kq, 4.0f / 3.0f));
+    CHECK(near_f(roles(1920, 1080, false, false, host4kq, 0, 0, false, 2.0f, 2160), host4kq));
+    CHECK(near_f(roles(960, 540, false, false, host4kq, 0, 0, false, 2.0f, 2160), host4kq));
+    CHECK(near_f(roles(1920, 1080, true, false, host4kq, 0, 0, false, 2.0f, 2160), 2.0f));
+    CHECK(near_f(roles(1920, 1080, false, true, host4kq, 0, 0, false, 2.0f, 2160), 2.0f));
+    CHECK(near_f(roles(3840, 2160, false, true, host4kq, 0, 0, false, 2.0f, 2160), 1.0f));
+    // 4K native: host 2x on the scene, reconstruction and display targets (the window texture already is 4K).
+    CHECK(near_f(roles(1920, 1080, false, false, 2.0f, 0, 0, false, 2.0f, 2160), 2.0f));
+    CHECK(near_f(roles(960, 540, false, false, 2.0f, 0, 0, false, 2.0f, 2160), 2.0f));
+    CHECK(near_f(roles(1920, 1080, true, false, 2.0f, 0, 0, false, 2.0f, 2160), 2.0f));
+    CHECK(near_f(roles(1920, 1080, false, true, 2.0f, 0, 0, false, 2.0f, 2160), 2.0f));
+    // Live switches down: the scene and its half/quarter targets shrink together; reconstruction output stays on the
+    // output rule, display/UI is unchanged, and unrelated/guarded targets stay at 1x.
+    const float host2of3 = 2.0f / 3.0f;
+    CHECK(near_f(roles(1920, 1080, false, false, host2of3), host2of3));
+    CHECK(near_f(roles(960, 540, false, false, host2of3), host2of3));
+    CHECK(near_f(roles(960, 544, false, false, host2of3), host2of3));
+    CHECK(near_f(roles(480, 270, false, false, host2of3), host2of3));
+    CHECK(near_f(roles(1280, 720, false, false, host2of3), 1.0f));
+    CHECK(near_f(roles(640, 360, false, false, host2of3), 1.0f));
+    CHECK(near_f(roles(960, 540, false, false, host2of3, 0, 0, false, 4.0f / 3.0f, 1440, 1920, 1080, 0, true), 1.0f));
+    CHECK(near_f(roles(960, 540, false, false, host2of3, 0, 0, false, 4.0f / 3.0f, 1440, 1920, 1080, NVN_TEXTURE_FLAGS_LINEAR), 1.0f));
+    CHECK(near_f(roles(1920, 1080, true, false, host2of3), 4.0f / 3.0f));   // reconstruction output keeps its output scale
+    CHECK(near_f(roles(1920, 1080, false, true, host2of3), 4.0f / 3.0f));   // display/UI never takes the scene factor
+    CHECK(near_f(roles(3840, 2160, false, true, host2of3), 2.0f / 3.0f));
+    const float host4of9 = 4.0f / 9.0f;   // 1440p at 1/3 share from a 1920x1080 guest scene
+    CHECK(near_f(roles(1920, 1080, false, false, host4of9), host4of9));
+    CHECK(near_f(roles(960, 540, false, false, host4of9), host4of9));
+    CHECK(near_f(roles(480, 270, false, false, host4of9), host4of9));
+    CHECK(near_f(roles(1920, 1080, true, false, host4of9), 4.0f / 3.0f));
+    CHECK(near_f(roles(1920, 1080, false, true, host4of9), 4.0f / 3.0f));
+    // The factor is bounded in the role rule as in the helper.
+    CHECK(near_f(roles(1920, 1080, false, false, 0.1f), 0.25f));
+    // Invalid fixed host values fall back to the stock path.
+    CHECK(near_f(roles(1920, 1080, false, false, std::numeric_limits<float>::quiet_NaN()), 1.0f));
+    CHECK(near_f(roles(1920, 1080, false, false, 0.0f), 1.0f));
+    CHECK(near_f(roles(1920, 1080, false, false, -0.5f), 1.0f));
+
+    // No fixed scene (XB2, XB1, XBX, or an unknown build): a host hint changes nothing.
+    for (const float host : {1.0f, 0.5f, 2.0f}) {
+        CHECK(near_f(roles(1280, 720, false, false, host, 0, 0, false, 4.0f / 3.0f, 1440, 0, 0), 1.0f));
+        CHECK(near_f(roles(3840, 2160, false, true, host, 0, 0, false, 4.0f / 3.0f, 1440, 0, 0), 1.0f));
+        CHECK(near_f(roles(960, 540, false, false, host, 0, 0, false, 4.0f / 3.0f, 1440, 0, 0), 1.0f));
+    }
 }
 
 NXTEST(scale_viewport_info_for_overlay) {
@@ -1665,6 +1880,407 @@ NXTEST(hudless_copy_rules) {
         gpu::run_on_render_thread([] { gpu::hudless_shutdown(); });
     }
     teardown(r);
+}
+
+// The live render-quality state over a fixed scene switches the rendered extent both ways, including 1440p at 1/3 share,
+// and publishes one coherent snapshot for the overlay. Bypass and live quality clear each other's flags.
+NXTEST(render_quality_live_switches_fixed_scene_up_and_down) {
+    FixedSceneQualityFixture fx("[am]\nresolution = 2560x1440\n[upscale]\nrender_quality = native\n", 1920, 1080, true);
+    CHECK(nxrt::nvn::render_quality_live_supported());
+    int w = 0, h = 0;
+    CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+    CHECK_EQ(w, 2560);
+    CHECK_EQ(h, 1440);
+    uint64_t epoch = nxrt::nvn::render_quality_applied_epoch();
+    auto live = [&](const char* key, int want_w, int want_h) {
+        CHECK(nxrt::nvn::set_render_quality_live(0, key));
+        gpu::apply_pending_render_quality();
+        ++epoch;
+        CHECK_EQ(nxrt::nvn::render_quality_applied_epoch(), epoch);
+        CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK_EQ(w, want_w);
+        CHECK_EQ(h, want_h);
+        CHECK(std::fabs(gpu::render_scale_live() - 1.0f) < 1e-4f);   // the fixed guest scene keeps its 1x NVN scene scale
+        CHECK(std::fabs(gpu::output_scale_live() - 4.0f / 3.0f) < 1e-4f);
+    };
+    live("performance", 1280, 720);
+    live("ultra_performance", 853, 480);   // 1440p * 1/3 from the 1920x1080 guest scene
+    live("quality", 1707, 960);            // 1920 * 8/9, 1080 * 8/9
+    live("native", 2560, 1440);
+
+    // Bypass keeps the fixed guest scene at 1x; the next live preset returns to the scaled path.
+    CHECK(nxrt::nvn::set_render_quality_bypass_live());
+    gpu::apply_pending_render_quality();
+    ++epoch;
+    CHECK_EQ(nxrt::nvn::render_quality_applied_epoch(), epoch);
+    CHECK(gpu::render_quality_bypass_live());
+    CHECK_EQ(gpu::quality_output_height_live(), 0u);
+    CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+    CHECK_EQ(w, 1920);
+    CHECK_EQ(h, 1080);
+    live("performance", 1280, 720);
+    CHECK(!gpu::render_quality_bypass_live());
+    CHECK_EQ(gpu::quality_output_height_live(), 1440u);
+
+    // The overlay reads the same coherent extent instead of the start-up viewport size.
+    nxrt::nvn::GameViewportInfo gvi;
+    gvi.render_w = 1920;
+    gvi.render_h = 1080;
+    gvi.base_w = 2560;
+    gvi.base_h = 1440;
+    const nxrt::nvn::SceneDisplayExtent shown = nxrt::nvn::display_scene_extent(gvi, 2560, 1440);
+    CHECK_EQ(shown.width, 1280u);
+    CHECK_EQ(shown.height, 720u);
+}
+
+// The fixed-scene live downscale is gated by the verified host opt-in. Off keeps the guest size at 1x, and a title without
+// a fixed scene reports no rendered fixed extent and keeps the shared live scaling path.
+NXTEST(render_quality_live_fixed_scene_gate_and_other_titles) {
+    int w = 0, h = 0;
+    {
+        FixedSceneQualityFixture fx("[am]\nresolution = 2560x1440\n[upscale]\nrender_quality = native\n", 1920, 1080, false);
+        CHECK(nxrt::nvn::render_quality_live_supported());
+        CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK_EQ(w, 1920);
+        CHECK_EQ(h, 1080);
+        CHECK(nxrt::nvn::set_render_quality_live(0, "performance"));
+        gpu::apply_pending_render_quality();
+        CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK_EQ(w, 1920);   // opt-in off: the guest scene is not host-resized
+        CHECK_EQ(h, 1080);
+        nxrt::nvn::GameViewportInfo gvi;
+        gvi.render_w = 1920;
+        gvi.render_h = 1080;
+        gvi.base_w = 2560;
+        gvi.base_h = 1440;
+        CHECK_EQ(nxrt::nvn::display_scene_extent(gvi, 2560, 1440).width, 1920u);
+    }
+    {
+        FixedSceneQualityFixture fx("[am]\nresolution = 2560x1440\n[upscale]\nrender_quality = native\n", 1920, 1080, true, false);
+        CHECK(nxrt::nvn::render_quality_live_supported());
+        CHECK(!nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK(nxrt::nvn::set_render_quality_live(0, "performance"));
+        gpu::apply_pending_render_quality();
+        CHECK(!nxrt::nvn::rendered_scene_size(&w, &h));
+        nxrt::nvn::GameViewportInfo gvi;
+        gvi.render_w = 1280;
+        gvi.render_h = 720;
+        gvi.base_w = 3840;
+        gvi.base_h = 2160;
+        const nxrt::nvn::SceneDisplayExtent shown = nxrt::nvn::display_scene_extent(gvi, 800, 450);
+        CHECK_EQ(shown.width, 1280u);
+        CHECK_EQ(shown.height, 720u);
+    }
+    {
+        // Without a viewport render size the overlay falls back to the base/game extent.
+        nxrt::nvn::GameViewportInfo gvi;
+        gvi.base_w = 1920;
+        gvi.base_h = 1080;
+        const nxrt::nvn::SceneDisplayExtent shown = nxrt::nvn::display_scene_extent(gvi, 800, 450);
+        CHECK_EQ(shown.width, 1920u);
+        CHECK_EQ(shown.height, 1080u);
+    }
+}
+
+// Pending requests are last-wins, can be cancelled without disturbing the active state, and teardown/reset clears both
+// the queue and the active snapshot so re-initialization reads the configuration again.
+NXTEST(render_quality_live_pending_cancel_reset_and_reinit) {
+    FixedSceneQualityFixture fx("[am]\nresolution = 2560x1440\n[upscale]\nrender_quality = native\n", 1920, 1080, true);
+    CHECK(nxrt::nvn::render_quality_live_supported());
+    int w = 0, h = 0;
+    CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+    CHECK_EQ(w, 2560);
+    CHECK_EQ(h, 1440);
+    CHECK_EQ(nxrt::nvn::render_quality_applied_epoch(), 0u);
+
+    // Two requests before the frame boundary: the last one applies exactly once.
+    CHECK(nxrt::nvn::set_render_quality_live(0, "performance"));
+    CHECK(nxrt::nvn::set_render_quality_live(0, "quality"));
+    CHECK_EQ(nxrt::nvn::render_quality_applied_epoch(), 0u);
+    gpu::apply_pending_render_quality();
+    CHECK_EQ(nxrt::nvn::render_quality_applied_epoch(), 1u);
+    CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+    CHECK_EQ(w, 1707);
+    CHECK_EQ(h, 960);
+
+    // Cancelling the queued request keeps the active extent and epoch.
+    CHECK(nxrt::nvn::set_render_quality_live(0, "performance"));
+    nxrt::nvn::cancel_render_quality_live();
+    gpu::apply_pending_render_quality();
+    CHECK_EQ(nxrt::nvn::render_quality_applied_epoch(), 1u);
+    CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+    CHECK_EQ(w, 1707);
+    CHECK_EQ(h, 960);
+
+    // A new request after cancellation still applies.
+    CHECK(nxrt::nvn::set_render_quality_live(0, "performance"));
+    gpu::apply_pending_render_quality();
+    CHECK_EQ(nxrt::nvn::render_quality_applied_epoch(), 2u);
+    CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+    CHECK_EQ(w, 1280);
+    CHECK_EQ(h, 720);
+
+    // Reset cancels a queued request, clears the active snapshot and resets the epoch.
+    CHECK(nxrt::nvn::set_render_quality_live(0, "ultra_performance"));
+    nxrt::nvn::reset_render_quality_live();
+    gpu::apply_pending_render_quality();
+    CHECK_EQ(nxrt::nvn::render_quality_applied_epoch(), 0u);
+    CHECK(!nxrt::nvn::rendered_scene_size(&w, &h));
+
+    // Re-initialization reads the current configuration and starts with a fresh live state.
+    nxrt::config_load_string("[am]\nresolution = 2560x1440\n[upscale]\nrender_quality = quality\n");
+    CHECK(nxrt::nvn::render_quality_live_supported());
+    CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+    CHECK_EQ(w, 1707);
+    CHECK_EQ(h, 960);
+    CHECK_EQ(nxrt::nvn::render_quality_applied_epoch(), 0u);
+    CHECK(nxrt::nvn::set_render_quality_live(0, "native"));
+    gpu::apply_pending_render_quality();
+    CHECK_EQ(nxrt::nvn::render_quality_applied_epoch(), 1u);
+    CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+    CHECK_EQ(w, 2560);
+    CHECK_EQ(h, 1440);
+}
+
+// The derived fixed-scene fallback (used for scene-target exemption when a fixed title published no dimensions) is not
+// reported as the HUD/rendered fixed extent; overlay readout falls back to the viewport values.
+NXTEST(render_quality_live_unpublished_fixed_scene_keeps_fallback_without_readout) {
+    FixedSceneQualityFixture fx("[am]\nresolution = 2560x1440\n[upscale]\nrender_quality = native\n", 0, 0, true);
+    CHECK(nxrt::nvn::render_quality_live_supported());
+    int w = 0, h = 0;
+    CHECK(!nxrt::nvn::rendered_scene_size(&w, &h));
+    CHECK(std::fabs(gpu::render_scale_live() - 1.0f) < 1e-4f);
+    CHECK(std::fabs(gpu::output_scale_live() - 4.0f / 3.0f) < 1e-4f);
+    CHECK_EQ(gpu::quality_output_height_live(), 1440u);
+    CHECK(nxrt::nvn::set_render_quality_live(0, "performance"));
+    gpu::apply_pending_render_quality();
+    CHECK(!nxrt::nvn::rendered_scene_size(&w, &h));
+    nxrt::nvn::GameViewportInfo gvi;
+    gvi.render_w = 1920;
+    gvi.render_h = 1080;
+    gvi.base_w = 2560;
+    gvi.base_h = 1440;
+    const nxrt::nvn::SceneDisplayExtent shown = nxrt::nvn::display_scene_extent(gvi, 2560, 1440);
+    CHECK_EQ(shown.width, 1920u);
+    CHECK_EQ(shown.height, 1080u);
+}
+
+// Non-1920 start-up scenes keep exact full, half and quarter fixed-scene families in both up and down live hosts.
+NXTEST(attachment_scale_non_1920_fixed_scene_families) {
+    constexpr int T2D = NVN_TEXTURE_TARGET_2D;
+    auto near_f = [](float got, float want) { return std::fabs(got - want) < 1e-4f; };
+    auto roles = [&](int w, int h, float host, int fw, int fh) {
+        return gpu::compute_attachment_scale_roles(w, h, T2D, 0, false, 1, 1, 1.0f, 4.0f / 3.0f, 1920, 0, true, 1440,
+                                                   fw, fh, false, false, 0, 0, false, host);
+    };
+    const float up1708 = 1.5f;   // 1440p native from the 1708x960 Quality start-up scene
+    CHECK(near_f(roles(1708, 960, up1708, 1708, 960), up1708));
+    CHECK(near_f(roles(854, 480, up1708, 1708, 960), up1708));
+    CHECK(near_f(roles(427, 240, up1708, 1708, 960), up1708));
+    const float down1708 = 0.75f;   // 1440p Performance from the 1708x960 Quality start-up scene
+    CHECK(near_f(roles(1708, 960, down1708, 1708, 960), down1708));
+    CHECK(near_f(roles(854, 480, down1708, 1708, 960), down1708));
+    CHECK(near_f(roles(427, 240, down1708, 1708, 960), down1708));
+    CHECK(near_f(roles(856, 480, up1708, 1708, 960), 1.0f));   // guessed aligned widths are not matched
+
+    const float up1484 = 1440.0f / 836.0f;
+    CHECK(near_f(roles(1484, 836, up1484, 1484, 836), up1484));
+    CHECK(near_f(roles(742, 418, up1484, 1484, 836), up1484));
+    CHECK(near_f(roles(371, 209, up1484, 1484, 836), up1484));
+    const float down1484 = 720.0f / 836.0f;
+    CHECK(near_f(roles(1484, 836, down1484, 1484, 836), down1484));
+    CHECK(near_f(roles(742, 418, down1484, 1484, 836), down1484));
+    CHECK(near_f(roles(371, 209, down1484, 1484, 836), down1484));
+    CHECK(near_f(roles(744, 418, up1484, 1484, 836), 1.0f));   // guessed aligned widths are not matched
+}
+
+NXTEST(render_quality_live_non_1920_starter_extents) {
+    {
+        FixedSceneQualityFixture fx("[am]\nresolution = 2560x1440\n[upscale]\nrender_quality = quality\n", 1708, 960, true);
+        CHECK(nxrt::nvn::render_quality_live_supported());
+        int w = 0, h = 0;
+        CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK_EQ(w, 1708);
+        CHECK_EQ(h, 960);
+        CHECK(nxrt::nvn::set_render_quality_live(0, "native"));
+        gpu::apply_pending_render_quality();
+        CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK_EQ(w, 2562);
+        CHECK_EQ(h, 1440);
+        CHECK(nxrt::nvn::set_render_quality_live(0, "performance"));
+        gpu::apply_pending_render_quality();
+        CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK_EQ(w, 1281);
+        CHECK_EQ(h, 720);
+        CHECK(nxrt::nvn::set_render_quality_live(0, "quality"));
+        gpu::apply_pending_render_quality();
+        CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK_EQ(w, 1708);
+        CHECK_EQ(h, 960);
+    }
+    {
+        FixedSceneQualityFixture fx("[am]\nresolution = 2560x1440\n[upscale]\nrender_quality = balanced\n", 1484, 836, true);
+        CHECK(nxrt::nvn::render_quality_live_supported());
+        int w = 0, h = 0;
+        CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK_EQ(w, 1484);
+        CHECK_EQ(h, 836);
+        CHECK(nxrt::nvn::set_render_quality_live(0, "native"));
+        gpu::apply_pending_render_quality();
+        CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK_EQ(w, 2556);
+        CHECK_EQ(h, 1440);
+        CHECK(nxrt::nvn::set_render_quality_live(0, "performance"));
+        gpu::apply_pending_render_quality();
+        CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK_EQ(w, 1278);
+        CHECK_EQ(h, 720);
+        CHECK(nxrt::nvn::set_render_quality_live(0, "balanced"));
+        gpu::apply_pending_render_quality();
+        CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+        CHECK_EQ(w, 1484);
+        CHECK_EQ(h, 836);
+    }
+}
+
+// Synthetic GPU validation for the fixed-scene host opt-in: the scene, half and quarter targets get host-scaled VkImages,
+// unrelated, CPU-readable and display targets keep their guest size, live preset changes remake the existing scene image up
+// and down through the public render-quality calls, and shutdown resets the live state before a fresh back end reads another
+// configuration.
+NXTEST(fixed_scene_host_scale_gpu_extents_and_rescale) {
+    auto near_f = [](float got, float want) { return std::fabs(got - want) < 1e-4f; };
+    {
+        Rig r;
+        if (!bring_up(r)) {
+            CHECK(false);
+            return;
+        }
+        FixedSceneQualityFixture fx("[am]\nresolution = 2560x1440\n[upscale]\nrender_quality = native\n", 1920, 1080, true);
+        CHECK(nxrt::nvn::render_quality_live_supported());
+        {
+            Tex scene, alias, half, quarter, unrelated, display, cpu_readable;
+            CHECK(make_tex(scene, info(NVN_TEXTURE_TARGET_2D, 1920, 1080, 1, 1, NVN_FORMAT_RGBA8)));
+            CHECK(make_tex(alias, info(NVN_TEXTURE_TARGET_2D, 1920, 1080, 1, 1, NVN_FORMAT_RGBA8)));
+            alias.t->mem = scene.mem.data();
+            be::texture_registry_add(scene.t.get());
+            be::texture_registry_add(alias.t.get());
+            CHECK(make_tex(half, info(NVN_TEXTURE_TARGET_2D, 960, 540, 1, 1, NVN_FORMAT_RGBA8)));
+            CHECK(make_tex(quarter, info(NVN_TEXTURE_TARGET_2D, 480, 270, 1, 1, NVN_FORMAT_RGBA8)));
+            CHECK(make_tex(unrelated, info(NVN_TEXTURE_TARGET_2D, 640, 360, 1, 1, NVN_FORMAT_RGBA8)));
+            CHECK(make_tex(display, info(NVN_TEXTURE_TARGET_2D, 960, 540, 1, 1, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_DISPLAY)));
+            CHECK(make_tex(cpu_readable, info(NVN_TEXTURE_TARGET_2D, 960, 540, 1, 1, NVN_FORMAT_RGBA8)));
+            std::vector<uint8_t> readable_mem(cpu_readable.mem.size(), 0);
+            nxrt::nvn::be::MemoryPool readable_pool;
+            readable_pool.base = readable_mem.data();
+            readable_pool.size = readable_mem.size();
+            readable_pool.gpu_base = reinterpret_cast<uint64_t>(readable_mem.data());
+            readable_pool.flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED;
+            nxrt::nvn::be::pool_register(&readable_pool);
+            cpu_readable.t->mem = readable_mem.data();
+            gpu::run_frame_sync([&](Frame& f) {
+                auto check_attached = [&](Tex& x, float want_scale, uint32_t want_w, uint32_t want_h) {
+                    Texture* t = x.t.get();
+                    auto* g = gpu::tex_gpu_attachment(t);
+                    CHECK(g != nullptr);
+                    if (!g) return;
+                    CHECK(near_f(gpu::tex_scale(t), want_scale));
+                    const VkExtent3D e = gpu::tex_image_extent(t, 0);
+                    CHECK_EQ(e.width, want_w);
+                    CHECK_EQ(e.height, want_h);
+                };
+                check_attached(scene, 4.0f / 3.0f, 2560, 1440);
+                check_attached(half, 4.0f / 3.0f, 1280, 720);
+                check_attached(quarter, 4.0f / 3.0f, 640, 360);
+                check_attached(unrelated, 1.0f, 640, 360);
+                check_attached(display, 1.0f, 960, 540);
+                check_attached(cpu_readable, 1.0f, 960, 540);   // the game reads its texels: never host-scaled
+                auto* alias_gpu = gpu::tex_gpu_attachment(alias.t.get());
+                CHECK(alias_gpu == gpu::tex_gpu_attachment(scene.t.get()));   // same storage shares the scaled image
+
+                auto live = [&](const char* key, float want_scale, int want_w, int want_h) {
+                    CHECK(nxrt::nvn::set_render_quality_live(0, key));
+                    gpu::apply_pending_render_quality();
+                    int w = 0, h = 0;
+                    CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+                    CHECK_EQ(w, want_w);
+                    CHECK_EQ(h, want_h);
+                    CHECK(near_f(gpu::tex_scale_wanted(scene.t.get()), want_scale));
+                    CHECK(near_f(gpu::tex_scale_wanted(half.t.get()), want_scale));
+                    CHECK(near_f(gpu::tex_scale_wanted(quarter.t.get()), want_scale));
+                    CHECK(near_f(gpu::tex_scale_wanted(unrelated.t.get()), 1.0f));
+                    CHECK(near_f(gpu::tex_scale_wanted(display.t.get()), 1.0f));
+                    CHECK(near_f(gpu::tex_scale_wanted(cpu_readable.t.get()), 1.0f));
+                };
+                live("performance", 2.0f / 3.0f, 1280, 720);
+                Texture* scene_t = scene.t.get();
+                CHECK(gpu::tex_rescale(scene_t, f, 2.0f / 3.0f, "fixed scene live down test", false));
+                CHECK(near_f(gpu::tex_scale(scene_t), 2.0f / 3.0f));
+                VkExtent3D e = gpu::tex_image_extent(scene_t, 0);
+                CHECK_EQ(e.width, 1280u);
+                CHECK_EQ(e.height, 720u);
+                CHECK(near_f(gpu::tex_scale(alias.t.get()), 2.0f / 3.0f));
+                e = gpu::tex_image_extent(alias.t.get(), 0);
+                CHECK_EQ(e.width, 1280u);
+                CHECK_EQ(e.height, 720u);
+                auto* half_g = gpu::tex_gpu_attachment(half.t.get());
+                CHECK(half_g != nullptr);
+                if (half_g) {
+                    CHECK(gpu::tex_rescale(half.t.get(), f, 2.0f / 3.0f, "fixed scene half live down test", false));
+                    e = gpu::tex_image_extent(half.t.get(), 0);
+                    CHECK_EQ(e.width, 640u);
+                    CHECK_EQ(e.height, 360u);
+                }
+
+                live("ultra_performance", 4.0f / 9.0f, 853, 480);
+                CHECK(gpu::tex_rescale(scene_t, f, 4.0f / 9.0f, "fixed scene ultra live test", false));
+                e = gpu::tex_image_extent(scene_t, 0);
+                CHECK_EQ(e.width, 853u);
+                CHECK_EQ(e.height, 480u);
+
+                live("native", 4.0f / 3.0f, 2560, 1440);
+                CHECK(gpu::tex_rescale(scene_t, f, 4.0f / 3.0f, "fixed scene live up test", false));
+                e = gpu::tex_image_extent(scene_t, 0);
+                CHECK_EQ(e.width, 2560u);
+                CHECK_EQ(e.height, 1440u);
+            });
+            be::texture_registry_remove(scene.t.get());
+            be::texture_registry_remove(alias.t.get());
+            nxrt::nvn::be::pool_unregister(&readable_pool);
+        }
+        teardown(r);
+        int w = 0, h = 0;
+        CHECK(!nxrt::nvn::rendered_scene_size(&w, &h));   // back-end shutdown clears the live snapshot
+    }
+    {
+        Rig r;
+        if (!bring_up(r)) {
+            CHECK(false);
+            return;
+        }
+        FixedSceneQualityFixture fx("[am]\nresolution = 2560x1440\n[upscale]\nrender_quality = native\n", 1920, 1080, false);
+        CHECK(nxrt::nvn::render_quality_live_supported());
+        Tex scene;
+        CHECK(make_tex(scene, info(NVN_TEXTURE_TARGET_2D, 1920, 1080, 1, 1, NVN_FORMAT_RGBA8)));
+        gpu::run_frame_sync([&](Frame& f) {
+            auto* g = gpu::tex_gpu_attachment(scene.t.get());
+            CHECK(g != nullptr);
+            if (g) {
+                CHECK(near_f(gpu::tex_scale(scene.t.get()), 1.0f));
+                const VkExtent3D e = gpu::tex_image_extent(scene.t.get(), 0);
+                CHECK_EQ(e.width, 1920u);
+                CHECK_EQ(e.height, 1080u);
+            }
+            CHECK(nxrt::nvn::set_render_quality_live(0, "performance"));
+            gpu::apply_pending_render_quality();
+            CHECK(near_f(gpu::tex_scale_wanted(scene.t.get()), 1.0f));
+            int w = 0, h = 0;
+            CHECK(nxrt::nvn::rendered_scene_size(&w, &h));
+            CHECK_EQ(w, 1920);
+            CHECK_EQ(h, 1080);
+            CHECK(!gpu::tex_rescale(scene.t.get(), f, 1.0f, "fixed scene host disabled test", false));
+        });
+        teardown(r);
+    }
 }
 
 // ---- device_lost: stop recording/capturing and drain defer_destroy closures (#81, #41) -----------------------------------------------

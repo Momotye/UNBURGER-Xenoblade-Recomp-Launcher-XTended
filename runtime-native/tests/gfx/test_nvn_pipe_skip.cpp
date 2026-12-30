@@ -5,8 +5,10 @@
 // device.
 #include <cstdint>
 #include <cstdio>
+#include <string>
 
 #include "nvn_pipe_skip.h"
+#include "nxrt/config.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(gfx_nvn_pipe_skip)
@@ -135,4 +137,90 @@ NXTEST(any_all_and_never_modes) {
 NXTEST(no_attachments) {
     CHECK(!nxrt::nvn::be::gpu::pipe_skip_may_defer(PipeSkip::Recent, 1920, 1080, 100, nullptr, nullptr, 0));
     CHECK(nxrt::nvn::be::gpu::pipe_skip_may_defer(PipeSkip::All, 1920, 1080, 100, nullptr, nullptr, 0));
+}
+
+// The main draw is skippable only when [nvn] pipe_skip explicitly names recent, any or all. Missing, empty,
+// unrecognised, off, 0 and never all keep the pipeline Required.
+NXTEST(main_draw_requires_an_explicit_valid_opt_in) {
+    using nxrt::nvn::be::gpu::PipeSkip;
+    using nxrt::nvn::be::gpu::pipe_skip_main_draw_from_config;
+    using nxrt::nvn::be::gpu::pipe_skip_main_draw_from_value;
+
+    nxrt::config_clear();
+    CHECK(!pipe_skip_main_draw_from_config().enabled);
+    for (const char* value : {"", "off", "0", "never", "unexpected", "never ", "1", "true"}) {
+        const auto r = pipe_skip_main_draw_from_value(true, value);
+        CHECK_MSG(!r.enabled, value);
+        CHECK(r.mode == PipeSkip::Never);
+    }
+    {
+        const auto r = pipe_skip_main_draw_from_value(true, "recent");
+        CHECK(r.enabled && r.mode == PipeSkip::Recent);
+    }
+    {
+        const auto r = pipe_skip_main_draw_from_value(true, "any");
+        CHECK(r.enabled && r.mode == PipeSkip::Any);
+    }
+    {
+        const auto r = pipe_skip_main_draw_from_value(true, "all");
+        CHECK(r.enabled && r.mode == PipeSkip::All);
+    }
+    CHECK(!pipe_skip_main_draw_from_value(false, "all").enabled);   // unset is never an opt-in
+
+    // Through the real config lookup used by the replay: an ini key and an empty ini key.
+    nxrt::config_load_string("[nvn]\npipe_skip = all\n");
+    CHECK(pipe_skip_main_draw_from_config().enabled);
+    CHECK(pipe_skip_main_draw_from_config().mode == PipeSkip::All);
+    nxrt::config_load_string("[nvn]\npipe_skip =\n");
+    CHECK(!pipe_skip_main_draw_from_config().enabled);
+    nxrt::config_load_string("[nvn]\npipe_skip = unexpected\n");
+    CHECK(!pipe_skip_main_draw_from_config().enabled);
+    nxrt::config_load_string("[nvn]\npipe_skip = off\n");
+    CHECK(!pipe_skip_main_draw_from_config().enabled);
+    nxrt::config_clear();
+}
+
+// Storage writes, transform feedback and occlusion/counter query windows are never skipped, even with pipe_skip = all.
+NXTEST(main_draw_side_effects_force_required) {
+    using nxrt::nvn::be::gpu::PipeSkipMainDrawFacts;
+    using nxrt::nvn::be::gpu::pipe_skip_main_draw_may_defer;
+    PipeSkipMainDrawFacts ok;
+    ok.configured = true;
+    ok.value = "all";
+    CHECK(pipe_skip_main_draw_may_defer(ok));
+    {
+        PipeSkipMainDrawFacts f = ok;
+        f.storage_writes = true;
+        CHECK(!pipe_skip_main_draw_may_defer(f));
+    }
+    {
+        PipeSkipMainDrawFacts f = ok;
+        f.transform_feedback = true;
+        CHECK(!pipe_skip_main_draw_may_defer(f));
+    }
+    {
+        PipeSkipMainDrawFacts f = ok;
+        f.occlusion_query = true;
+        CHECK(!pipe_skip_main_draw_may_defer(f));
+    }
+    {
+        PipeSkipMainDrawFacts f = ok;
+        f.counter_query = true;
+        CHECK(!pipe_skip_main_draw_may_defer(f));
+    }
+    {
+        PipeSkipMainDrawFacts f = ok;
+        f.cpu_readback_target = true;
+        CHECK(!pipe_skip_main_draw_may_defer(f));
+    }
+    {
+        PipeSkipMainDrawFacts f = ok;
+        f.configured = false;
+        CHECK(!pipe_skip_main_draw_may_defer(f));
+    }
+    {
+        PipeSkipMainDrawFacts f = ok;
+        f.value = "off";
+        CHECK(!pipe_skip_main_draw_may_defer(f));
+    }
 }

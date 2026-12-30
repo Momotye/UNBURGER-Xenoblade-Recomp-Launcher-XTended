@@ -87,6 +87,32 @@ SDL_AudioDeviceID resolve_output_device(const std::string& want, std::string* pi
     return chosen;
 }
 
+// SDL returns NULL for the default identity channel map. A NULL returned with a new SDL error is an unverified
+// map and fails closed. A returned map is checked for a six-entry 5.1 order that keeps LFE at index 3.
+bool stream_channel_map_preserves_lfe(SDL_AudioStream* stream, bool output) {
+    SDL_ClearError();
+    int count = 0;
+    int* map = output ? SDL_GetAudioStreamOutputChannelMap(stream, &count)
+                      : SDL_GetAudioStreamInputChannelMap(stream, &count);
+    const char* error = SDL_GetError();
+    const bool query_error = error && *error;
+    const bool ok = sdl_channel_map_preserves_lfe(map, count, query_error);
+    if (map) SDL_free(map);
+    return ok;
+}
+
+bool device_channel_map_preserves_lfe(SDL_AudioDeviceID device) {
+    if (!device) return false;
+    SDL_ClearError();
+    int count = 0;
+    int* map = SDL_GetAudioDeviceChannelMap(device, &count);
+    const char* error = SDL_GetError();
+    const bool query_error = error && *error;
+    const bool ok = sdl_channel_map_preserves_lfe(map, count, query_error);
+    if (map) SDL_free(map);
+    return ok;
+}
+
 // The F1 Audio page and list_output_devices() see the same physical playback devices SDL opens.
 std::vector<OutputDevice> list_sdl_output_devices() {
     std::vector<OutputDevice> out;
@@ -137,9 +163,11 @@ public:
                     SDL_GetError());
             return false;
         }
+        resolved_device_ = device;
         rate_ = sample_rate;
         channels_ = channels;
         started_ = false;
+        const bool lfe = layout_has_lfe_locked();
         const int64_t preroll_ms = sdl_preroll_ms_clamped(config_get_int("audio", "sdl_preroll_ms", kSdlPrerollDefaultMs));
         const int64_t headroom_ms = sdl_headroom_ms_clamped(config_get_int("audio", "sdl_headroom_ms", kSdlHeadroomDefaultMs));
         preroll_frames_ = sdl_frames_for_ms(sample_rate, preroll_ms);
@@ -150,9 +178,11 @@ public:
         queue_preroll_locked();
         SDL_ResumeAudioStreamDevice(stream_);
         const char* driver = SDL_GetCurrentAudioDriver();
-        NXLOG_I(kTag, "SDL3 audio open: driver %s, device \"%s\", %u Hz, %u ch, headroom %.1f ms, preroll %.1f ms", driver ? driver : "?",
-                device_name.c_str(), sample_rate, channels, static_cast<double>(headroom_frames_) * 1000.0 / sample_rate,
-                static_cast<double>(preroll_frames_) * 1000.0 / sample_rate);
+        NXLOG_I(kTag,
+                "SDL3 audio open: driver %s, device \"%s\", %u Hz, %u ch, headroom %.1f ms, preroll %.1f ms; current 5.1 layout with LFE: %s",
+                driver ? driver : "?", device_name.c_str(), sample_rate, channels,
+                static_cast<double>(headroom_frames_) * 1000.0 / sample_rate,
+                static_cast<double>(preroll_frames_) * 1000.0 / sample_rate, lfe ? "yes" : "no");
         return true;
     }
 
@@ -209,6 +239,10 @@ public:
     }
 
     bool has_device_clock() const override { return true; }
+    bool has_subwoofer() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return layout_has_lfe_locked();
+    }
     const char* name() const override { return "sdl3"; }
 
     SinkStats stats() override {
@@ -225,11 +259,43 @@ public:
     }
 
 private:
+    // Checks the resolved playback device, the currently bound logical device, the stream formats and all three
+    // channel maps. The bass layer calls has_subwoofer() from its settings poll, not from write(); a missing device,
+    // failed query, stereo or headphone migration, downmix or map error fails closed.
+    bool layout_has_lfe_locked() const {
+        if (!stream_ || channels_ != 6) return false;
+        const SDL_AudioDeviceID opened = SDL_GetAudioStreamDevice(stream_);
+        SdlLayoutFacts facts;
+        facts.requested_channels = channels_;
+        SDL_AudioSpec resolved_spec{};
+        if (resolved_device_ && SDL_GetAudioDeviceFormat(resolved_device_, &resolved_spec, nullptr)) {
+            facts.resolved_device_format_ok = true;
+            facts.resolved_device_channels = resolved_spec.channels > 0 ? static_cast<uint32_t>(resolved_spec.channels) : 0;
+        }
+        facts.opened_device_present = opened != 0;
+        SDL_AudioSpec device_spec{};
+        if (facts.opened_device_present && SDL_GetAudioDeviceFormat(opened, &device_spec, nullptr)) {
+            facts.device_format_ok = true;
+            facts.opened_device_channels = device_spec.channels > 0 ? static_cast<uint32_t>(device_spec.channels) : 0;
+        }
+        SDL_AudioSpec input_spec{}, output_spec{};
+        if (SDL_GetAudioStreamFormat(stream_, &input_spec, &output_spec)) {
+            facts.stream_format_ok = true;
+            facts.stream_input_channels = input_spec.channels > 0 ? static_cast<uint32_t>(input_spec.channels) : 0;
+            facts.stream_output_channels = output_spec.channels > 0 ? static_cast<uint32_t>(output_spec.channels) : 0;
+        }
+        if (!sdl_layout_is_51(facts)) return false;
+        if (!stream_channel_map_preserves_lfe(stream_, true)) return false;
+        if (!stream_channel_map_preserves_lfe(stream_, false)) return false;
+        return device_channel_map_preserves_lfe(opened);
+    }
+
     void close_locked() {
         if (stream_) {
             SDL_DestroyAudioStream(stream_);
             stream_ = nullptr;
         }
+        resolved_device_ = 0;
         started_ = false;
         last_gain_valid_ = false;
         preroll_frames_ = 0;
@@ -262,8 +328,9 @@ private:
         while (q < l && !queue_low_.compare_exchange_weak(l, q, std::memory_order_relaxed)) {}
     }
 
-    std::mutex mu_;
+    mutable std::mutex mu_;
     SDL_AudioStream* stream_ = nullptr;
+    SDL_AudioDeviceID resolved_device_ = 0;
     uint32_t rate_ = 0;
     uint32_t channels_ = 0;
     uint32_t preroll_frames_ = 0;

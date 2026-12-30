@@ -73,6 +73,18 @@ Upstream engine utility entry points without a full setup:
 The table and order below describe the Linux package pipeline. The native Windows target uses the
 same step ids with its own engine and artifacts; see [Native Windows Setup](#native-windows-setup).
 
+The native Linux link resolves the title's
+`runtime-native/targets/<title>/native/build_native_boot.sh` in this order: an explicit
+build-script override, a supplied repository root and its ancestors, the packaged source closure
+beside the running executable
+(`<package>/usr/share/xenoblade-launcher/runtime-native`, or the legacy
+`<package>/usr/share/xc2-launcher`), the current working directory and its ancestors, then the
+running executable's directory and its ancestors for source builds. A missing explicit override
+fails without a fallback. A recognized packaged launcher accepts only the exact packaged
+`runtime-native` path and fails closed when that script is missing instead of using a checkout.
+AppImage mounts and symlinked `AppRun` launchers therefore use their own source closure. Setup's
+link reuse identity uses the same resolution.
+
 | Step | What it does | Output |
 |---|---|---|
 | `doctor` | provisions and validates tools, then checks the machine and dump | none |

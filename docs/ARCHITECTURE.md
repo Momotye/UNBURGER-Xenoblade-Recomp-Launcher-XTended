@@ -417,11 +417,16 @@ running-game guard are specified in [`PROTON_MANAGER.md`](PROTON_MANAGER.md).
 - `updates::launcher_release` is the managed-AppImage release channel on Linux: it discovers
   releases from the official GitHub Releases API, verifies the advertised asset SHA-256 and the
   downloaded image, replaces only a managed `.AppImage`, keeps the previous image for rollback and
-  converges an interrupted replacement. Discovery reads numeric four-component tags, ignores drafts
-  and prereleases, accepts only a compatible Linux AppImage and omits a release whose asset has no
-  valid digest. A development, extracted, Windows or otherwise unmanaged executable receives the
-  official release link instead of an in-place replacement. `XC2_LAUNCHER_RELEASE_INDEX` remains an
-  explicit local-file or HTTPS override for development.
+  binds state, downloads, backups and pending records to the normalized absolute executable path
+  and recorded image SHA-256. Update checks are read-only for images and state; an interrupted
+  replacement is resolved before an explicitly consented install or rollback. Backups are direct
+  regular files in the instance previous directory; recovery restores a missing target or verifies
+  and finalizes a pending replacement, and preserves an unrecognized existing target for manual
+  restoration. Discovery reads numeric four-component tags, ignores drafts and prereleases, accepts
+  only a compatible Linux AppImage and omits a release whose asset has no valid digest. A
+  development, extracted, Windows or otherwise unmanaged executable receives the official release
+  link instead of an in-place replacement. `XC2_LAUNCHER_RELEASE_INDEX` remains an explicit
+  local-file or HTTPS override for development.
 - `diagnostics` builds a read-only report (versions, backend capability, setup facts, manifests,
   config validation, counts, system facts where the host probe supports them, capped log tails) and
   can export a report archive. It never exports game dumps or saves without explicit consent. See

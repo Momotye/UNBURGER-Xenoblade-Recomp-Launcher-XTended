@@ -91,6 +91,9 @@ struct DlssLiveInfo {
     bool actual_confirmed = false;
 };
 DlssLiveInfo dlss_live_info();
+// Effective upscaler choice from the config, F1 live switch or hot file: true only for the canonical bilinear/off
+// selection. Cheap (an atomic read after the first settings read) and safe from the guest camera hook.
+bool dlss_upscaler_is_bilinear();
 
 // Live 16:9 output resolution and render-quality override for the F1 settings menu (NVN attachment-scaling path).
 // Only supported when no explicit [gfx] render_scale / output_scale override is set.
@@ -105,6 +108,20 @@ bool set_render_quality_bypass_live();
 // Monotonic counter incremented on the render thread each time a live render-quality or bypass request is applied.
 uint64_t render_quality_applied_epoch();
 bool render_quality_live_supported();
+// The 3D scene extent a fixed-scene title draws now (guest scene multiplied by its live host factor), read as one coherent
+// snapshot; false for a title that sizes its own scene without publishing a fixed size.
+bool rendered_scene_size(int* w, int* h);
+// Drops a queued live render-quality request; the active state stays as it is.
+void cancel_render_quality_live();
+// Drops queued and active live render-quality state; the next query reads the configuration again. Called when play mode stops.
+void reset_render_quality_live();
+
+// The 3D scene extent shown by status overlays: a fixed-scene title's live rendered extent when present, otherwise the scaled
+// viewport scene extent, then the frame extent.
+struct SceneDisplayExtent {
+    uint32_t width = 0, height = 0;
+};
+SceneDisplayExtent display_scene_extent(const GameViewportInfo& gvi, uint32_t frame_w, uint32_t frame_h);
 
 // Live device VRAM & pool-copy/capture allocation info (nvn_gpu_pool.cpp) for F1 status UI and periodic logging.
 struct VramLiveInfo {

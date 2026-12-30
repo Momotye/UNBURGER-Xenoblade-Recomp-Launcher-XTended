@@ -108,5 +108,9 @@ void dlss_replay(gpu::Frame& f, Obj* eval);
 void dlss_replay_shutdown();
 // The upscaler the last evaluation ran ("taau (built-in temporal)", "FSR 3", ...), nullptr before the first. Any thread (the F1 menu).
 const char* dlss_upscaler_in_use();
+// Settings/hot-file tests (no GPU): apply a [dlss] hot file through the render thread's parser now, and return the
+// upscaler generation counter that invalidates the temporal history when the effective upscaler changes.
+bool dlss_hot_file_apply_for_test(const char* path);
+uint32_t dlss_upscaler_generation_for_test();
 
 }  // namespace nxrt::nvn::be

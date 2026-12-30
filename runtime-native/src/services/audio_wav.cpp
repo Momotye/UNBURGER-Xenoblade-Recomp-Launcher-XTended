@@ -112,6 +112,7 @@ public:
     uint32_t queued_frames() override { return inner_->queued_frames(); }
     uint32_t buffered_frames() override { return inner_->buffered_frames(); }
     bool has_device_clock() const override { return inner_->has_device_clock(); }
+    bool has_subwoofer() const override { return inner_->has_subwoofer(); }
     const char* name() const override { return name_.c_str(); }
 
     SinkStats stats() override {

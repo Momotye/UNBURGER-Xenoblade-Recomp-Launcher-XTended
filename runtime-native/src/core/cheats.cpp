@@ -605,6 +605,12 @@ void register_main_nso(const std::string& build_id, uint64_t text_end) {
     st.nso_text_end = text_end;
 }
 
+std::string main_build_id() {
+    State& st = state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    return st.nso_bid;
+}
+
 static void load_from_config_locked(uint64_t main_base) {
     const std::string mods_str = config_get_str("fs", "mods", "");
     if (mods_str.empty()) return;

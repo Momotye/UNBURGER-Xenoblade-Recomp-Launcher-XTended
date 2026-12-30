@@ -1602,14 +1602,18 @@ bool texture_is_cpu_readable_rt(const Texture& t) {
     return t.block_linear && t.storage_size && t.storage_size <= kCpuReadableRtMaxBytes;
 }
 
-void note_rt_cpu_readback(Texture* t, uint32_t level, uint32_t layer) {
-    if (!t || !t->mem || t->overflow || !t->fmt || t->fmt->aspect != kAspectColor || t->fmt->compressed) return;
-    if (!t->fmt->bytes || level != 0 || layer != 0 || t->b.depth > 1 || t->layers != 1) return;
-    if (tex_vk_format(t) != t->fmt->vk || tex_aspect(t) != VK_IMAGE_ASPECT_COLOR_BIT) return;
+bool rt_cpu_readback_target(Texture* t, uint32_t level, uint32_t layer) {
+    if (!t || !t->mem || t->overflow || !t->fmt || t->fmt->aspect != kAspectColor || t->fmt->compressed) return false;
+    if (!t->fmt->bytes || level != 0 || layer != 0 || t->b.depth > 1 || t->layers != 1) return false;
+    if (tex_vk_format(t) != t->fmt->vk || tex_aspect(t) != VK_IMAGE_ASPECT_COLOR_BIT) return false;
     const bool tiny = t->fmt->bytes <= kRtRbStride && t->b.width == 1 && t->b.height == 1;
-    if (!tiny && !(cpu_readable_rt_on() && texture_is_cpu_readable_rt(*t))) return;
+    if (!tiny && !(cpu_readable_rt_on() && texture_is_cpu_readable_rt(*t))) return false;
     const VkExtent3D e = tex_image_extent(t, 0);
-    if (e.width != static_cast<uint32_t>(t->b.width) || e.height != static_cast<uint32_t>(t->b.height)) return;   // a scaled image is not the game's texels
+    return e.width == static_cast<uint32_t>(t->b.width) && e.height == static_cast<uint32_t>(t->b.height);   // a scaled image is not the game's texels
+}
+
+void note_rt_cpu_readback(Texture* t, uint32_t level, uint32_t layer) {
+    if (!rt_cpu_readback_target(t, level, layer)) return;
     for (const auto& r : g_rt_cpu_readback) {
         if (r.get() == t) return;
     }
@@ -5430,6 +5434,22 @@ void stamp_pass_targets() {
     stamp(P.depth);
 }
 
+// The explicit [nvn] pipe_skip main-draw opt-in, read once at the first draw like pipe_skip_mode().
+struct MainDrawPipeSkip {
+    bool enabled = false;
+    std::string value;
+};
+const MainDrawPipeSkip& main_draw_pipe_skip() {
+    static const MainDrawPipeSkip s = [] {
+        const bool configured = nxrt::config_has("nvn", "pipe_skip");
+        MainDrawPipeSkip out;
+        out.value = configured ? nxrt::config_get_str("nvn", "pipe_skip", "") : std::string();
+        out.enabled = pipe_skip_main_draw_from_value(configured, out.value).enabled;
+        return out;
+    }();
+    return s;
+}
+
 // graphics_pipeline's defer policy for the draw being recorded: may it be skipped until its pipeline is ready?
 bool draw_may_defer() {
     const PipeSkip mode = pipe_skip_mode();
@@ -6589,7 +6609,22 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         ++g_rs.keys;
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
-        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, PipelineDemand::Required, draw_may_defer); }
+        PipelineDemand demand = PipelineDemand::Required;
+        if (const MainDrawPipeSkip& opt = main_draw_pipe_skip(); opt.enabled) {
+            PipeSkipMainDrawFacts facts;
+            facts.configured = true;
+            facts.value = opt.value;
+            facts.storage_writes = pl->has_storage_writes || g_prog_writes;
+            facts.transform_feedback = g_xfb_active || g_draw_xfb || key.xfb != 0;
+            facts.occlusion_query = g_occ_active >= 0 || g_occ_wrap >= 0;
+            facts.counter_query = g_cw[0].active >= 0 || g_cw[1].active >= 0;
+            for (uint32_t i = 0; i < P.ncolor && !facts.cpu_readback_target; ++i) {
+                Texture* ct = S.color_tex[i].get();
+                facts.cpu_readback_target = ct && rt_cpu_readback_target(ct, P.color[i].level, P.color[i].layer);
+            }
+            if (pipe_skip_main_draw_may_defer(facts)) demand = PipelineDemand::Skippable;
+        }
+        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, demand, draw_may_defer); }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_last_align_key_sig = g_align_key_sig;

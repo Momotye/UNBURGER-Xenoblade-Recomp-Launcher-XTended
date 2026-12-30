@@ -151,10 +151,14 @@ The XB3 boot differs from XB2 in three ways:
 The plan applies `launch.env` after the measured set and then explicit overrides, and filters
 Proton, Wine, UMU and `STEAM_COMPAT_*` assignments and `XC2_SHADER_HARNESS` from the plan
 environment. Readiness requires the `xc3_boot` ELF, the native
-manifest `link`, and a workflow with no missing mandatory artifact. Present rate is part of the
-contract: Xenoblade 3 advances its logic by a fixed 1/60 s per presented frame, so 30 Hz is half
-speed. The backend sets `NXRT_XC2_FPS` and `NXRT_NVN_PRESENT_INTERVAL_HZ` from `[xc2] fps` with the
-same mapping XB2 uses, which outranks the boot body's 30 Hz ini fallback.
+manifest `link`, and a workflow with no missing mandatory artifact. The backend exports
+`NXRT_XC2_FPS` and `NXRT_NVN_PRESENT_INTERVAL_HZ` from the legacy `[xc2] fps` value with the same
+mapping XB2 uses; those environment entries are the bootstrap values and outrank the boot body's
+30 Hz ini fallback. The effective Xenoblade 3 frame limit is F1 Display's Frame limit in
+`controls.ini` (`[display] fps_limit`): `auto` and `0` keep 60 fps, an explicit 30..240 value
+applies live, and values other than 60 require verified high-rate hooks and otherwise fall back to
+60. `[xc2] fps` is not the effective Xenoblade 3 cap; `play.cpp` applies the F1 limit to the
+present-interval and vsync rate and overrides the legacy request.
 
 ## Native Linux backend, Xenoblade 1 Definitive Edition
 

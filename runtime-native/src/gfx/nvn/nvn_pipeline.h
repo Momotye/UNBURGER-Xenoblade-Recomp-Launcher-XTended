@@ -118,10 +118,11 @@ struct GraphicsKey {
 };
 
 // The pipeline for a key, created on first use (logged; counters). Null on failure (the draw is skipped).
-// Required draws (the main draw's lookup) always build or wait for a ready pipeline; only the optional
-// masked early-Z pre-pass lookup may be omitted while its parts compile in the background.
+// Required draws (the main draw's lookup) always build or wait for a ready pipeline; the optional masked early-Z
+// pre-pass lookup may be omitted while its parts compile in the background, and so may a main draw when the user asked
+// for it by setting [nvn] pipe_skip (Skippable: the replay's policy decides for each draw).
 using DeferPolicy = bool (*)();
-enum class PipelineDemand : uint8_t { Required = 0, OptionalPrepass = 1 };
+enum class PipelineDemand : uint8_t { Required = 0, OptionalPrepass = 1, Skippable = 2 };
 inline bool pipeline_may_defer(PipelineDemand demand, DeferPolicy may_defer) {
     if (demand == PipelineDemand::Required) return false;
     return may_defer ? may_defer() : true;

@@ -816,6 +816,9 @@ std::string g_qs_cur_key;
 int g_qs_cur_out_h = 0;
 std::atomic<int> g_qs_fixed_w{0};
 std::atomic<int> g_qs_fixed_h{0};
+std::atomic<float> g_qs_fixed_host{1.0f};   // what the host multiplies a fixed scene's targets by (1 = stock 1x)
+std::atomic<bool> g_qs_fixed_published{false};   // title published fixed_scene_width/height; false for the derived fallback
+std::atomic<uint64_t> g_qs_rendered_scene{0};   // packed width << 32 | height of the fixed scene as drawn now; 0 = none
 
 std::atomic<bool> g_qs_pending{false};
 bool g_qs_pend_bypass = false;
@@ -824,21 +827,51 @@ int g_qs_pend_out_h = 0;
 float g_qs_pend_scene = 1.0f;
 float g_qs_pend_out = 1.0f;
 
+// The overlay and rendered_scene_size() read one packed value, so a live switch cannot publish a new width with the old height.
+// Only a scene size the title actually published is reported; the derived fallback used by attachment_scale() is not a fixed-scene readout.
+void publish_rendered_scene_snapshot() {
+    const int fixed_w = g_qs_fixed_w.load(std::memory_order_relaxed);
+    const int fixed_h = g_qs_fixed_h.load(std::memory_order_relaxed);
+    const float host = g_qs_fixed_host.load(std::memory_order_relaxed);
+    if (!g_qs_fixed_published.load(std::memory_order_relaxed) || fixed_w <= 0 || fixed_h <= 0) {
+        g_qs_rendered_scene.store(0, std::memory_order_release);
+        return;
+    }
+    int w = 0, h = 0;
+    nxrt::fixed_scene_render_extent(fixed_w, fixed_h, host, &w, &h);
+    if (w <= 0 || h <= 0) {
+        g_qs_rendered_scene.store(0, std::memory_order_release);
+        return;
+    }
+    const uint64_t packed = (static_cast<uint64_t>(static_cast<uint32_t>(w)) << 32) | static_cast<uint32_t>(h);
+    g_qs_rendered_scene.store(packed, std::memory_order_release);
+}
+
 // The exact scene size a fixed-resolution title builds (play::GamePlay::fixed_render_resolution): NVN leaves that scene at 1x and only
 // resolves the upscaler's output. The published size wins over the plain share, whose clamp can differ (XC3 tops out at 1920x1080 and
-// floors its DLSS at 0.5x).
+// floors its DLSS at 0.5x). On a live switch the published guest size stays the same and the host factor moves it to the selected size.
 void compute_fixed_scene_live(const nxrt::RenderQualityMode* m, int out_h) {
     const play::GamePlay* gp = play::game_play();
     if (!gp || !gp->fixed_render_resolution || !m || m->share <= 0.0) {
         g_qs_fixed_w.store(0, std::memory_order_relaxed);
         g_qs_fixed_h.store(0, std::memory_order_relaxed);
+        g_qs_fixed_host.store(1.0f, std::memory_order_relaxed);
+        g_qs_fixed_published.store(false, std::memory_order_relaxed);
         return;
     }
-    const int pub_w = nxrt::gfx::tuning().fixed_scene_width.load(std::memory_order_relaxed);
-    const int pub_h = nxrt::gfx::tuning().fixed_scene_height.load(std::memory_order_relaxed);
+    const int pub_w = nxrt::gfx::tuning().fixed_scene_width.load(std::memory_order_acquire);
+    const int pub_h = nxrt::gfx::tuning().fixed_scene_height.load(std::memory_order_acquire);
     const bool published = pub_w > 0 && pub_h > 0;
-    g_qs_fixed_w.store(published ? pub_w : nxrt::fixed_render_dimension(out_h * 16 / 9, m->share), std::memory_order_relaxed);
-    g_qs_fixed_h.store(published ? pub_h : nxrt::fixed_render_dimension(out_h, m->share), std::memory_order_relaxed);
+    const int fixed_w = published ? pub_w : nxrt::fixed_render_dimension(out_h * 16 / 9, m->share);
+    const int fixed_h = published ? pub_h : nxrt::fixed_render_dimension(out_h, m->share);
+    const bool host_enabled = published && nxrt::gfx::tuning().fixed_scene_host_scale_enabled.load(std::memory_order_acquire);
+    const float host = nxrt::fixed_scene_host_scale_for(host_enabled, out_h, m->share, fixed_h);
+    g_qs_fixed_w.store(fixed_w, std::memory_order_relaxed);
+    g_qs_fixed_h.store(fixed_h, std::memory_order_relaxed);
+    g_qs_fixed_host.store(host, std::memory_order_relaxed);
+    g_qs_fixed_published.store(published, std::memory_order_relaxed);
+    if (host != 1.0f)
+        NXLOG_I(kTag, "fixed scene %d lines, %s at %dp: its targets are rendered at %.3fx", fixed_h, m->key, out_h, static_cast<double>(host));
 }
 
 void ensure_quality_init() {
@@ -856,8 +889,13 @@ void ensure_quality_init() {
     if (nxrt::gfx::tuning().game_handles_render_quality.load(std::memory_order_relaxed)) {
         g_qs_cur_key = (m && m->share > 0.0) ? m->key : "native";
         g_qs_cur_out_h = std::clamp(out_h, 720, 2160);
+        g_qs_fixed_w.store(0, std::memory_order_relaxed);
+        g_qs_fixed_h.store(0, std::memory_order_relaxed);
+        g_qs_fixed_host.store(1.0f, std::memory_order_relaxed);
+        g_qs_fixed_published.store(false, std::memory_order_relaxed);
         g_qs_bypass_live.store(true, std::memory_order_relaxed);
         g_qs_live_capable.store(!explicit_scale, std::memory_order_relaxed);
+        publish_rendered_scene_snapshot();
         NXLOG_I(kTag, "[upscale] render_quality handled in-engine by game module (NVN attachment scale 1.000)");
         g_qs_inited.store(true, std::memory_order_release);
         return;
@@ -881,6 +919,7 @@ void ensure_quality_init() {
         NXLOG_I(kTag, "render quality %s at a %dp output: scene scale %.3f, output scale %.3f, fixed scene %dx%d ([upscale] render_quality)",
                 m->key, out_h, static_cast<double>(scene), static_cast<double>(out), fixed_w, fixed_h);
     }
+    publish_rendered_scene_snapshot();
     g_qs_inited.store(true, std::memory_order_release);
 }
 
@@ -977,13 +1016,39 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
 float compute_attachment_scale_roles(int w, int h, int target, int flags, bool compressed, int block_w, int block_h,
                                      float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h,
                                      int fixed_scene_w, int fixed_scene_h, bool is_reconstruction_output,
-                                     bool is_display, int present_base_w, int present_base_h, bool apply_present_crop) {
+                                     bool is_display, int present_base_w, int present_base_h, bool apply_present_crop, float fixed_host) {
     // A fixed-resolution title publishes the exact scene size it builds. Leave a scene target of exactly that size at 1x so NVN does not
     // scale a scene the game already sized (the upscaler still resolves its output, which can happen to be the same size: 1080p at 4K
     // Performance). The upscaler's output is never a scene target, so it is excluded.
-    if (!is_reconstruction_output && fixed_scene_w > 0 && w == fixed_scene_w && h == fixed_scene_h) return 1.0f;
-    float sc = compute_attachment_scale(w, h, target, flags, compressed, block_w, block_h, scene, out, out_min, min_w, quality_set,
-                                        quality_out_h);
+    const float host = (std::isfinite(fixed_host) && fixed_host > 0.0f && std::fabs(fixed_host - 1.0f) > 0.01f)
+                           ? std::clamp(fixed_host, 0.25f, 4.0f)
+                           : 1.0f;
+    const bool host_scaling = host != 1.0f && fixed_scene_w > 0 && quality_set;
+    if (!is_reconstruction_output && fixed_scene_w > 0) {
+        // The verified opt-in renders the fixed scene and its half/quarter targets at the selected size, up or down from the title's
+        // own cap. A target must be an exact power-of-two fraction (1, 1/2, 1/4) of the fixed width and at a height from the aligned
+        // height through 7 rows above it (never above the fixed scene height); compressed, linear, non-2D, tiny, narrow and
+        // power-of-two targets keep compute_attachment_scale's guards. Unrelated targets stay untouched.
+        if (host_scaling && !is_display && w > 0 && h > 0 && w <= fixed_scene_w && h <= fixed_scene_h &&
+            fixed_scene_w % w == 0) {
+            const int ratio = fixed_scene_w / w;
+            if (ratio > 0 && ratio <= 4 && (ratio & (ratio - 1)) == 0) {
+                const int rows = fixed_scene_h / ratio;
+                if (rows > 0 && h >= rows && h - rows < 8)
+                    return compute_attachment_scale(w, h, target, flags, compressed, block_w, block_h, host, host, out_min, min_w,
+                                                    false, 0);
+            }
+        }
+        if ((!host_scaling || !is_display) && w == fixed_scene_w && h == fixed_scene_h) return 1.0f;
+    }
+    float sc;
+    // With the verified opt-in active, a display/window target taller than 1080 lines is drawn at the selected output height rather
+    // than left at the title's larger 4K-side size; the crop raise below still has the last word when presentation crops.
+    if (is_display && fixed_scene_w > 0 && host_scaling && quality_out_h > 0 && h > 1080 && quality_out_h < h)
+        sc = static_cast<float>(quality_out_h) / static_cast<float>(h);
+    else
+        sc = compute_attachment_scale(w, h, target, flags, compressed, block_w, block_h, scene, out, out_min, min_w, quality_set,
+                                      quality_out_h);
     // The window/present target: when presentation crops to the guest's base size (native 1080p on a 4K window, an ultrawide/tall
     // panel), a display image smaller than that base would be read past by the crop. Raise it to cover the base, never above 1x (a
     // larger window texture is left whole).
@@ -1031,7 +1096,8 @@ float attachment_scale(const Texture& t) {
                                           scene, out, out_min, min_w, q_set, q_out_h,
                                           g_qs_fixed_w.load(std::memory_order_relaxed), g_qs_fixed_h.load(std::memory_order_relaxed),
                                           t.is_reconstruction_output, t.is_display,
-                                          static_cast<int>(gvi.base_w), static_cast<int>(gvi.base_h), gvi.apply_present_crop);
+                                          static_cast<int>(gvi.base_w), static_cast<int>(gvi.base_h), gvi.apply_present_crop,
+                                          g_qs_fixed_host.load(std::memory_order_relaxed));
 }
 
 // ---- barriers and copies ----------------------------------------------------------------------------------------------------
@@ -1795,6 +1861,18 @@ float render_scale_live() { return render_scale_now(); }
 
 float output_scale_live() { return output_scale_now(); }
 
+bool rendered_scene_size_impl(int* w, int* h) {
+    if (!w || !h) return false;
+    const uint64_t packed = g_qs_rendered_scene.load(std::memory_order_acquire);
+    if (!packed) return false;
+    const int rw = static_cast<int>(packed >> 32);
+    const int rh = static_cast<int>(packed & 0xffffffffull);
+    if (rw <= 0 || rh <= 0) return false;
+    *w = rw;
+    *h = rh;
+    return true;
+}
+
 uint32_t quality_output_height_live() {
     ensure_quality_init();
     if (!g_qs_set_live.load(std::memory_order_acquire)) return 0u;
@@ -1846,29 +1924,59 @@ bool set_render_quality_bypass_live_impl() {
     return true;
 }
 
+void cancel_pending_render_quality() {
+    std::lock_guard<std::mutex> lk(g_qs_mu);
+    g_qs_pending.store(false, std::memory_order_release);
+    g_qs_pend_bypass = false;
+    g_qs_pend_key.clear();
+    g_qs_pend_out_h = 0;
+    g_qs_pend_scene = 1.0f;
+    g_qs_pend_out = 1.0f;
+}
+
+void reset_render_quality_state() {
+    std::lock_guard<std::mutex> lk(g_qs_mu);
+    g_qs_inited.store(false, std::memory_order_release);
+    g_qs_pending.store(false, std::memory_order_release);
+    g_qs_pend_bypass = false;
+    g_qs_pend_key.clear();
+    g_qs_pend_out_h = 0;
+    g_qs_pend_scene = 1.0f;
+    g_qs_pend_out = 1.0f;
+    g_qs_cur_key.clear();
+    g_qs_cur_out_h = 0;
+    g_qs_set_live.store(false, std::memory_order_relaxed);
+    g_qs_bypass_live.store(false, std::memory_order_relaxed);
+    g_qs_live_capable.store(false, std::memory_order_relaxed);
+    g_qs_scene_live.store(1.0f, std::memory_order_relaxed);
+    g_qs_out_live.store(1.0f, std::memory_order_relaxed);
+    g_qs_out_h_live.store(0, std::memory_order_relaxed);
+    g_qs_applied_epoch.store(0, std::memory_order_relaxed);
+    g_qs_fixed_w.store(0, std::memory_order_relaxed);
+    g_qs_fixed_h.store(0, std::memory_order_relaxed);
+    g_qs_fixed_host.store(1.0f, std::memory_order_relaxed);
+    g_qs_fixed_published.store(false, std::memory_order_relaxed);
+    g_qs_rendered_scene.store(0, std::memory_order_release);
+}
+
 uint64_t render_quality_applied_epoch_impl() {
     return g_qs_applied_epoch.load(std::memory_order_acquire);
 }
 
 void apply_pending_render_quality() {
-    if (!g_qs_pending.exchange(false, std::memory_order_acquire)) return;
-    bool bypass = false;
+    std::lock_guard<std::mutex> lk(g_qs_mu);
+    if (!g_qs_pending.exchange(false, std::memory_order_acq_rel)) return;
+    const bool bypass = g_qs_pend_bypass;
     std::string key;
     int out_h = 0;
     float scene = 1.0f, out = 1.0f;
-    {
-        std::lock_guard<std::mutex> lk(g_qs_mu);
-        bypass = g_qs_pend_bypass;
-        if (!bypass) {
-            key = g_qs_pend_key;
-            out_h = g_qs_pend_out_h;
-            scene = g_qs_pend_scene;
-            out = g_qs_pend_out;
-            g_qs_cur_key = key;
-            g_qs_cur_out_h = out_h;
-        }
-    }
     if (!bypass) {
+        key = g_qs_pend_key;
+        out_h = g_qs_pend_out_h;
+        scene = g_qs_pend_scene;
+        out = g_qs_pend_out;
+        g_qs_cur_key = key;
+        g_qs_cur_out_h = out_h;
         compute_fixed_scene_live(nxrt::render_quality_mode(key.c_str()), out_h);
         if (g_qs_fixed_w.load(std::memory_order_relaxed) > 0) scene = 1.0f;   // a fixed-resolution title keeps its own scene size
     }
@@ -1876,9 +1984,11 @@ void apply_pending_render_quality() {
         g_qs_scene_live.store(1.0f, std::memory_order_relaxed);
         g_qs_out_live.store(1.0f, std::memory_order_relaxed);
         g_qs_out_h_live.store(0, std::memory_order_relaxed);
+        g_qs_fixed_host.store(1.0f, std::memory_order_relaxed);
         g_qs_set_live.store(false, std::memory_order_relaxed);
-        g_qs_bypass_live.store(true, std::memory_order_release);
         nxrt::gfx::tuning().game_handles_render_quality.store(true, std::memory_order_relaxed);
+        publish_rendered_scene_snapshot();
+        g_qs_bypass_live.store(true, std::memory_order_release);
         g_qs_applied_epoch.fetch_add(1, std::memory_order_release);
         NXLOG_I(kTag, "live render quality -> bypass (NVN attachment scale 1.000, handled in-engine)");
         return;
@@ -1889,6 +1999,7 @@ void apply_pending_render_quality() {
     g_qs_bypass_live.store(false, std::memory_order_relaxed);
     g_qs_set_live.store(true, std::memory_order_release);
     nxrt::gfx::tuning().game_handles_render_quality.store(false, std::memory_order_relaxed);
+    publish_rendered_scene_snapshot();
     g_qs_applied_epoch.fetch_add(1, std::memory_order_release);
     NXLOG_I(kTag, "live render quality -> %s at a %dp output: scene scale %.3f, output scale %.3f",
             key.c_str(), out_h, static_cast<double>(scene), static_cast<double>(out));
@@ -2780,6 +2891,7 @@ SamplerInfo tuned_sampler(const SamplerInfo& in) {
     const int aniso = gfx::tuning().anisotropy.load(std::memory_order_relaxed);
     const float bias = gfx::tuning().lod_bias.load(std::memory_order_relaxed);
     const float up_bias = gfx::tuning().upscale_lod_bias.load(std::memory_order_relaxed);
+    const bool drop = gfx::tuning().drop_game_lod_bias.load(std::memory_order_relaxed);
     if (s.compare_mode == NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE) return s;
     const bool mips = min_filter_uses_mips(s.min_filter);
     const bool linear_mip = mips && vk_min_filter(s.min_filter) == VK_FILTER_LINEAR && vk_mag_filter(s.mag_filter) == VK_FILTER_LINEAR;
@@ -2788,14 +2900,13 @@ SamplerInfo tuned_sampler(const SamplerInfo& in) {
     const bool game_aniso = (in.max_anisotropy > 1.0f);
     if (aniso > 1 && linear_mip)
         s.max_anisotropy = std::max(s.max_anisotropy, static_cast<float>(aniso));
-    if (up_bias != 0.0f && game_aniso && linear_mip) s.lod_bias += up_bias;
-    if (bias != 0.0f && mips) s.lod_bias += bias;
+    s.lod_bias = gfx::tuned_lod_bias(in.lod_bias, game_aniso, linear_mip, drop, up_bias, bias, mips);
     return s;
 }
 
 // sampler_for's last few answers, for the game's sampler and the tuning tuned_sampler applies (render thread, as the map): a draw's
 // samplers repeat from draw to draw. Emptied with the map (tex_shutdown).
-struct SamplerLast { SamplerInfo in; int aniso = 0; float bias = 0.0f; float up_bias = 0.0f; VkSampler out = VK_NULL_HANDLE; };
+struct SamplerLast { SamplerInfo in; int aniso = 0; float bias = 0.0f; float up_bias = 0.0f; bool drop = false; VkSampler out = VK_NULL_HANDLE; };
 static SamplerLast g_sampler_last[4];
 static unsigned g_sampler_last_next = 0;
 
@@ -2805,9 +2916,10 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     const int aniso = gfx::tuning().anisotropy.load(std::memory_order_relaxed);
     const float bias = gfx::tuning().lod_bias.load(std::memory_order_relaxed);
     const float up_bias = gfx::tuning().upscale_lod_bias.load(std::memory_order_relaxed);
+    const bool drop = gfx::tuning().drop_game_lod_bias.load(std::memory_order_relaxed);
     for (int i = 0; i < 4; ++i) {
         const SamplerLast& l = last[i];
-        if (l.out && l.aniso == aniso && l.bias == bias && l.up_bias == up_bias && l.in == game_sampler) {
+        if (l.out && l.aniso == aniso && l.bias == bias && l.up_bias == up_bias && l.drop == drop && l.in == game_sampler) {
             if (rt_check_on()) {   // [nvn] rt_check: the map gives the same sampler
                 const SamplerInfo s = tuned_sampler(game_sampler);
                 VkSampler m = VK_NULL_HANDLE;
@@ -2821,13 +2933,13 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     auto& bucket = g_sh.samplers[sampler_hash(s)];
     for (const auto& e : bucket)
         if (e.first == s) {
-            last[last_next++ % 4] = {game_sampler, aniso, bias, up_bias, e.second};
+            last[last_next++ % 4] = {game_sampler, aniso, bias, up_bias, drop, e.second};
             return e.second;
         }
     const VkSampler v = create_sampler(s);
     if (v == VK_NULL_HANDLE) return dummy_sampler();
     bucket.emplace_back(s, v);
-    last[last_next++ % 4] = {game_sampler, aniso, bias, up_bias, v};
+    last[last_next++ % 4] = {game_sampler, aniso, bias, up_bias, drop, v};
     return v;
 }
 

@@ -520,6 +520,33 @@ NXTEST(heap_is_mapped_tracks_commit_state) {
     mem::shutdown();
 }
 
+NXTEST(heap_rw_pages_checks_every_page_and_range) {
+    mem::shutdown();
+    CHECK(mem::init());
+    CHECK(mem::heap_create(kHeapSmall));
+    const uint64_t base = mem::kHeapBase;
+    CHECK_EQ(mem::heap_rw_pages(base, kPg), 0);                   // not committed yet
+    CHECK_EQ(mem::heap_rw_pages(base - kPg, kPg), -1);            // outside the heap view
+    CHECK_EQ(mem::heap_rw_pages(UINT64_MAX - 3, 8), 0);           // range overflow
+    CHECK(mem::heap_commit(0, kPg));
+    CHECK_EQ(mem::heap_rw_pages(base, kPg), 1);
+    CHECK_EQ(mem::heap_rw_pages(base + 4, 8), 1);                 // partial page range
+    CHECK_EQ(mem::heap_rw_pages(base + kPg - 4, 8), 0);           // crosses into an ungranted page
+    CHECK(mem::heap_commit(kPg, kPg));
+    CHECK_EQ(mem::heap_rw_pages(base + kPg - 4, 8), 1);
+    CHECK(mem::protect(base + kPg, kPg, mem::Prot::R));
+    CHECK_EQ(mem::heap_rw_pages(base, 2 * kPg), 0);               // second page is read-only
+    CHECK_EQ(mem::heap_rw_pages(base + kPg, kPg), 0);
+    CHECK(mem::protect(base + kPg, kPg, mem::Prot::None));
+    CHECK_EQ(mem::heap_rw_pages(base + kPg, kPg), 0);
+    CHECK(mem::protect(base + kPg, kPg, mem::Prot::RW));
+    CHECK_EQ(mem::heap_rw_pages(base, 2 * kPg), 1);
+    CHECK(mem::heap_decommit(kPg, kPg));
+    CHECK_EQ(mem::heap_rw_pages(base, 2 * kPg), 0);
+    CHECK_EQ(mem::heap_rw_pages(base + kPg, kPg), 0);
+    mem::shutdown();
+}
+
 NXTEST(heap_protect_none_and_back_keeps_neighbours) {
     mem::shutdown();
     CHECK(mem::init());

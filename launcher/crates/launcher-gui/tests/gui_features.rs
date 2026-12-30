@@ -108,7 +108,7 @@ fn every_page_maps_to_an_upstream_shell_section() {
 
 #[test]
 fn graphics_settings_include_background_preparation_mode() {
-    let ids = launcher_gui::model::graphics_setting_ids();
+    let ids = launcher_gui::model::graphics_setting_ids(GameKind::Xc2);
     assert!(ids.contains(&"settings.prep_mode"));
     for id in ids {
         assert!(
@@ -149,8 +149,37 @@ fn graphics_settings_include_background_preparation_mode() {
 }
 
 #[test]
+fn non_xc2_graphics_offer_off_and_leave_out_xc2_only_rows() {
+    for game in [GameKind::Xc3, GameKind::Xc1, GameKind::Xcx] {
+        let ids = launcher_gui::model::graphics_setting_ids(game);
+        for id in ["settings.lock_render_size", "settings.ultrawide"] {
+            assert!(!ids.contains(&id), "{} lists {id}", game.label());
+            assert!(launcher_gui::model::graphics_setting_ids(GameKind::Xc2).contains(&id));
+        }
+        for id in ["settings.fps", "settings.vsync_cap"] {
+            if game == GameKind::Xc3 {
+                assert!(!ids.contains(&id), "Xc3 lists {id}");
+            } else {
+                assert!(ids.contains(&id), "{} must keep {id}", game.label());
+            }
+        }
+    }
+    let options = launcher_gui::model::setting_def("settings.upscaler")
+        .unwrap()
+        .options();
+    assert_eq!(
+        launcher_gui::model::selected_option_value(
+            "settings.upscaler",
+            &options.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            "Off (no TAA, no upscaler)"
+        ),
+        "bilinear"
+    );
+}
+
+#[test]
 fn graphics_settings_include_the_renderer_controls() {
-    let ids = launcher_gui::model::graphics_setting_ids();
+    let ids = launcher_gui::model::graphics_setting_ids(GameKind::Xc2);
     for id in ["settings.mirror_capture", "settings.present_ahead"] {
         assert!(ids.contains(&id), "Graphics is missing {id}");
         let def = launcher_gui::model::setting_def(id).unwrap();

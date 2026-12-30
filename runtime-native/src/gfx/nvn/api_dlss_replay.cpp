@@ -34,6 +34,7 @@
 #include "nvn_cmdq.h"
 #include "nvn_gpu_internal.h"
 #include "nxrt/config.h"
+#include "nxrt/game.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
@@ -59,12 +60,15 @@ struct Settings {
 // [dlss] hot_file (NXRT_DLSS_HOT_FILE): "key=value" lines, re-read four times a second, so the upscaler and its tuning can be
 // A/B'd while the game runs (the ini itself is read once). Keys: upscaler, history_weight, jitter_sign, mv_sign,
 // sharpness. A changed upscaler bumps a generation counter, and a network whose history came from another upscaler resets.
+// The hot file, the config and the F1 live switch share the same parser and the same published selection so jitter, LOD
+// bias and history invalidation follow the effective choice.
 std::atomic<int> g_upscaler_gen{0};
-static int g_upscaler_seen = -1;
 const char* upscaler_name(Upscaler u);   // defined below settings()
+void set_drop_game_lod_bias(bool upscaler_off);   // defined below
 
 std::mutex g_live_mu;
 std::atomic<uint32_t> g_live_seq{0};
+std::atomic<int> g_selected_upscaler{-1};   // effective selection from the live switch or hot file; -1 = config
 bool g_live_has_upscaler = false;
 Upscaler g_live_upscaler = Upscaler::Taau;
 std::string g_live_upscaler_str;
@@ -72,13 +76,36 @@ std::string g_live_fsr_version;
 bool g_live_has_sharp = false;
 float g_live_sharpness = 0.0f;
 
-Upscaler parse_upscaler_str(std::string u) {
+bool parse_upscaler_token(std::string u, Upscaler* out) {
     for (char& c : u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (u == "bilinear" || u == "spatial") return Upscaler::Bilinear;
-    if (u == "fsr3" || u == "fsr") return Upscaler::Fsr3;
-    if (u == "dlss") return Upscaler::Dlss;
-    if (u == "auto") return Upscaler::Auto;
-    return Upscaler::Taau;
+    if (u == "bilinear" || u == "spatial" || u == "off" || u == "none") {
+        *out = Upscaler::Bilinear;
+        return true;
+    }
+    if (u == "fsr3" || u == "fsr") {
+        *out = Upscaler::Fsr3;
+        return true;
+    }
+    if (u == "dlss") {
+        *out = Upscaler::Dlss;
+        return true;
+    }
+    if (u == "auto") {
+        *out = Upscaler::Auto;
+        return true;
+    }
+    if (u == "taau") {
+        *out = Upscaler::Taau;
+        return true;
+    }
+    *out = Upscaler::Taau;
+    return false;
+}
+
+Upscaler parse_upscaler_str(std::string u) {
+    Upscaler out = Upscaler::Taau;
+    (void)parse_upscaler_token(std::move(u), &out);
+    return out;
 }
 
 const char* upscaler_key(Upscaler u) {
@@ -91,82 +118,123 @@ const char* upscaler_key(Upscaler u) {
     }
 }
 
-const Settings& settings() {
+// Caller holds g_live_mu.
+void publish_live_upscaler(Upscaler u) {
+    g_live_upscaler = u;
+    g_live_upscaler_str = upscaler_key(u);
+    g_live_has_upscaler = true;
+    g_selected_upscaler.store(static_cast<int>(u), std::memory_order_release);
+}
+
+Settings& settings_state() {
     static Settings s = [] {
         Settings r;
-        std::string u = config_get_str("dlss", "upscaler", "taau");
-        for (char& c : u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        r.upscaler = parse_upscaler_str(u);
-        if (u != "taau" && u != "bilinear" && u != "spatial" && u != "fsr3" && u != "fsr" && u != "dlss" && u != "auto")
-            NXLOG_W(kTag, "[dlss] upscaler = %s is not known: taau", u.c_str());
+        std::string raw = config_get_str("dlss", "upscaler", "taau");
+        for (char& c : raw) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (!parse_upscaler_token(raw, &r.upscaler)) NXLOG_W(kTag, "[dlss] upscaler = %s is not known: taau", raw.c_str());
+        g_selected_upscaler.store(static_cast<int>(r.upscaler), std::memory_order_release);
         r.jitter_sign = static_cast<int>(config_get_int("dlss", "jitter_sign", 0));
         r.mv_sign = static_cast<int>(config_get_int("dlss", "mv_sign", 0));
         r.max_weight = static_cast<float>(std::clamp(config_get_double("dlss", "history_weight", 12.0), 2.0, 64.0));
         r.sharpness = static_cast<float>(std::clamp(config_get_double("dlss", "sharpness", 0.0), 0.0, 1.0));
         return r;
     }();
+    return s;
+}
+
+void refresh_live_settings(Settings& s) {
     static uint32_t live_seen = 0;
     const uint32_t seq = g_live_seq.load(std::memory_order_acquire);
-    if (seq != live_seen) {
-        live_seen = seq;
+    if (seq == live_seen) return;
+    live_seen = seq;
+    std::lock_guard<std::mutex> lk(g_live_mu);
+    if (g_live_has_upscaler) {
+        s.upscaler = g_live_upscaler;
+        g_selected_upscaler.store(static_cast<int>(g_live_upscaler), std::memory_order_release);
+    }
+    if (g_live_has_sharp) s.sharpness = g_live_sharpness;
+}
+
+void apply_hot_body(Settings& s, const std::string& body) {
+    bool saw_upscaler = false;
+    bool saw_sharpness = false;
+    Upscaler selected = s.upscaler;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        const size_t nl = body.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? body.size() : nl + 1;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        auto trim = [](std::string& x) {
+            while (!x.empty() && (x.back() == ' ' || x.back() == '\t' || x.back() == '\r')) x.pop_back();
+            while (!x.empty() && (x.front() == ' ' || x.front() == '\t')) x.erase(x.begin());
+        };
+        trim(k);
+        trim(v);
+        if (k.empty() || v.empty()) continue;
+        if (k == "upscaler") {
+            Upscaler u = Upscaler::Taau;
+            if (!parse_upscaler_token(v, &u)) NXLOG_W(kTag, "[dlss] hot_file upscaler = %s is not known: taau", v.c_str());
+            selected = u;
+            saw_upscaler = true;
+        } else if (k == "history_weight") {
+            s.max_weight = static_cast<float>(std::clamp(std::atof(v.c_str()), 2.0, 64.0));
+        } else if (k == "jitter_sign") {
+            s.jitter_sign = std::atoi(v.c_str());
+        } else if (k == "mv_sign") {
+            s.mv_sign = std::atoi(v.c_str());
+        } else if (k == "sharpness") {
+            s.sharpness = static_cast<float>(std::clamp(std::atof(v.c_str()), 0.0, 1.0));
+            saw_sharpness = true;
+        }
+    }
+    if (saw_sharpness) {
         std::lock_guard<std::mutex> lk(g_live_mu);
-        if (g_live_has_upscaler) {
-            s.upscaler = g_live_upscaler;
-            g_upscaler_seen = static_cast<int>(g_live_upscaler);
-        }
-        if (g_live_has_sharp) s.sharpness = g_live_sharpness;
+        g_live_sharpness = s.sharpness;
+        g_live_has_sharp = true;
     }
+    if (!saw_upscaler) return;
+    const bool changed = selected != s.upscaler;
+    s.upscaler = selected;
+    {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        publish_live_upscaler(selected);
+    }
+    if (changed) {
+        g_upscaler_gen.fetch_add(1, std::memory_order_release);
+        set_drop_game_lod_bias(selected == Upscaler::Bilinear);
+        NXLOG_I(kTag, "upscaler -> %s (hot)", upscaler_name(selected));
+    }
+}
+
+bool reload_hot_file(Settings& s, const char* path, bool force) {
+    if (!path || !*path) return false;
+    static std::chrono::steady_clock::time_point last{};
+    static std::string last_path;
+    static std::string last_body;
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && last.time_since_epoch().count() != 0 && now - last <= std::chrono::milliseconds(250)) return false;
+    last = now;
+    std::ifstream in(path);
+    if (!in) return false;
+    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (path != last_path) {
+        last_path = path;
+        last_body.clear();
+    }
+    if (!force && body == last_body) return false;
+    last_body = body;
+    apply_hot_body(s, body);
+    return true;
+}
+
+const Settings& settings() {
+    Settings& s = settings_state();
+    refresh_live_settings(s);
     static const std::string hot = config_get_str("dlss", "hot_file", "");
-    if (!hot.empty()) {
-        static std::chrono::steady_clock::time_point last{};
-        static std::string last_hot_content;
-        const auto now = std::chrono::steady_clock::now();
-        if (last.time_since_epoch().count() == 0 || now - last > std::chrono::milliseconds(250)) {
-            last = now;
-            std::ifstream in(hot);
-            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            if (body != last_hot_content) {
-                last_hot_content = body;
-                size_t pos = 0;
-                while (pos < body.size()) {
-                    const size_t nl = body.find('\n', pos);
-                    std::string line = (nl == std::string::npos) ? body.substr(pos) : body.substr(pos, nl - pos);
-                    pos = (nl == std::string::npos) ? body.size() : nl + 1;
-                    const size_t eq = line.find('=');
-                    if (eq == std::string::npos) continue;
-                    std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-                    auto trim = [](std::string& x) {
-                        while (!x.empty() && (x.back() == ' ' || x.back() == '\t' || x.back() == '\r')) x.pop_back();
-                        while (!x.empty() && (x.front() == ' ' || x.front() == '\t')) x.erase(x.begin());
-                    };
-                    trim(k);
-                    trim(v);
-                    if (k.empty() || v.empty()) continue;
-                    if (k == "upscaler") {
-                        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                        const Upscaler u = v == "bilinear" || v == "spatial" ? Upscaler::Bilinear
-                                         : v == "fsr3" || v == "fsr" ? Upscaler::Fsr3
-                                         : v == "dlss" ? Upscaler::Dlss
-                                         : v == "auto" ? Upscaler::Auto : Upscaler::Taau;
-                        if (static_cast<int>(u) != g_upscaler_seen) {
-                            g_upscaler_seen = static_cast<int>(u);
-                            s.upscaler = u;
-                            ++g_upscaler_gen;
-                            NXLOG_I(kTag, "upscaler -> %s (hot)", upscaler_name(u));
-                        }
-                    } else if (k == "history_weight") {
-                        s.max_weight = static_cast<float>(std::clamp(std::atof(v.c_str()), 2.0, 64.0));
-                    } else if (k == "jitter_sign") {
-                        s.jitter_sign = std::atoi(v.c_str());
-                    } else if (k == "mv_sign") {
-                        s.mv_sign = std::atoi(v.c_str());
-                    } else if (k == "sharpness") {
-                        s.sharpness = static_cast<float>(std::clamp(std::atof(v.c_str()), 0.0, 1.0));
-                    }
-                }
-            }
-        }
-    }
+    if (!hot.empty()) reload_hot_file(s, hot.c_str(), false);
     return s;
 }
 
@@ -721,14 +789,43 @@ void write_auto_mip_bias(float want, int in_w, int in_h, int out_w, int out_h, c
     }
 }
 
+// Xenoblade 3 clears its negative material LOD bias only while its NVN DLSS upscaler is explicitly off.
+void set_drop_game_lod_bias(bool upscaler_off) {
+    const bool drop = gfx::drop_game_lod_bias_for_title(nxrt::game::info().id, upscaler_off);
+    const bool prev = gfx::tuning().drop_game_lod_bias.exchange(drop, std::memory_order_relaxed);
+    if (prev != drop)
+        NXLOG_I(kTag, "game material LOD bias: %s", drop ? "cleared (XC3 upscaler off)" : "kept");
+}
+
+bool selected_upscaler_is_bilinear() {
+    const int selected = g_selected_upscaler.load(std::memory_order_acquire);
+    if (selected >= 0) return selected == static_cast<int>(Upscaler::Bilinear);
+    return parse_upscaler_str(config_get_str("dlss", "upscaler", "taau")) == Upscaler::Bilinear;
+}
+
 }  // namespace
+
+bool dlss_selected_upscaler_bilinear() { return selected_upscaler_is_bilinear(); }
+
+bool dlss_hot_file_apply_for_test(const char* path) {
+    Settings& s = settings_state();
+    refresh_live_settings(s);
+    return reload_hot_file(s, path, true);
+}
+
+uint32_t dlss_upscaler_generation_for_test() { return static_cast<uint32_t>(g_upscaler_gen.load(std::memory_order_acquire)); }
 
 void dlss_replay(gpu::Frame& f, Obj* o) {
     auto* e = static_cast<DlssEval*>(o);
     if (!e || !e->net || !e->color || !e->output) {
+        set_drop_game_lod_bias(false);
         write_auto_mip_bias(0.0f, 0, 0, 0, 0, "inactive");
         return;
     }
+    const Settings& s = settings();
+    Upscaler u = s.upscaler;
+    if (u == Upscaler::Auto) u = extras::temporal_dlss_started() ? Upscaler::Dlss : extras::temporal_ffx_available() ? Upscaler::Fsr3 : Upscaler::Taau;
+    set_drop_game_lod_bias(u == Upscaler::Bilinear);
     Texture* color = e->color.get();
     Texture* out = e->output.get();
     // The upscaler's output is a render target in all but name but is never a scene target: when its guest size happens to equal the fixed
@@ -754,15 +851,16 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             told = true;
             NXLOG_W(kTag, "evaluation skipped: the input or output texture has no usable image (first)");
         }
+        set_drop_game_lod_bias(false);
         write_auto_mip_bias(0.0f, 0, 0, 0, 0, "inactive");
         return;
     }
     DlssNet& net = *e->net;
     const DlssParamsData& p = e->p;
-    const Settings& s = settings();
     const Region c = region_of(color, e->color_view, e->has_color_view, p.color_base[0], p.color_base[1], p.in_size[0], p.in_size[1]);
     const Region ro = region_of(out, e->output_view, e->has_output_view, p.out_base[0], p.out_base[1], e->out_w, e->out_h);
     if (c.w <= 0 || c.h <= 0 || ro.w <= 0 || ro.h <= 0) {
+        set_drop_game_lod_bias(false);
         write_auto_mip_bias(0.0f, 0, 0, 0, 0, "inactive");
         return;
     }
@@ -772,8 +870,6 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     NetGpu& n = *net_gpu(net);
     History& h = n.hist;
 
-    Upscaler u = s.upscaler;
-    if (u == Upscaler::Auto) u = extras::temporal_dlss_started() ? Upscaler::Dlss : extras::temporal_ffx_available() ? Upscaler::Fsr3 : Upscaler::Taau;
     if (!n.logged) {
         n.logged = true;
         log_first(*e, c, ro, u);
@@ -799,7 +895,10 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     extras::TaauFrame tf;
     tf.color = sampled_view(f, color, e->color_view, e->has_color_view, c);
     tf.color_layout = gpu::tex_sampled_layout(color);
-    if (!tf.color) return;
+    if (!tf.color) {
+        set_drop_game_lod_bias(false);
+        return;
+    }
     tf.in_size[0] = static_cast<float>(in_img.width);
     tf.in_size[1] = static_cast<float>(in_img.height);
     tf.in_base[0] = std::floor(c.x * c.sc);
@@ -898,6 +997,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             maybe_dump(f, n, *e, c, rm, n.sdk[3].img, out, ro);
             feed_framegen(f, n, prep, in_img, tf.jitter, sdk_reset, tf.depth_inverted, true);
             gpu::hudless_note_scene_drawn();
+            set_drop_game_lod_bias(false);
             return;
         }
         static bool told = false;
@@ -909,17 +1009,25 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
 
     // the built-in upscaler
     extras::Taau* t = extras::Taau::get(device());
-    if (!t) return;
-    if (!ensure(n, h.img[0], out_img, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss history") ||
-        !ensure(n, h.img[1], out_img, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss history"))
+    if (!t) {
+        set_drop_game_lod_bias(false);
         return;
+    }
+    if (!ensure(n, h.img[0], out_img, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss history") ||
+        !ensure(n, h.img[1], out_img, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss history")) {
+        set_drop_game_lod_bias(false);
+        return;
+    }
     if (h.size.width != out_img.width || h.size.height != out_img.height) {
         h.size = out_img;
         h.valid = false;
         reset = true;
     }
     VkDescriptorSet set = f.alloc_set(t->set_layout());
-    if (!set) return;
+    if (!set) {
+        set_drop_game_lod_bias(false);
+        return;
+    }
     gpu::memory_barrier(f.cb);
     to_general(f, h.img[0]);
     to_general(f, h.img[1]);
@@ -942,6 +1050,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     ++n.evals;
     const Upscaler active = tf.spatial ? Upscaler::Bilinear : Upscaler::Taau;
     g_in_use.store(static_cast<int>(active), std::memory_order_relaxed);
+    set_drop_game_lod_bias(active == Upscaler::Bilinear);
     gpu::counters().dispatches.fetch_add(1, std::memory_order_relaxed);
     maybe_dump(f, n, *e, c, rm, dst.img, out, ro);
     feed_framegen(f, n, prep, in_img, tf.jitter, reset, tf.depth_inverted, false);
@@ -966,6 +1075,7 @@ void dlss_replay_shutdown() {
         }
         g_nets.clear();
     }
+    set_drop_game_lod_bias(false);
     extras::Taau::shutdown();
 }
 
@@ -978,13 +1088,10 @@ void dlss_set_live_impl(const char* upscaler, const char* fsr_version, float sha
         std::lock_guard<std::mutex> lk(g_live_mu);
         if (upscaler && *upscaler) {
             const Upscaler u = parse_upscaler_str(upscaler);
-            const std::string key = upscaler_key(u);
             const Upscaler prev_u = g_live_has_upscaler ? g_live_upscaler : parse_upscaler_str(config_get_str("dlss", "upscaler", "taau"));
             if (prev_u != u) bump_gen = true;
-            g_live_upscaler = u;
-            g_live_upscaler_str = key;
-            g_live_has_upscaler = true;
-            log_up = key;
+            publish_live_upscaler(u);
+            log_up = g_live_upscaler_str;
         }
         if (fsr_version && *fsr_version) {
             const std::string prev_fv = !g_live_fsr_version.empty() ? g_live_fsr_version : config_get_str("upscale", "fsr_version", "3.1");
@@ -1001,6 +1108,7 @@ void dlss_set_live_impl(const char* upscaler, const char* fsr_version, float sha
     if (!log_fv.empty()) extras::set_ffx_version_live(log_fv.c_str());
     if (bump_gen) g_upscaler_gen.fetch_add(1, std::memory_order_release);
     g_live_seq.fetch_add(1, std::memory_order_release);
+    if (upscaler && *upscaler) set_drop_game_lod_bias(parse_upscaler_str(upscaler) == Upscaler::Bilinear);
     NXLOG_I("nvn.dlss", "live menu switch: upscaler=%s fsr_version=%s sharpness=%.2f (reset=%d)",
             log_up.empty() ? "-" : log_up.c_str(), log_fv.empty() ? "-" : log_fv.c_str(),
             static_cast<double>(log_sharp), bump_gen ? 1 : 0);
@@ -1010,7 +1118,7 @@ DlssLiveInfo dlss_live_info_impl() {
     DlssLiveInfo info;
     {
         std::lock_guard<std::mutex> lk(g_live_mu);
-        info.upscaler = g_live_has_upscaler ? g_live_upscaler_str : config_get_str("dlss", "upscaler", "taau");
+        info.upscaler = g_live_has_upscaler ? g_live_upscaler_str : upscaler_key(parse_upscaler_str(config_get_str("dlss", "upscaler", "taau")));
         info.fsr_version = !g_live_fsr_version.empty() ? g_live_fsr_version : config_get_str("upscale", "fsr_version", "3.1");
         info.sharpness = g_live_has_sharp ? g_live_sharpness
                                           : static_cast<float>(std::clamp(config_get_double("dlss", "sharpness", 0.0), 0.0, 1.0));
@@ -1045,5 +1153,7 @@ void set_dlss_live(const char* upscaler, const char* fsr_version, float sharpnes
 DlssLiveInfo dlss_live_info() {
     return be::dlss_live_info_impl();
 }
+
+bool dlss_upscaler_is_bilinear() { return be::dlss_selected_upscaler_bilinear(); }
 
 }  // namespace nxrt::nvn
