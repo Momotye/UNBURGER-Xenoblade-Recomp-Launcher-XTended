@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Platform layer (S4b): SDL3 window, fullscreen, relative (raw) mouse, gamepad hot-plug, Vulkan surface creation.
-// Everything here is called from one thread (the one that created the window, normally the main thread). Events are not
-// returned: pump_events() turns them into nxrt::input events (input.h).
+// Everything here is called from one thread (the one that created the window, normally the main thread), except
+// set_window_title() and window_title(), which may be called from other threads; pump_events() applies a queued title
+// change on the window thread. Events are not returned: pump_events() turns them into nxrt::input events (input.h).
 // Configuration (config.h): [gfx] hidden / NXRT_GFX_HIDDEN=1 creates the window hidden (automated tests).
 #pragma once
 #include <cstdint>
@@ -27,8 +28,8 @@ bool has_window();
 void* native_window();                        // SDL_Window*
 void* native_hinstance();                     // Win32 HINSTANCE from SDL window properties
 void* native_hwnd();                          // Win32 HWND; a stable non-null window token elsewhere (null without a window)
-void set_window_title(const char* title);
-const char* window_title();                   // the last title set on the window ("" before create_window)
+void set_window_title(const char* title);     // from another thread the latest title is applied by pump_events()
+const char* window_title();                   // the last title set or applied on the window ("" before create_window)
 void pixel_size(int* w, int* h);              // client size in pixels (0, 0 while minimised)
 bool client_size(int* w, int* h);             // client size in screen coordinates, false without a window
 // Input polling for the boot host, whose input code is written against Win32 (win_compat's GetAsyncKeyState and

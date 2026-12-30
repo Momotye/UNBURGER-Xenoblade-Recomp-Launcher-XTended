@@ -22,6 +22,7 @@ def main() -> int:
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--runtime-build", default="")
     parser.add_argument("--compiler", default=os.environ.get("CXX", "clang++"))
+    parser.add_argument("--cpu-variant", default=None)
     parser.add_argument("--write-lift-state", action="store_true")
     parser.add_argument("--lift-records", default="")
     parser.add_argument("--require-upstream-lift", action="store_true")
@@ -29,6 +30,8 @@ def main() -> int:
     install = pathlib.Path(args.install).resolve()
     exefs = pathlib.Path(args.exefs).resolve()
     runtime_build = pathlib.Path(args.runtime_build).resolve() if args.runtime_build else M.runtime_build_dir()
+    if args.cpu_variant is not None:
+        M.normalize_cpu_variant(args.cpu_variant)
     if args.write_lift_state:
         records = pathlib.Path(args.lift_records) if args.lift_records else None
         M.write_lift_state(install, records, exefs)
@@ -38,6 +41,7 @@ def main() -> int:
         pathlib.Path(args.runtime_native).resolve(),
         pathlib.Path(args.upstream).resolve(),
         runtime_build, args.compiler, strict=args.require_upstream_lift,
+        cpu_variant=args.cpu_variant,
     )
     M.write_manifest_document(install, document)
     return 0

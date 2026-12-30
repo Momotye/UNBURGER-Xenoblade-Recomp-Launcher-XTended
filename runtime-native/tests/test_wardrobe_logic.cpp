@@ -11,6 +11,7 @@
 #include <string_view>
 #include <utility>
 
+#include "../src/gfx/play/play_types.h"
 #include "../vendor/xc2/src/xc2_wardrobe_logic.h"
 #include "test_framework.h"
 
@@ -27,6 +28,50 @@ const Character& character(Kind kind, uint32_t id) {
 }
 
 }  // namespace
+
+NXTEST(live_bound_rows_publish_metadata_and_options_before_count) {
+    using nxrt::play::GameChoice;
+    const nxrt::play::GameChoiceOption options[] = {{"game", "不更改", "Unchanged"}, {"mod:test", "Mod", "Mod"}};
+    GameChoice source;
+    source.id = "wardrobe_rex";
+    source.section = "xc2";
+    source.key = "wardrobe_rex";
+    source.parent_key = "wardrobe";
+    source.label_zh = "莱克斯";
+    source.label_en = "Rex";
+    source.desc_zh = "desc zh";
+    source.desc_en = "desc en";
+    source.options = options;
+    source.option_count = 1;
+
+    GameChoice bound;
+    CHECK_EQ(nxrt::play::publish_live_choice_rows(&bound, 1, &source, 1), size_t(1));
+    CHECK_EQ(std::string(bound.id), std::string("wardrobe_rex"));
+    CHECK_EQ(std::string(bound.section), std::string("xc2"));
+    CHECK_EQ(std::string(bound.key), std::string("wardrobe_rex"));
+    CHECK_EQ(std::string(bound.parent_key), std::string("wardrobe"));
+    CHECK_EQ(std::string(bound.label_zh), std::string("莱克斯"));
+    CHECK_EQ(std::string(bound.label_en), std::string("Rex"));
+    CHECK_EQ(std::string(bound.desc_zh), std::string("desc zh"));
+    CHECK_EQ(std::string(bound.desc_en), std::string("desc en"));
+    CHECK(bound.options == options);
+    CHECK_EQ(bound.option_count, 1u);
+
+    // A deferred mod publish updates the bound row in place.
+    source.option_count = 2;
+    CHECK_EQ(nxrt::play::publish_live_choice_rows(&bound, 1, &source, 1), size_t(1));
+    CHECK(bound.options == options);
+    CHECK_EQ(bound.option_count, 2u);
+
+    // Copies are clamped to both slices, and null slices are a no-op.
+    GameChoice sources[2] = {source, source};
+    GameChoice one{};
+    CHECK_EQ(nxrt::play::publish_live_choice_rows(&one, 1, sources, 2), size_t(1));
+    CHECK_EQ(one.option_count, 2u);
+    CHECK_EQ(nxrt::play::publish_live_choice_rows(&one, 2, sources, 1), size_t(1));
+    CHECK_EQ(nxrt::play::publish_live_choice_rows(nullptr, 1, sources, 1), size_t(0));
+    CHECK_EQ(nxrt::play::publish_live_choice_rows(&one, 1, nullptr, 1), size_t(0));
+}
 
 NXTEST(catalog_is_consistent) {
     std::set<std::string> keys;

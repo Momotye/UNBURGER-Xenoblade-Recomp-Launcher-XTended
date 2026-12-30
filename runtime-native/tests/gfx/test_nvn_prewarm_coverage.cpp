@@ -413,6 +413,55 @@ NXTEST(synthetic_key_file_round_trip_and_coverage) {
     CHECK_EQ(file_bytes(keys, &exists), 16 + sizeof(gpu::keyfile::KeyRecord));
 }
 
+// A recorded key with variant fragment fields (uint_samplers, integer colour output and logic op) keeps those bytes in the
+// key file and is built ahead by prewarm from the stub shaders, so a title with prewarm enabled can take it at the draw.
+NXTEST(synthetic_variant_key_is_prewarmed_and_taken) {
+    Synth& s = synth();
+    if (!s.ok) { nxtest::skip("synthetic shader cache could not be opened"); return; }
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    const be::ShaderInfo* vs = stub(s.vs);
+    const be::ShaderInfo* fs = stub(s.fs1);
+    REQUIRE(vs != nullptr && fs != nullptr);
+    const be::ShaderInfo* st6[6] = {vs, fs, nullptr, nullptr, nullptr, nullptr};
+    gpu::GraphicsKey key = make_key(vs, fs);
+    key.uint_samplers = 1;
+    key.color_format[0] = VK_FORMAT_R8G8B8A8_UINT;
+    key.logic_op_enable = 1;
+    key.logic_op = 3;
+    write_key_file(keys, key);
+    bool exists = false;
+    CHECK_EQ(file_bytes(keys, &exists), 16 + sizeof(gpu::keyfile::KeyRecord));
+    CHECK(exists);
+    {
+        App::Opts o;
+        o.width = 64;
+        o.height = 48;
+        App app;
+        REQUIRE(app.init(o));
+        const gpu::ProgLayout* pl = gpu::prog_layout(st6);
+        REQUIRE(pl != nullptr);
+        REQUIRE(pl->layout != VK_NULL_HANDLE);
+        const gpu::PrewarmStats before = gpu::prewarm_stats();
+        gpu::prewarm_init();
+        wait_until_settled(before);
+        const gpu::PrewarmStats d = since(before);
+        std::printf("    variant key: loaded %llu, queued %llu, built %llu, failed %llu\n", static_cast<unsigned long long>(d.loaded),
+                    static_cast<unsigned long long>(d.queued), static_cast<unsigned long long>(d.built), static_cast<unsigned long long>(d.failed));
+        CHECK(d.loaded >= 1ull);
+        CHECK(d.queued >= 1ull);
+        CHECK(d.built >= 1ull);
+        CHECK_EQ(d.failed, 0ull);
+        const VkPipeline p = gpu::graphics_pipeline(key, *pl);
+        CHECK(p != VK_NULL_HANDLE);
+        CHECK_EQ(since(before).taken >= 1ull, true);
+        CHECK_EQ(since(before).recorded, 0ull);
+        app.shutdown();
+    }
+    CHECK_EQ(file_bytes(keys, nullptr), 16 + sizeof(gpu::keyfile::KeyRecord));
+}
+
 // Coverage is the exact program triple: a record that only shares the vertex stage does not cover the program and the
 // ordinary part path still queues its parts; unknown stages keep the part fallback too.
 NXTEST(synthetic_coverage_rejects_shared_stage_and_missing) {

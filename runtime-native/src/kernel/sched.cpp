@@ -19,6 +19,7 @@
 #endif
 
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -31,6 +32,7 @@
 #include "nxrt/game.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "nxrt/sched_place.h"
 
 namespace nxrt::kernel {
 namespace {
@@ -39,6 +41,76 @@ std::mutex g_lock;
 bool g_done = false;
 SchedInfo g_info;
 HANDLE g_slot_mutex = nullptr;
+#ifndef _WIN32
+std::mutex g_bg_place_mu;
+std::vector<HostThreadPlacement> g_bg_placements;
+
+void record_background_placement() {
+    const char* raw = log_thread_name();
+    const std::string role = raw && *raw ? raw : "background";
+    std::lock_guard<std::mutex> lk(g_bg_place_mu);
+    for (const HostThreadPlacement& p : g_bg_placements)
+        if (p.role == role) return;
+    g_bg_placements.push_back({role, static_cast<uint32_t>(GetCurrentThreadId())});
+}
+#endif
+
+// The full SMT sibling masks of the physical cores of processor group 0.
+std::vector<uint64_t> all_core_masks() {
+    std::vector<uint64_t> out;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (!len) return out;
+    std::vector<uint8_t> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) return out;
+    for (DWORD off = 0; off < len;) {
+        auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+        if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount >= 1 && e->Processor.GroupMask[0].Group == 0) {
+            const uint64_t m = static_cast<uint64_t>(e->Processor.GroupMask[0].Mask);
+            if (m) out.push_back(m);
+        }
+        off += e->Size;
+    }
+    return out;
+}
+
+void lower_trim(std::string& s) {
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+}
+
+SchedPlacePlan place_plan_runtime(bool want_bg, bool want_render) {
+    SchedInfo si = sched_info();
+    if (!si.active || !si.pool) return SchedPlacePlan{};
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys)) return SchedPlacePlan{};
+    const std::vector<uint64_t> cores = all_core_masks();
+    if (cores.empty()) return SchedPlacePlan{};
+    uint64_t topology = 0;
+    for (uint64_t m : cores) topology |= m;
+    SchedPlaceInput in;
+    in.process_mask = static_cast<uint64_t>(proc);
+    in.guest_pool = si.pool;
+    in.core_masks = cores.data();
+    in.core_count = cores.size();
+    in.cpuset_restricted = (static_cast<uint64_t>(proc) & topology) != topology;
+    in.want_bg = want_bg;
+    in.want_render = want_render;
+    return sched_place_plan(in);
+}
+
+bool render_place_auto_configured() {
+    std::string v = config_get_str("sched", "render_place",
+#ifdef _WIN32
+                                   "off"
+#else
+                                   "auto"
+#endif
+    );
+    lower_trim(v);
+    return v == "auto";
+}
 
 // The physical cores of processor group 0 inside `proc`, fastest first (a hybrid CPU reports a higher EfficiencyClass for its performance cores), each
 // as the mask of ONE hardware thread of the core (its lowest): a guest thread never shares a core with another guest thread, and never lands on an
@@ -263,11 +335,16 @@ void init_locked() {
         usable = take_slot(usable, &slot);
     }
     int n = 0;
-    for (int b = 63; b >= 0 && n < nc; b--)     // from the top, every second processor: not two hardware threads of one core
-        if (usable >> b & 1) {
-            g_info.host_masks[n++] = 1ull << b;
-            b--;
-        }
+    const std::vector<uint64_t> core_masks = all_core_masks();
+    if (!core_masks.empty()) n = sched_select_ideal_cores(usable, core_masks.data(), core_masks.size(), nc, g_info.host_masks);
+    if (n != nc) {
+        n = 0;
+        for (int b = 63; b >= 0 && n < nc; b--)     // no topology or too few physical cores: every second processor from the top
+            if (usable >> b & 1) {
+                g_info.host_masks[n++] = 1ull << b;
+                b--;
+            }
+    }
     g_info.slot = slot;
     g_info.active = n == nc;
     if (!g_info.active) {                       // second chance without skipping: any processors
@@ -295,6 +372,75 @@ void sched_reset_for_tests() {
     g_done = false;
     g_info = SchedInfo{};
     if (g_slot_mutex) { CloseHandle(g_slot_mutex); g_slot_mutex = nullptr; }     // so the next sched_info() can take the same slot again
+#ifndef _WIN32
+    {
+        std::lock_guard<std::mutex> bg(g_bg_place_mu);
+        g_bg_placements.clear();
+    }
+#endif
+}
+
+uint64_t sched_background_mask() {
+#ifdef _WIN32
+    return 0;
+#else
+    std::string raw = config_get_str("sched", "bg_cpus", "auto");
+    lower_trim(raw);
+    if (raw.empty() || raw == "off" || raw == "false" || raw == "0") return 0;
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys)) return 0;
+    if (raw == "auto") {
+        const SchedPlacePlan plan = place_plan_runtime(true, render_place_auto_configured());
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) == 0) {
+            if (plan.bg_mask)
+                NXLOG_I("sched", "bg_cpus = auto: background threads restricted to processors %llx (%zu spare physical core(s))",
+                        static_cast<unsigned long long>(plan.bg_mask), plan.spare_cores);
+            else
+                NXLOG_I("sched", "bg_cpus = auto: no spare physical cores outside the guest pool; background threads left unrestricted");
+        }
+        return plan.bg_mask;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const uint64_t want = std::strtoull(raw.c_str(), &end, 16);
+    if (errno || end == raw.c_str() || *end) {
+        NXLOG_W("sched", "[sched] bg_cpus = %s is not auto, off or a hex mask: background threads left unrestricted", raw.c_str());
+        return 0;
+    }
+    return want & static_cast<uint64_t>(proc);
+#endif
+}
+
+bool sched_apply_background_affinity() {
+#ifdef _WIN32
+    return false;
+#else
+    record_background_placement();
+    const uint64_t mask = sched_background_mask();
+    if (!mask) return false;
+    if (!SetThreadAffinityMask(GetCurrentThread(), static_cast<KAFFINITY>(mask))) {
+        NXLOG_W("sched", "bg_cpus: affinity mask %llx could not be applied to a background thread", static_cast<unsigned long long>(mask));
+        return false;
+    }
+    return true;
+#endif
+}
+
+std::vector<HostThreadPlacement> sched_background_placements() {
+#ifdef _WIN32
+    return {};
+#else
+    std::lock_guard<std::mutex> lk(g_bg_place_mu);
+    return g_bg_placements;
+#endif
+}
+
+uint64_t sched_auto_render_mask(int* core_index) {
+    if (core_index) *core_index = -1;
+    const SchedPlacePlan plan = place_plan_runtime(false, true);
+    if (core_index) *core_index = plan.render_core;
+    return plan.render_mask;
 }
 
 // nn::os priorities run 0 (highest) .. 31 (lowest); HOS priority = nn::os + 28. Six bands under the model:

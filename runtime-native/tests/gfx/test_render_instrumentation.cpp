@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Bounded render instrumentation: the pure decisions the aggregate counters and the hitch-line
-// classification use (include/nxrt/render_stats.h). The counters themselves need a running GPU; these
-// tests keep the names, the wall/CPU/runqueue split and the guest-stall threshold from drifting.
+// Bounded render instrumentation: the pure decisions the aggregate counters, the replay report rate
+// and the hitch-line classification use (include/nxrt/render_stats.h). The counters themselves need
+// a running GPU; these tests keep the names, the wall/CPU/runqueue split, the report aggregation and
+// the guest-stall threshold from drifting.
 #include <cstdint>
 
 #include "nxrt/render_stats.h"
@@ -35,7 +36,7 @@ NXTEST(blocked_time_is_wall_minus_cpu_and_runqueue) {
 
 NXTEST(guest_stall_needs_an_idle_render_thread_and_a_guest_gap) {
     const uint64_t frame = 60 * 1000000ull;
-    CHECK(guest_stall_while_render_idle(54 * 1000000ull, 60 * 1000000ull, frame));   // signature 2 in the PA0 log
+    CHECK(guest_stall_while_render_idle(54 * 1000000ull, 60 * 1000000ull, frame));   // renderer idle for 54 ms with a 60 ms guest gap in a 60 ms frame
     CHECK(!guest_stall_while_render_idle(0, 60 * 1000000ull, frame));                 // renderer busy
     CHECK(!guest_stall_while_render_idle(54 * 1000000ull, 0, frame));                 // no guest gap
     CHECK(guest_stall_while_render_idle(frame / 2, frame / 2, frame));                // exactly half is enough
@@ -65,6 +66,22 @@ NXTEST(counter_delta_saturates_on_a_decrease) {
     CHECK_EQ(counter_delta(25, 10), 0ull);       // reset or wrap: no forged growth
     CHECK_EQ(counter_delta(0, 0), 0ull);
     CHECK_EQ(counter_delta(0, UINT64_MAX), UINT64_MAX);
+}
+
+NXTEST(counter_per_frame_uses_all_frames_and_handles_reset) {
+    nxrt::nvn::CounterPerFrame c;
+    CHECK_EQ(c.advance(100, 8), 0.0);              // the initial sample only sets the baseline
+    CHECK_EQ(c.advance(100 + 384, 48), 8.0);       // growth divided by all 48 frames
+    CHECK_EQ(c.advance(100 + 384 + 3, 1), 3.0);
+    CHECK_EQ(c.advance(100 + 384 + 3 + 10, 0), 0.0);   // no division by zero; the sample becomes the baseline
+    CHECK_EQ(c.advance(100 + 384 + 3 + 10 + 5, 5), 1.0);
+    // A lower sample is a reset or a 64-bit wrap: no forged growth, and the new sample is the baseline.
+    CHECK_EQ(c.advance(2, 4), 0.0);
+    CHECK_EQ(c.advance(10, 2), 4.0);
+    // reset() drops the baseline; the next sample starts a new interval.
+    c.reset();
+    CHECK_EQ(c.advance(50, 5), 0.0);
+    CHECK_EQ(c.advance(60, 5), 2.0);
 }
 
 NXTEST(preupload_byte_budget_keeps_the_first_texture_and_the_tail) {

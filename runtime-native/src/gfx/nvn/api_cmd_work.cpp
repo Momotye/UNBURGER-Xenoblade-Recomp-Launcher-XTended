@@ -9,7 +9,6 @@
 #include <atomic>
 #include <cstring>
 #include <cstdio>
-#include <mutex>
 
 #include "nvn_cmd.h"
 #include "nvn_gpu.h"
@@ -38,7 +37,7 @@ P zeroed() {
 }
 
 // Returns the buffer when it is recording (lock-free between BeginRecording/EndRecording per NVN spec, matching NS1 nvn_api_cmd.c).
-CommandBuffer* begin_record(NVNcommandBuffer* cmd, std::unique_lock<std::mutex>&) {
+CommandBuffer* begin_record(NVNcommandBuffer* cmd) {
     CommandBuffer* cb = host_of<CommandBuffer>(cmd);
     return (cb && cb->recording && cb->rec) ? cb : nullptr;
 }
@@ -71,8 +70,7 @@ void region_floats(const NVNdrawTextureRegion* r, float out[4]) {
 
 // ---- draws -----------------------------------------------------------------------------------------------------------------
 void nvnCommandBufferDrawArrays(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, int first, int count) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DrawArrays p = zeroed<P_DrawArrays>();
     p.mode = static_cast<uint32_t>(mode);
@@ -90,6 +88,7 @@ void nvnCommandBufferDrawArrays(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, in
 // (typewriter hunt; read by games/fefw/fefw_twprobe.cpp).
 std::atomic<uint64_t> g_dbg_textbox{0}, g_dbg_buffer{0};
 std::atomic<int> g_dbg_instances{0};
+std::atomic<bool> g_draw_bt_on{false};
 
 void draw_backtrace(int count, int instances) {
     static const bool on = nxrt::config_get_bool("nvn", "draw_bt", false);
@@ -128,9 +127,8 @@ void draw_backtrace(int count, int instances) {
 }
 
 void nvnCommandBufferDrawArraysInstanced(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, int first, int count, int baseInstance, int instanceCount) {
-    draw_backtrace(count, instanceCount);
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    if (g_draw_bt_on.load(std::memory_order_relaxed)) draw_backtrace(count, instanceCount);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DrawArrays p = zeroed<P_DrawArrays>();
     p.mode = static_cast<uint32_t>(mode);
@@ -143,8 +141,7 @@ void nvnCommandBufferDrawArraysInstanced(NVNcommandBuffer* cmd, NVNdrawPrimitive
 }
 
 void nvnCommandBufferDrawElements(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, NVNindexType type, int count, NVNbufferAddress indexBuffer) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DrawElements p = zeroed<P_DrawElements>();
     p.mode = static_cast<uint32_t>(mode);
@@ -159,8 +156,7 @@ void nvnCommandBufferDrawElements(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, 
 }
 
 void nvnCommandBufferDrawElementsBaseVertex(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, NVNindexType type, int count, NVNbufferAddress indexBuffer, int baseVertex) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DrawElements p = zeroed<P_DrawElements>();
     p.mode = static_cast<uint32_t>(mode);
@@ -175,9 +171,8 @@ void nvnCommandBufferDrawElementsBaseVertex(NVNcommandBuffer* cmd, NVNdrawPrimit
 }
 
 void nvnCommandBufferDrawElementsInstanced(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, NVNindexType type, int count, NVNbufferAddress indexBuffer, int baseVertex, int baseInstance, int instanceCount) {
-    draw_backtrace(count, instanceCount);
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    if (g_draw_bt_on.load(std::memory_order_relaxed)) draw_backtrace(count, instanceCount);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DrawElements p = zeroed<P_DrawElements>();
     p.mode = static_cast<uint32_t>(mode);
@@ -192,8 +187,7 @@ void nvnCommandBufferDrawElementsInstanced(NVNcommandBuffer* cmd, NVNdrawPrimiti
 }
 
 void nvnCommandBufferDrawArraysIndirect(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, NVNbufferAddress indirectBuffer) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DrawIndirect p = zeroed<P_DrawIndirect>();
     p.mode = static_cast<uint32_t>(mode);
@@ -209,8 +203,7 @@ void nvnCommandBufferDrawArraysIndirect(NVNcommandBuffer* cmd, NVNdrawPrimitive 
 }
 
 void nvnCommandBufferDrawElementsIndirect(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, NVNindexType type, NVNbufferAddress indexBuffer, NVNbufferAddress indirectBuffer) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DrawIndirect p = zeroed<P_DrawIndirect>();
     p.mode = static_cast<uint32_t>(mode);
@@ -226,8 +219,7 @@ void nvnCommandBufferDrawElementsIndirect(NVNcommandBuffer* cmd, NVNdrawPrimitiv
 }
 
 void nvnCommandBufferMultiDrawArraysIndirectCount(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, NVNbufferAddress indirectBuffer, NVNbufferAddress parameterBuffer, int maxDrawCount, ptrdiff_t stride) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DrawIndirect p = zeroed<P_DrawIndirect>();
     p.mode = static_cast<uint32_t>(mode);
@@ -243,8 +235,7 @@ void nvnCommandBufferMultiDrawArraysIndirectCount(NVNcommandBuffer* cmd, NVNdraw
 }
 
 void nvnCommandBufferMultiDrawElementsIndirectCount(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, NVNindexType type, NVNbufferAddress indexBuffer, NVNbufferAddress indirectBuffer, NVNbufferAddress parameterBuffer, int maxDrawCount, ptrdiff_t stride) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DrawIndirect p = zeroed<P_DrawIndirect>();
     p.mode = static_cast<uint32_t>(mode);
@@ -263,8 +254,7 @@ void nvnCommandBufferMultiDrawElementsIndirectCount(NVNcommandBuffer* cmd, NVNdr
 // DrawTransformFeedback(mode, control): draws what the feedback section that used this control buffer wrote (the replay turns it into
 // vkCmdDrawIndirectByteCountEXT over the section's byte counter).
 void nvnCommandBufferDrawTransformFeedback(NVNcommandBuffer* cmd, NVNdrawPrimitive mode, NVNbufferAddress control) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DrawXfb p = zeroed<P_DrawXfb>();
     p.mode = static_cast<uint32_t>(mode);
@@ -273,8 +263,7 @@ void nvnCommandBufferDrawTransformFeedback(NVNcommandBuffer* cmd, NVNdrawPrimiti
     cb->rec->draw_count++;
 }
 void record_xfb(NVNcommandBuffer* cmd, Op op, NVNbufferAddress control) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_Counter p = zeroed<P_Counter>();
     p.address = control;
@@ -289,8 +278,7 @@ void nvnCommandBufferResumeTransformFeedback(NVNcommandBuffer* cmd, NVNbufferAdd
 // kind: 0 float, 1 int, 2 uint (the colour words are the bit patterns of the four values).
 void record_clear_color(NVNcommandBuffer* cmd, int index, const void* color, int mask, uint32_t kind) {
     if (!color) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_ClearColor p = zeroed<P_ClearColor>();
     p.target = static_cast<uint32_t>(index);
@@ -311,8 +299,7 @@ void nvnCommandBufferClearColorui(NVNcommandBuffer* cmd, int index, const uint32
 }
 
 void nvnCommandBufferClearDepthStencil(NVNcommandBuffer* cmd, float depth, NVNboolean depthMask, int stencil, int stencilMask) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_ClearDepthStencil p = zeroed<P_ClearDepthStencil>();
     p.depth = depth;
@@ -326,8 +313,7 @@ void record_clear_texture(NVNcommandBuffer* cmd, const NVNtexture* tex, const NV
                           const void* color, int mask, uint32_t kind) {
     Texture* t = host_of<Texture>(tex);
     if (!t || !color) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_ClearTexture p = zeroed<P_ClearTexture>();
     p.tex = t;
@@ -351,8 +337,7 @@ void nvnCommandBufferClearTextureui(NVNcommandBuffer* cmd, const NVNtexture* tex
 }
 
 void nvnCommandBufferClearBuffer(NVNcommandBuffer* cmd, NVNbufferAddress address, size_t size, uint32_t value) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_ClearBuffer p = zeroed<P_ClearBuffer>();
     p.address = address;
@@ -363,8 +348,7 @@ void nvnCommandBufferClearBuffer(NVNcommandBuffer* cmd, NVNbufferAddress address
 
 // ---- copies ------------------------------------------------------------------------------------------------------------------
 void nvnCommandBufferCopyBufferToBuffer(NVNcommandBuffer* cmd, NVNbufferAddress src, NVNbufferAddress dst, size_t size, int flags) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_CopyBufferToBuffer p = zeroed<P_CopyBufferToBuffer>();
     p.src = src;
@@ -377,8 +361,7 @@ void nvnCommandBufferCopyBufferToBuffer(NVNcommandBuffer* cmd, NVNbufferAddress 
 void nvnCommandBufferCopyBufferToTexture(NVNcommandBuffer* cmd, NVNbufferAddress src, const NVNtexture* tex, const NVNtextureView* view, const NVNcopyRegion* region, int flags) {
     Texture* t = host_of<Texture>(tex);
     if (!t) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     // A copy whose source is a buffer the film was read into: this is how the movie library puts a frame into a texture (no
     // CPU upload ever happens). Logged so a frozen film says whether the copy stops (2026-11-21).
@@ -403,8 +386,7 @@ void nvnCommandBufferCopyBufferToTexture(NVNcommandBuffer* cmd, NVNbufferAddress
 void nvnCommandBufferCopyTextureToBuffer(NVNcommandBuffer* cmd, const NVNtexture* tex, const NVNtextureView* view, const NVNcopyRegion* region, NVNbufferAddress dst, int flags) {
     Texture* t = host_of<Texture>(tex);
     if (!t) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_CopyBufTex p = zeroed<P_CopyBufTex>();
     p.address = dst;
@@ -423,8 +405,7 @@ void nvnCommandBufferCopyTextureToTexture(NVNcommandBuffer* cmd, const NVNtextur
     Texture* s = host_of<Texture>(src);
     Texture* d = host_of<Texture>(dst);
     if (!s || !d) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_CopyTexTex p = zeroed<P_CopyTexTex>();
     p.src = s;
@@ -445,8 +426,7 @@ void record_downsample(NVNcommandBuffer* cmd, const NVNtexture* src, const NVNte
     Texture* s = host_of<Texture>(src);
     Texture* d = host_of<Texture>(dst);
     if (!s || !d) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_Downsample p = zeroed<P_Downsample>();
     p.src = s;
@@ -483,8 +463,7 @@ void nvnCommandBufferUpdateUniformBuffer(NVNcommandBuffer* cmd, NVNbufferAddress
         NXLOG_W("nvn", "UpdateUniformBuffer of %llu bytes clamped to %u", static_cast<unsigned long long>(size), kMaxUniformUpdate);
         n = kMaxUniformUpdate;
     }
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_UpdateUniformBuffer p = zeroed<P_UpdateUniformBuffer>();
     p.address = address;
@@ -496,8 +475,7 @@ void nvnCommandBufferUpdateUniformBuffer(NVNcommandBuffer* cmd, NVNbufferAddress
 
 // ---- counters and values -------------------------------------------------------------------------------------------------------
 void nvnCommandBufferReportCounter(NVNcommandBuffer* cmd, NVNcounterType type, NVNbufferAddress address) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_Counter p = zeroed<P_Counter>();
     p.type = static_cast<uint32_t>(type);
@@ -506,8 +484,7 @@ void nvnCommandBufferReportCounter(NVNcommandBuffer* cmd, NVNcounterType type, N
 }
 
 void nvnCommandBufferResetCounter(NVNcommandBuffer* cmd, NVNcounterType type) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_Counter p = zeroed<P_Counter>();
     p.type = static_cast<uint32_t>(type);
@@ -516,8 +493,7 @@ void nvnCommandBufferResetCounter(NVNcommandBuffer* cmd, NVNcounterType type) {
 }
 
 void nvnCommandBufferReportValue(NVNcommandBuffer* cmd, uint32_t value, NVNbufferAddress address) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_ReportValue p = zeroed<P_ReportValue>();
     p.value = value;
@@ -527,8 +503,7 @@ void nvnCommandBufferReportValue(NVNcommandBuffer* cmd, uint32_t value, NVNbuffe
 
 // ---- barriers, fences, events --------------------------------------------------------------------------------------------------
 void nvnCommandBufferBarrier(NVNcommandBuffer* cmd, int bits) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_Barrier p = zeroed<P_Barrier>();
     p.bits = static_cast<uint32_t>(bits);
@@ -538,8 +513,7 @@ void nvnCommandBufferBarrier(NVNcommandBuffer* cmd, int bits) {
 void nvnCommandBufferFenceSync(NVNcommandBuffer* cmd, NVNsync* sync, NVNsyncCondition condition, int flags) {
     Sync* s = host_of<Sync>(sync);
     if (!s) return;   // the game has not initialised this sync object
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_Sync p = zeroed<P_Sync>();
     p.sync = s;
@@ -553,8 +527,7 @@ void nvnCommandBufferFenceSync(NVNcommandBuffer* cmd, NVNsync* sync, NVNsyncCond
 void nvnCommandBufferWaitSync(NVNcommandBuffer* cmd, const NVNsync* sync) {
     Sync* s = host_of<Sync>(sync);
     if (!s) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_Sync p = zeroed<P_Sync>();
     p.sync = s;
@@ -565,8 +538,7 @@ void nvnCommandBufferWaitSync(NVNcommandBuffer* cmd, const NVNsync* sync) {
 void nvnCommandBufferSignalEvent(NVNcommandBuffer* cmd, const NVNevent* event, NVNeventSignalMode mode, NVNeventSignalLocation location, int index, uint32_t value) {
     Event* e = host_of<Event>(event);
     if (!e) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_Event p = zeroed<P_Event>();
     p.event = e;
@@ -581,8 +553,7 @@ void nvnCommandBufferSignalEvent(NVNcommandBuffer* cmd, const NVNevent* event, N
 void nvnCommandBufferWaitEvent(NVNcommandBuffer* cmd, const NVNevent* event, NVNeventWaitMode waitMode, uint32_t value) {
     Event* e = host_of<Event>(event);
     if (!e) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_Event p = zeroed<P_Event>();
     p.event = e;
@@ -594,8 +565,7 @@ void nvnCommandBufferWaitEvent(NVNcommandBuffer* cmd, const NVNevent* event, NVN
 
 // ---- compute, DrawTexture, discards ---------------------------------------------------------------------------------------------
 void nvnCommandBufferDispatchCompute(NVNcommandBuffer* cmd, int x, int y, int z) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_Dispatch p = zeroed<P_Dispatch>();
     p.x = static_cast<uint32_t>(x);
@@ -605,8 +575,7 @@ void nvnCommandBufferDispatchCompute(NVNcommandBuffer* cmd, int x, int y, int z)
 }
 
 void nvnCommandBufferDispatchComputeIndirect(NVNcommandBuffer* cmd, NVNbufferAddress address) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DispatchIndirect p = zeroed<P_DispatchIndirect>();
     p.address = address;
@@ -614,8 +583,7 @@ void nvnCommandBufferDispatchComputeIndirect(NVNcommandBuffer* cmd, NVNbufferAdd
 }
 
 void nvnCommandBufferDrawTexture(NVNcommandBuffer* cmd, NVNtextureHandle handle, const NVNdrawTextureRegion* dst, const NVNdrawTextureRegion* src) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DrawTexture p = zeroed<P_DrawTexture>();
     p.handle = handle;
@@ -626,8 +594,7 @@ void nvnCommandBufferDrawTexture(NVNcommandBuffer* cmd, NVNtextureHandle handle,
 }
 
 void nvnCommandBufferDiscardColor(NVNcommandBuffer* cmd, int index) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_U32 p = zeroed<P_U32>();
     p.v = static_cast<uint32_t>(index);
@@ -635,15 +602,13 @@ void nvnCommandBufferDiscardColor(NVNcommandBuffer* cmd, int index) {
 }
 
 void nvnCommandBufferDiscardDepthStencil(NVNcommandBuffer* cmd) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     cb->rec->emit_empty(Op::DiscardDepthStencil);
 }
 
 void nvnCommandBufferResolveDepthBuffer(NVNcommandBuffer* cmd) {
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     cb->rec->emit_empty(Op::ResolveDepth);
 }
@@ -653,8 +618,7 @@ void nvnCommandBufferResolveDepthBuffer(NVNcommandBuffer* cmd) {
 // variants are the NVN2 per-engine forms; the engine makes no difference to a label.
 void push_debug_group(NVNcommandBuffer* cmd, uint32_t id, const char* name) {
     if (!name || !gpu::debug_labels()) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DebugGroup p = zeroed<P_DebugGroup>();
     p.id = id;
@@ -666,8 +630,7 @@ void push_debug_group(NVNcommandBuffer* cmd, uint32_t id, const char* name) {
 }
 void pop_debug_group(NVNcommandBuffer* cmd, uint32_t id) {
     if (!gpu::debug_labels()) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_DebugGroup p = zeroed<P_DebugGroup>();
     p.id = id;
@@ -702,8 +665,7 @@ void nvnCommandBufferOverrideSubtileSize(NVNcommandBuffer*, int, int) {}
 // slot 0 at offset 0 with both (main 0xB5EAA8 graphics, 0xB5EAD8 compute): a 3x3 colour matrix, luma weights and brightness terms.
 void push_constants(bool compute, NVNcommandBuffer* cmd, int slot, int offset, int size, const void* data, uint64_t address) {
     if (size < 4 || (!data && !address)) return;
-    std::unique_lock<std::mutex> lk;
-    CommandBuffer* cb = begin_record(cmd, lk);
+    CommandBuffer* cb = begin_record(cmd);
     if (!cb) return;
     P_PushConstants p = zeroed<P_PushConstants>();
     p.compute = compute ? 1u : 0u;
@@ -725,6 +687,7 @@ void nvnCommandBufferSetZCullZF32CompressionEnable(NVNcommandBuffer*, NVNboolean
 }  // namespace
 
 void register_api_cmd_work() {
+    g_draw_bt_on.store(nxrt::config_get_bool("nvn", "draw_bt", false), std::memory_order_relaxed);
     NVN_REG(nvnCommandBufferDrawArrays);
     NVN_REG(nvnCommandBufferDrawArraysInstanced);
     NVN_REG(nvnCommandBufferDrawElements);

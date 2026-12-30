@@ -14,7 +14,9 @@ use launcher_core::backend::{
     select_backend, BackendId, CapabilityReport, ExecutionBackend, LaunchPlan, LaunchRequest,
     LaunchTarget,
 };
-use launcher_core::config::writer::{read_settings, SettingEdit, SettingsPaths, SettingsSnapshot};
+use launcher_core::config::writer::{
+    read_settings, SettingEdit, SettingsPaths, SettingsSnapshot, CONTROLS_PATH_UNSUPPORTED,
+};
 use launcher_core::config::{model as setting_model, parse_ini, IniEntry};
 use launcher_core::diagnostics::{
     collect_diagnostics, read_log_tail_since, DiagnosticReport, DiagnosticRequest,
@@ -263,6 +265,18 @@ pub fn play_card_order(advanced_open: bool) -> Vec<PlayCard> {
     cards.push(PlayCard::PlanNote);
     cards.push(PlayCard::Files);
     cards
+}
+
+/// Play-page guidance for a Linux native installation that already has its executable. Play uses
+/// the installed executable; after a launcher update, Setup rebuilds it.
+pub fn linux_native_play_guidance(
+    host_is_linux: bool,
+    backend: BackendId,
+    executable_present: bool,
+) -> Option<&'static str> {
+    (host_is_linux && backend == BackendId::NativeLinux && executable_present).then_some(
+        "Play uses the installed executable. After updating the launcher, select Start / resume in Setup to rebuild it if needed.",
+    )
 }
 
 /// One required (or informational) installation fact behind the single Play decision.
@@ -1501,6 +1515,31 @@ impl From<LaunchPlan> for PlanPreview {
 /// `.nup` importer and the shell cannot disagree about a title id or a supported Build ID.
 pub use launcher_core::game::GameKind;
 
+/// Display lines for the advanced Launch request card. Xenoblade 3's effective frame limit is
+/// F1's Display Frame limit in `controls.ini`; the legacy `[xc2] fps` request is shown separately
+/// and is not presented as the effective Xenoblade 3 cap.
+pub fn launch_request_lines(game: GameKind, request: &LaunchRequest) -> Vec<String> {
+    let fps = request
+        .fps
+        .map(|fps| fps.to_string())
+        .unwrap_or_else(|| "60/60 default".into());
+    let mut lines = Vec::new();
+    if game == GameKind::Xc3 {
+        lines.push("Frame limit: F1 Display → Frame limit in controls.ini".into());
+        lines.push(format!(
+            "Legacy [xc2] fps request (not used for the Xenoblade 3 frame limit): {fps}"
+        ));
+    } else {
+        lines.push(format!("FPS request: {fps}"));
+    }
+    lines.push(format!(
+        "Language request: {}",
+        request.language.as_deref().unwrap_or("not set")
+    ));
+    lines.push(format!("launch.env entries: {}", request.launch_env.len()));
+    lines
+}
+
 /// One row of the always-visible game library. Every known title is selectable; the state only
 /// says whether a separate installation is already remembered for that game.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2149,9 +2188,14 @@ pub fn native_link_view(
 pub struct ExistingInstallView {
     /// True when the root looks like it already holds a payload or an executable.
     pub available: bool,
+    /// True when the import rules accept the existing files. For native Linux the runtime link is
+    /// checked when Setup runs, not by this preview.
     pub importable_without_rebuild: bool,
     pub next_step: &'static str,
     pub needs_migration: bool,
+    /// True for a native Linux preview: installed files are read, but the runtime link is checked
+    /// only when Setup runs.
+    pub native_runtime_unchecked: bool,
     /// Pipeline steps whose artifacts and manifest evidence were observed. Accepting the import
     /// lets the orchestrator reuse exactly these steps; it never fabricates a skip.
     pub verified_steps: Vec<&'static str>,
@@ -2165,12 +2209,51 @@ impl ExistingInstallView {
             importable_without_rebuild: false,
             next_step: "ingest",
             needs_migration: false,
+            native_runtime_unchecked: false,
             verified_steps: Vec::new(),
             lines: vec![
                 "no existing game executable or payload was found; a normal Setup run is required"
                     .into(),
             ],
         }
+    }
+}
+
+/// Heading for the Setup existing-install card. The native preview states that Setup will check
+/// whether the installed runtime needs rebuilding.
+pub fn existing_install_heading(view: &ExistingInstallView) -> String {
+    if view.native_runtime_unchecked {
+        if view.available {
+            "Existing installation found. Setup will check whether the installed runtime needs rebuilding.".into()
+        } else {
+            "No existing installation was found under the selected root.".into()
+        }
+    } else if view.importable_without_rebuild {
+        "An existing install can be imported without recompiling; Start resumes at the missing step."
+            .into()
+    } else if view.available {
+        "An existing install was found, but it does not satisfy the no-recompile import rules."
+            .into()
+    } else {
+        "No existing install was found under the selected root.".into()
+    }
+}
+
+/// Next-step label in the Setup existing-install offer. A native preview with `done` recorded
+/// still has to check the runtime link, so it does not display `done`.
+pub fn existing_install_next_step_label(view: &ExistingInstallView) -> String {
+    if view.native_runtime_unchecked {
+        native_next_step_label(view.next_step).into()
+    } else {
+        view.next_step.into()
+    }
+}
+
+fn native_next_step_label(next_step: &'static str) -> &'static str {
+    if next_step == "done" {
+        "runtime check"
+    } else {
+        next_step
     }
 }
 
@@ -2190,33 +2273,37 @@ pub fn existing_install_view(
     if !available {
         return ExistingInstallView::absent();
     }
+    let native_runtime_unchecked = build_target == BuildTarget::LinuxGnu;
     let plan = plan_import(&existing, translation);
     let mut lines = Vec::new();
-    lines.push(match &existing.abi {
-        AbiCheck::Compatible => {
-            "the existing executable imports xc2_rt.dll (ABI-compatible)".into()
+    if native_runtime_unchecked {
+        if let ManifestState::Invalid(error) = &existing.manifest_state {
+            lines.push(format!("install-manifest.json is invalid: {error}"));
         }
-        AbiCheck::MissingImport(reason) => format!("ABI check failed: {reason}"),
-        AbiCheck::NotPe(reason) => format!("the existing executable is not a PE image: {reason}"),
-        AbiCheck::Unreadable(reason) => format!("the existing executable is unusable: {reason}"),
-    });
-    lines.push(match &existing.manifest_state {
-        ManifestState::LiftAndLink => "install-manifest.json records both lift and link".into(),
-        ManifestState::LiftOnly => "install-manifest.json records lift but no link".into(),
-        ManifestState::Empty => "install-manifest.json has no lift/link entry".into(),
-        ManifestState::Absent => "build/install-manifest.json is absent".into(),
-        ManifestState::Invalid(error) => format!("install-manifest.json is invalid: {error}"),
-    });
-    if let MigrationNeed::Needed { folders } = &existing.migration {
-        lines.push(format!(
-            "flat package payload must move into app/: {}",
-            folders.join(", ")
-        ));
+        push_migration_lines(&mut lines, &existing.migration);
+    } else {
+        lines.push(match &existing.abi {
+            AbiCheck::Compatible => {
+                "the existing executable imports xc2_rt.dll (ABI-compatible)".into()
+            }
+            AbiCheck::MissingImport(reason) => format!("ABI check failed: {reason}"),
+            AbiCheck::NotPe(reason) => {
+                format!("the existing executable is not a PE image: {reason}")
+            }
+            AbiCheck::Unreadable(reason) => {
+                format!("the existing executable is unusable: {reason}")
+            }
+        });
+        lines.push(match &existing.manifest_state {
+            ManifestState::LiftAndLink => "install-manifest.json records both lift and link".into(),
+            ManifestState::LiftOnly => "install-manifest.json records lift but no link".into(),
+            ManifestState::Empty => "install-manifest.json has no lift/link entry".into(),
+            ManifestState::Absent => "build/install-manifest.json is absent".into(),
+            ManifestState::Invalid(error) => format!("install-manifest.json is invalid: {error}"),
+        });
+        push_migration_lines(&mut lines, &existing.migration);
+        lines.extend(plan.notes.iter().cloned());
     }
-    if existing.migration == MigrationNeed::Interrupted {
-        lines.push("the previous app/ migration was interrupted (.migrating marker)".into());
-    }
-    lines.extend(plan.notes.iter().cloned());
     // The import offer is target-aware. A Windows boot executable is not a completed native
     // link, so a Proton install switching to Native still has to run the native link; only the
     // shared stages (dump, translation, lift, shaders) are reusable.
@@ -2257,11 +2344,17 @@ pub fn existing_install_view(
     } else {
         existing.next_step
     };
-    lines.push(format!(
-        "next step if you accept: {} · recompile required: {}",
-        next_step,
-        plan.requires_recompile || (build_target == BuildTarget::LinuxGnu && !no_rebuild)
-    ));
+    if native_runtime_unchecked {
+        lines.push(format!(
+            "next step if you accept: {}",
+            native_next_step_label(next_step)
+        ));
+    } else {
+        lines.push(format!(
+            "next step if you accept: {} · recompile required: {}",
+            next_step, plan.requires_recompile
+        ));
+    }
     let request = SetupRequest {
         python: PathBuf::new(),
         payload_root: install_root.to_path_buf(),
@@ -2286,7 +2379,7 @@ pub fn existing_install_view(
     .into_iter()
     .filter(|step| *step != "doctor")
     .collect::<Vec<_>>();
-    if !verified_steps.is_empty() {
+    if !verified_steps.is_empty() && !native_runtime_unchecked {
         lines.push(format!(
             "verified reusable steps: {}",
             verified_steps.join(", ")
@@ -2300,8 +2393,21 @@ pub fn existing_install_view(
             existing.migration,
             MigrationNeed::Needed { .. } | MigrationNeed::Interrupted
         ),
+        native_runtime_unchecked,
         verified_steps,
         lines,
+    }
+}
+
+fn push_migration_lines(lines: &mut Vec<String>, migration: &MigrationNeed) {
+    if let MigrationNeed::Needed { folders } = migration {
+        lines.push(format!(
+            "flat package payload must move into app/: {}",
+            folders.join(", ")
+        ));
+    }
+    if matches!(migration, MigrationNeed::Interrupted) {
+        lines.push("the previous app/ migration was interrupted (.migrating marker)".into());
     }
 }
 
@@ -2892,14 +2998,86 @@ impl SettingsPage {
     }
 }
 
+/// Shown on the Xenoblade 3 controls switches while controls.ini has not been created yet.
+pub const XB3_CONTROLS_MISSING: &str =
+    "controls.ini does not exist yet. Use F1 > Display for these options, or start the game once to create it.";
+
+/// Whether a setting id is one of the two Xenoblade 3 display switches stored in controls.ini.
+pub fn is_xb3_controls_setting(id: &str) -> bool {
+    setting_model::XB3_CONTROLS_SETTING_IDS.contains(&id)
+}
+
+/// Why the two Xenoblade 3 controls.ini switches cannot be edited right now, if they cannot.
+///
+/// The launcher writes only the install-root controls.ini. A non-standard effective selection
+/// (from `launch.env`, the inherited process environment, the on-disk `[play] controls` value or
+/// the pending draft) disables these switches before any missing-file message, so the launcher
+/// never follows a custom path or writes a key into a different file than the game reads.
+pub fn xb3_controls_switch_reason(
+    settings: &SettingsPage,
+    launch_env: &BTreeMap<String, String>,
+    process_controls: Option<&str>,
+) -> Option<&'static str> {
+    let on_disk = settings.snapshot.value("settings.controls");
+    let pending = settings.draft("settings.controls");
+    let launch_env_controls = launch_env
+        .get(setting_model::PLAY_CONTROLS_ENV)
+        .map(String::as_str);
+    if !setting_model::play_controls_path_is_standard(
+        on_disk,
+        Some(pending),
+        launch_env_controls,
+        process_controls,
+    ) {
+        return Some(CONTROLS_PATH_UNSUPPORTED);
+    }
+    if !settings.controls_enabled() {
+        return Some(XB3_CONTROLS_MISSING);
+    }
+    None
+}
+
+/// Reject a save of new Xenoblade 3 Graphics settings that crosses a title or controls-file
+/// boundary. Pure: it reads only the cached settings snapshot, drafts and `launch.env` map,
+/// never the filesystem.
+pub fn xb3_graphics_save_rejection(
+    game: GameKind,
+    settings: &SettingsPage,
+    launch_env: &BTreeMap<String, String>,
+    process_controls: Option<&str>,
+    edits: &[SettingEdit],
+) -> Option<String> {
+    let edits_xb3 = edits
+        .iter()
+        .any(|edit| setting_model::XB3_GRAPHICS_SETTING_IDS.contains(&edit.id.as_str()));
+    if !edits_xb3 {
+        return None;
+    }
+    if game != GameKind::Xc3 {
+        return Some(
+            "The Xenoblade 3 graphics options can be saved only while the Xenoblade 3 profile is selected."
+                .into(),
+        );
+    }
+    let edits_controls = edits.iter().any(|edit| is_xb3_controls_setting(&edit.id));
+    if edits_controls {
+        if let Some(reason) = xb3_controls_switch_reason(settings, launch_env, process_controls) {
+            return Some(reason.into());
+        }
+    }
+    None
+}
+
 /// One editable definition plus its current draft, for the view layer.
 pub fn setting_def(id: &str) -> Option<&'static setting_model::SettingDef> {
     setting_model::find(id)
 }
 
-/// The settings rows shown on the Graphics page, in display order.
-pub fn graphics_setting_ids() -> &'static [&'static str] {
-    &[
+/// The settings rows shown on the Graphics page for one title, in display order. Rows are omitted
+/// when the page does not offer them for that title; a remaining row may still be inert for a
+/// title whose runtime ignores it.
+pub fn graphics_setting_ids(game: GameKind) -> Vec<&'static str> {
+    let mut ids = vec![
         "settings.resolution",
         "settings.operation_mode",
         "settings.upscaler",
@@ -2914,7 +3092,32 @@ pub fn graphics_setting_ids() -> &'static [&'static str] {
         "settings.fps",
         "settings.vsync_cap",
         "settings.ultrawide",
-    ]
+    ];
+    if game == GameKind::Xc3 {
+        // XC3 pins its own scene size, `[xc2] ultrawide` is Xenoblade 2's, and its frame limit and
+        // VSync cap come from F1 Display (`controls.ini`), not the launcher's `[xc2] fps` or
+        // `[latency] vsync_cap` rows. Its scene-scaling and shader-fix switches are exposed only
+        // on this title's Graphics page.
+        ids.retain(|id| {
+            ![
+                "settings.lock_render_size",
+                "settings.ultrawide",
+                "settings.fps",
+                "settings.vsync_cap",
+            ]
+            .contains(id)
+        });
+        ids.extend([
+            "settings.render_above_1080p",
+            "settings.pin_scene_quality",
+            "settings.xb3_ao_grid_fix",
+            "settings.xb3_shadow_edge_fix",
+        ]);
+    } else if game != GameKind::Xc2 {
+        // `[upscale] lock_render_size` and `[xc2] ultrawide` are read by Xenoblade 2 only.
+        ids.retain(|id| !["settings.lock_render_size", "settings.ultrawide"].contains(id));
+    }
+    ids
 }
 
 /// The persisted value for a select option's display label. The labels come from

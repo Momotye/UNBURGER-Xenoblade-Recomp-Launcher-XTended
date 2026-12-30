@@ -788,6 +788,9 @@ bool wc::thread_signaled_locked(void* hthread) {
 static void mark_thread_exited(ThreadObj* t, DWORD code) {
     if (!t) return;
     {
+        // Wait for a SetThreadPriority or affinity call in progress before letting the thread leave,
+        // so those calls never signal an exited or recycled thread.
+        std::lock_guard<std::mutex> sk(t->sched_mtx);
         std::lock_guard<std::mutex> lk(ws().m);
         t->exited.store(true, std::memory_order_release);
         t->exit_code = code;
@@ -986,37 +989,32 @@ VOID ExitThread(DWORD code) {
 }
 
 // Windows priorities to Linux: SCHED_OTHER only accepts static priority 0, so levels become per-thread nice values
-// on the Windows scale (HIGHEST +2 -> nice -6, LOWEST -7 -> nice +7). TIME_CRITICAL first tries SCHED_FIFO 1 and
-// falls back to deep nice when the kernel refuses without CAP_SYS_NICE. The requested level is recorded even when
-// the kernel call fails, so GetThreadPriority reflects what the caller asked for (Wine does the same) and the
-// failure only surfaces in actual scheduling.
-static int win_to_nice(int win) {
-    if (win >= THREAD_PRIORITY_TIME_CRITICAL) return -14;
-    if (win >= THREAD_PRIORITY_HIGHEST)       return -6;
-    if (win >= THREAD_PRIORITY_ABOVE_NORMAL)  return -2;
-    if (win >= THREAD_PRIORITY_NORMAL)        return 0;
-    if (win >= THREAD_PRIORITY_BELOW_NORMAL)  return 2;    // also THREAD_PRIORITY_ERROR_RETURN (-1)
-    if (win >= THREAD_PRIORITY_LOWEST)        return 5;
-    return 15;                                             // IDLE (-15) and below
+// on the Windows scale (HIGHEST +2 -> nice -6, LOWEST -2 -> nice +5). TIME_CRITICAL first tries SCHED_FIFO 1 and
+// falls back to deep nice when the kernel refuses without CAP_SYS_NICE. A later non-time-critical request restores
+// the scheduling policy that was in effect before the promotion; an exited thread is never signalled. The requested
+// level is recorded even when the kernel call fails, so GetThreadPriority reflects what the caller asked for (Wine
+// does the same) and the failure only surfaces in actual scheduling.
+namespace {
+int linux_sched_get(void*, pthread_t pt, int* policy, sched_param* sp) {
+    return pthread_getschedparam(pt, policy, sp);
 }
+int linux_sched_set(void*, pthread_t pt, int policy, const sched_param* sp) {
+    return pthread_setschedparam(pt, policy, sp);
+}
+int linux_sched_nice(void*, uint32_t tid, int nicev) {
+    errno = 0;
+    return setpriority(PRIO_PROCESS, (id_t)tid, nicev);   // best-effort: lowering nice needs CAP_SYS_NICE
+}
+const SchedOps kLinuxSchedOps{nullptr, linux_sched_get, linux_sched_set, linux_sched_nice};
+}  // namespace
 
 BOOL SetThreadPriority(HANDLE h, int prio) {
     ThreadObj* t = resolve_thread(h);
     if (!t) { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
-    bool applied = false;
-    if (prio >= THREAD_PRIORITY_TIME_CRITICAL) {
-        struct sched_param sp {};
-        sp.sched_priority = 1;
-        applied = pthread_setschedparam(t->pt, SCHED_FIFO, &sp) == 0;   // needs CAP_SYS_NICE; failure is fine
-    }
-    if (!applied) {
-        const int nicev = win_to_nice(prio);
-        errno = 0;
-        setpriority(PRIO_PROCESS, (id_t)t->tid, nicev);   // best-effort: lowering nice needs CAP_SYS_NICE
-        applied = true;   // the level is still recorded either way
-    }
+    std::lock_guard<std::mutex> lk(t->sched_mtx);
+    sched_apply_priority(t->sched_state, kLinuxSchedOps, t->pt, t->tid, t->exited.load(std::memory_order_acquire), prio);
     t->win_priority = prio;
-    return applied ? TRUE : FALSE;
+    return TRUE;
 }
 
 // GetThreadPriority: the shim keeps the requested Windows level on the ThreadObj and reports it back
@@ -1024,6 +1022,7 @@ BOOL SetThreadPriority(HANDLE h, int prio) {
 int GetThreadPriority(HANDLE h) {
     ThreadObj* t = resolve_thread(h);
     if (!t) { set_errno_win(ERROR_INVALID_HANDLE); return THREAD_PRIORITY_ERROR_RETURN; }
+    std::lock_guard<std::mutex> lk(t->sched_mtx);
     return t->win_priority;
 }
 
@@ -1060,6 +1059,31 @@ struct ProcessObj;
 // The pseudo-process handle (GetCurrentProcess) is the only process handle the shim models; OpenProcess hands it out
 // for this pid as well. Nothing dereferences it - every user checks is_process_handle first.
 bool is_process_handle(HANDLE h) { return h == GetCurrentProcess(); }
+
+// Process affinity as returned by GetProcessAffinityMask: the CPU set captured at program load. Linux stores
+// affinity per thread, so sched_getaffinity(0) from a worker thread reports that thread's inherited mask. The
+// initializer runs during static initialization before main and before any runtime thread pinning; it calls only
+// sched_getaffinity and reads no other static state. SetThreadAffinityMask changes only the target thread, and
+// SetProcessAffinityMask replaces this mask for this process.
+KAFFINITY read_current_affinity() {
+    cpu_set_t set {};
+    if (sched_getaffinity(0, sizeof set, &set) != 0) return 0;
+    KAFFINITY m = 0;
+    for (int c = 0; c < CPU_SETSIZE && c < 64; ++c)
+        if (CPU_ISSET(c, &set)) m |= (KAFFINITY)1 << c;
+    return m;
+}
+
+std::atomic<KAFFINITY> g_process_affinity{read_current_affinity()};
+
+KAFFINITY process_affinity_mask() {
+    KAFFINITY m = g_process_affinity.load(std::memory_order_relaxed);
+    if (m) return m;
+    // The startup query failed: read the current thread once and keep a nonzero result.
+    m = read_current_affinity();
+    if (m) g_process_affinity.store(m, std::memory_order_relaxed);
+    return m;
+}
 
 std::atomic<DWORD> g_priority_class { NORMAL_PRIORITY_CLASS };
 
@@ -1242,6 +1266,8 @@ BOOL SetProcessAffinityUpdate(HANDLE proc, BOOL) {
 KAFFINITY SetThreadAffinityMask(HANDLE h, KAFFINITY mask) {
     ThreadObj* t = resolve_thread(h);
     if (!t) { set_errno_win(ERROR_INVALID_HANDLE); return 0; }
+    std::lock_guard<std::mutex> lk(t->sched_mtx);
+    if (t->exited.load(std::memory_order_acquire)) { set_errno_win(ERROR_INVALID_HANDLE); return 0; }
     cpu_set_t prev {};
     if (pthread_getaffinity_np(t->pt, sizeof prev, &prev) != 0) { set_errno_win(ERROR_INVALID_PARAMETER); return 0; }
     KAFFINITY prev_mask = 0;
@@ -1257,11 +1283,8 @@ KAFFINITY SetThreadAffinityMask(HANDLE h, KAFFINITY mask) {
 
 BOOL GetProcessAffinityMask(HANDLE proc, KAFFINITY* proc_mask, KAFFINITY* system_mask) {
     if (!is_process_handle(proc) || !proc_mask || !system_mask) { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
-    cpu_set_t set {};
-    if (sched_getaffinity(0, sizeof set, &set) != 0) { set_errno_win(ERROR_INVALID_PARAMETER); return FALSE; }
-    KAFFINITY m = 0;
-    for (int c = 0; c < CPU_SETSIZE && c < 64; ++c)
-        if (CPU_ISSET(c, &set)) m |= (KAFFINITY)1 << c;
+    const KAFFINITY m = process_affinity_mask();
+    if (!m) { set_errno_win(ERROR_INVALID_PARAMETER); return FALSE; }
     *proc_mask = m;
     *system_mask = m;   // no separate system-wide mask is modelled
     return TRUE;
@@ -1733,10 +1756,13 @@ BOOL SetProcessAffinityMask(HANDLE proc, KAFFINITY mask) {
     for (int c = 0; c < CPU_SETSIZE && c < 64; ++c)
         if (mask & ((KAFFINITY)1 << c)) CPU_SET(c, &set);
     pid_t pid = 0;   // 0 = this process
-    if (is_process_handle(proc)) pid = 0;
-    else if (ProcessObj* p = Untag<ProcessObj>(proc, kHdProcess)) pid = p->pid;
+    const bool self_pseudo = is_process_handle(proc);
+    ProcessObj* p = nullptr;
+    if (self_pseudo) pid = 0;
+    else if ((p = Untag<ProcessObj>(proc, kHdProcess)) != nullptr) pid = p->pid;
     else { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
     if (sched_setaffinity(pid, sizeof set, &set) != 0) { set_errno_win(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (self_pseudo || (p && p->self)) g_process_affinity.store(mask, std::memory_order_relaxed);
     return TRUE;
 }
 

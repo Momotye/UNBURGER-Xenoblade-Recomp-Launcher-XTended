@@ -39,6 +39,7 @@ VkDevice vkdev();
 struct Counters {
     std::atomic<uint64_t> submits{0}, lists_replayed{0}, draws{0}, draws_skipped{0}, dispatches{0}, clears{0}, copies{0}, presents{0};
     std::atomic<uint64_t> passes{0}, pass_breaks{0}, pipelines_created{0}, pipeline_cache_hits{0}, descriptor_sets{0};
+    std::atomic<uint64_t> descriptor_sets_reused{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
 };
@@ -78,6 +79,7 @@ struct Frame {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     uint64_t serial = 0;          // the timeline value this submission signals when the GPU has run it
     void* slot = nullptr;         // nvn_gpu.cpp: the submission slot (command pool, descriptor pools, upload memory)
+    bool recording_failed = false;   // a prologue command buffer could not be opened; the submission is dropped safely
     // Host-visible memory valid until the submission has completed: small per-draw data (support buffer, driver constants,
     // inline uniform data). align is a power of two.
     UploadAlloc upload(VkDeviceSize size, VkDeviceSize align);
@@ -93,16 +95,24 @@ struct Frame {
     VkCommandBuffer prologue();
     // A descriptor set of this submission's pool (freed when the slot is reused). Null on failure.
     VkDescriptorSet alloc_set(VkDescriptorSetLayout layout);
+    // A descriptor set for a program layout that this slot keeps for reuse across submissions. The caller must
+    // overwrite every binding before use. Falls back to alloc_set when the slot's retained budget is reached or a
+    // retained allocation fails. Null on failure.
+    VkDescriptorSet alloc_program_set(VkDescriptorSetLayout layout);
 };
 
 // [nvn] split_draws = N: at a pass boundary the replay hands the commands recorded so far to the GPU and goes on in a new command buffer
 // (nvn_replay.cpp end_pass), so the GPU starts on the frame's early passes while the replay still records the rest. The last part signals the
-// submission's serial. False: nothing was handed over (splitting off, or the queue refused).
+// submission's serial. False when splitting is unavailable or the device is lost; a command-buffer or queue failure throws
+// std::runtime_error so the submission is discarded and its serial is recovered.
 bool split_flush(Frame& f);
 // Destruction: fn runs once every submission made so far (and the one being recorded) has completed.
 void defer_destroy(std::function<void()> fn);
-// Drains pending and deferred destructions after idling the GPU (render thread only; never call from import worker).
-void flush_deferred_destroys();
+// Drains pending and deferred destructions after idling the GPU (render thread only; never call from import worker). While a submission is
+// being recorded, what it may still use stays queued: the call returns false then and true when nothing is left. A failed submission
+// queue, recording queue, GPU wait or lost device keeps every deferred resource and returns false; *failed reports that failure, and
+// *retained reports that resources remain (for example because the current recording still uses them). Both pointers are optional.
+bool flush_deferred_destroys(bool* failed = nullptr, bool* retained = nullptr);
 uint64_t completed_serial();      // cached timeline value; call poll_completed() for a fresh read
 uint64_t poll_completed();
 uint64_t current_serial();        // the serial of the submission being recorded (or the last one)
@@ -142,6 +152,13 @@ struct BufRef {
 // The buffer and offset of `size` bytes at a GPU address. When the address is in no pool (or size runs past the pool), ok is
 // false and the buffer is the dummy buffer (a zeroed 64 KiB buffer) so the draw can go on; this is logged once per address.
 BufRef resolve_buffer(uint64_t gpu_address, uint64_t size);
+// Plan the entire transfer before recording commands that reference a temporary buffer.
+struct PoolCopyRegion {
+    VkBuffer buffer;
+    VkBufferCopy region;
+};
+std::vector<PoolCopyRegion> plan_pool_copy(uint64_t addr, uint64_t bytes, BufRef first, bool to_pool,
+                                     const std::function<BufRef(uint64_t, uint64_t)>& resolve);
 VkBuffer dummy_buffer();
 // The last 32 bytes of the dummy buffer hold the default of an unset vertex attribute: float (0,0,0,1) and integer (0,0,0,1).
 constexpr VkDeviceSize kDummyAttrFloatOffset = 65504, kDummyAttrIntOffset = 65520;
@@ -176,6 +193,9 @@ void mirror_end_submit();   // [nvn] mirror_cpu_snapshot: no submission is recor
 void mirror_destroy(PoolGpu* p);
 // [nvn] mirror_capture (nvn_gpu_pool.cpp): every GPU access to a mirrored pool goes through its copy, filled from submit-time captures
 bool mirror_capture_on();
+// The size to bind for an oversized vertex stream (16 MiB) when the known draw reach fits a window inside one
+// mirror chunk, the bind cap and the pool tail; otherwise `size`. Never returns a window for an unknown reach.
+uint64_t mirror_capture_window(uint64_t gpu_address, uint64_t size, uint64_t need, bool need_known);
 BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool gfx_no_wb = false, bool is_vertex = false);
 void mirror_capture_update(VkCommandBuffer cb, uint64_t gpu_address, const void* data, uint32_t size);
 void mirror_capture_begin(Frame& f);
@@ -251,6 +271,12 @@ struct ViewRequest {
 // Creates the VkImage if needed and returns it (null when the format cannot be created: logged once; callers then bind
 // the dummy). Does not upload.
 TexGpu* tex_gpu(Texture* t);
+// Background texture preparation (nvn_texprep.cpp) may create the image of a sampled-only block-compressed texture on its worker
+// thread: the same format, usage, flags and extent create_texture_gpu chooses. Any thread; false when the texture does not qualify
+// or the device refuses the image (the render thread then creates it synchronously). *out is set only on success.
+bool async_image_create(const Texture* t, VkFormat prepared_format, gfx::Image* out, gfx::ImageDesc* out_desc = nullptr);
+uint64_t async_images_created();   // images made by async_image_create (statistics, tests)
+uint64_t async_images_taken();     // worker images adopted by create_texture_gpu (statistics, tests)
 // Was this texture rendered into by the GPU (a render target)? A sampler that wraps (REPEAT) around one reads the opposite edge
 // at the border, and the screen-space passes that do it flicker there, so the back end clamps those.
 bool tex_gpu_rendered(Texture* t);
@@ -264,10 +290,13 @@ float output_scale_live();                              // active output-side sc
 uint32_t quality_output_height_live();                  // [upscale] render_quality output height (0 if unset/console)
 bool render_quality_bypass_live();                      // true while live render_quality is in 1.0x in-engine bypass
 bool has_scaled_textures();                             // true while any live TexGpu has scale != 1.0f
+bool rendered_scene_size_impl(int* w, int* h);          // fixed-scene title's live rendered extent; false: not such a title
 bool render_quality_live_supported_impl();
 bool set_render_quality_live_impl(int out_h, const char* quality_key);
 bool set_render_quality_bypass_live_impl();
 uint64_t render_quality_applied_epoch_impl();
+void cancel_pending_render_quality();                   // drops a queued live request; the active state stays
+void reset_render_quality_state();                      // drops queued and active live state; next query re-reads config
 void apply_pending_render_quality();                    // render thread, at frame boundary (after present)
 // Pure helper shared by attachment_scale() and unit tests to decide the resolution scale of a target texture.
 float compute_attachment_scale(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
@@ -275,11 +304,14 @@ float compute_attachment_scale(int width, int height, int target, int flags, boo
 // The same decision with the target's role made explicit (fixed-resolution scene, upscaler output, present/window target). The plain
 // compute_attachment_scale is this with no role (fixed 0, not reconstruction, not display). `present_base_w/h` + `apply_present_crop`
 // are the guest's base output size and whether presentation crops to it (ultrawide/tall): a display target that is smaller than the
-// base is scaled up to cover it instead of being left at an image size the present crop would read past.
+// base is scaled up to cover it instead of being left at an image size the present crop would read past. `fixed_host` other than
+// 1 (0.25..4.0) is the verified opt-in that renders the fixed scene and its half/quarter targets at the selected size, larger or
+// smaller than the guest's own 1920x1080 cap (1 = stock).
 float compute_attachment_scale_roles(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
                                      float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h,
                                      int fixed_scene_w, int fixed_scene_h, bool is_reconstruction_output,
-                                     bool is_display, int present_base_w, int present_base_h, bool apply_present_crop);
+                                     bool is_display, int present_base_w, int present_base_h, bool apply_present_crop,
+                                     float fixed_host = 1.0f);
 // True while any attachment scaling is in force, including the output-height lock that shrinks a 4K post-process target to the
 // selected output even when both scales read 1 (1080p Quality). The support buffer's texelFetch/gl_FragCoord scales follow this.
 bool attachment_scaling_active();
@@ -313,6 +345,10 @@ void tex_mark_gpu_written(Texture* t);
 void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level);   // a sparse texture: bind the mapped tiles a copy writes
 VkImage tex_image(Texture* t);
 VkFormat tex_vk_format(Texture* t);
+// Snapshot copies: give a copy texture the source image's format and promoted state before its first use, and check that both
+// images can be the source and destination of vkCmdCopyImage with the same format and transfer usage.
+void tex_snapshot_set_source(Texture* copy, Texture* src);
+bool tex_snapshot_copy_ok(Texture* src, Texture* dst);
 VkImageAspectFlags tex_aspect(Texture* t);
 VkExtent3D tex_extent(Texture* t, uint32_t level = 0);
 uint32_t tex_levels(Texture* t);
@@ -392,6 +428,9 @@ void replay_abort_submit();     // after a recording threw (its command buffer i
 void replay_request_trace();      // trace the next whole presented frame (any thread)
 void replay_request_trace_span(int count);   // trace the next `count` presented frames (any thread)
 void replay_shutdown();           // destroys pipelines and layouts (render thread, device idle)
+// Test/diagnostic counters: bounded mirror window binds/refusals and aligned vertex-copy/refusal events.
+void replay_vertex_window_stats(uint64_t* window_cuts, uint64_t* window_refusals);
+void replay_vertex_align_stats(uint64_t* aligned_copies, uint64_t* aligned_refusals);
 
 // ---- shared facts (nvn_gpu.cpp) ----------------------------------------------------------------------------------------
 int window_origin_mode();

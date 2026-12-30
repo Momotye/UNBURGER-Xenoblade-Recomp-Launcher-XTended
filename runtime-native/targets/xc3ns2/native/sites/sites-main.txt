@@ -17,3 +17,8 @@ inline 7100fed180      # alternate resize: keep the pinned size and 1.0 shader r
 entryhook 7101079770   # scene-size writer answer
 inline 71010749ac      # allocate the reconstruction output when its size changes
 entryhook 710107a170   # use the same full-size effects for allocation and drawing
+entryhook 7101074d20   # Halton(2,3) sub-pixel jitter: zero when the upscaler is off
+entryhook 710143d4e0   # the game's frame rate: the real one above 60 fps
+inline 7100010cc4      # menu layouts: step by the real frame time above 60 fps
+inline 71011496a4      # effects: step by the real frame time above 60 fps
+entryhook 7100063380   # freeing scene data: count at 60 Hz, not in frames

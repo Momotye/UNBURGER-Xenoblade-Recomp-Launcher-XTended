@@ -20,6 +20,8 @@ use super::model::{self, SettingDef, SettingFile, SettingKind, DEFINITIONS};
 
 pub const CONTROLS_MISSING: &str =
     "controls.ini does not exist yet. Start the game once so it creates it.";
+pub const CONTROLS_PATH_UNSUPPORTED: &str =
+    "The Controls file is set to a custom path or environment override. Use F1 > Display for Render above 1080p and Pin scene quality.";
 
 /// Concrete files the launcher's config layer reads and writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +95,7 @@ pub enum SettingsError {
     InvalidValue { id: String, reason: String },
     LatentSetting(String),
     ControlsIniMissing,
+    ControlsPathUnsupported,
     InvalidLauncherJson(String),
     Io { path: PathBuf, message: String },
 }
@@ -111,6 +114,7 @@ impl fmt::Display for SettingsError {
                 )
             }
             SettingsError::ControlsIniMissing => f.write_str(CONTROLS_MISSING),
+            SettingsError::ControlsPathUnsupported => f.write_str(CONTROLS_PATH_UNSUPPORTED),
             SettingsError::InvalidLauncherJson(reason) => {
                 write!(f, "launcher.json is not a JSON object: {reason}")
             }
@@ -226,11 +230,13 @@ pub fn write_settings(
         prepared.push((def, value));
     }
 
-    if prepared
+    let edits_controls_file = prepared
         .iter()
-        .any(|(def, _)| def.file == SettingFile::ControlsIni)
-        && !paths.controls_ini.is_file()
-    {
+        .any(|(def, _)| def.file == SettingFile::ControlsIni);
+    let edits_xb3_controls = prepared
+        .iter()
+        .any(|(def, _)| model::XB3_CONTROLS_SETTING_IDS.contains(&def.id));
+    if edits_controls_file && !edits_xb3_controls && !paths.controls_ini.is_file() {
         return Err(SettingsError::ControlsIniMissing);
     }
 
@@ -241,6 +247,39 @@ pub fn write_settings(
     }
     let nxrt_original = nxrt_text.clone().unwrap_or_else(baseline_game_ini_text);
     let mut nxrt = Ini::parse(&nxrt_original);
+
+    if edits_xb3_controls {
+        let on_disk = nxrt
+            .get("play", "controls")
+            .unwrap_or_else(|| "controls.ini".to_string());
+        let pending = prepared
+            .iter()
+            .find(|(def, _)| def.id == "settings.controls")
+            .map(|(_, value)| value.as_str());
+        let mut env_error = Vec::new();
+        let launch_env_text = read_optional(&paths.launch_env, &mut env_error);
+        if let Some(error) = env_error.pop() {
+            return Err(error);
+        }
+        let launch_env = launch_env_text.as_deref().map(read_env_map);
+        let launch_env_controls = launch_env
+            .as_ref()
+            .and_then(|env| env.get(model::PLAY_CONTROLS_ENV))
+            .map(String::as_str);
+        let process_controls = model::process_play_controls_override();
+        if !model::play_controls_path_is_standard(
+            Some(&on_disk),
+            pending,
+            launch_env_controls,
+            process_controls.as_deref(),
+        ) {
+            return Err(SettingsError::ControlsPathUnsupported);
+        }
+    }
+
+    if edits_controls_file && !paths.controls_ini.is_file() {
+        return Err(SettingsError::ControlsIniMissing);
+    }
 
     let controls_original = if paths.controls_ini.is_file() {
         let mut errors = Vec::new();
@@ -1076,6 +1115,27 @@ mod tests {
     }
 
     #[test]
+    fn bass_management_is_validated_and_written_to_the_audio_section() {
+        let root = temp_root("bass-management");
+        fs::create_dir_all(&root).unwrap();
+        let paths = SettingsPaths::from_install_root(&root);
+        write_settings(
+            &paths,
+            &[SettingEdit::new("settings.bass_management", "on")],
+        )
+        .unwrap();
+        let ini = Ini::parse(&fs::read_to_string(&paths.nxrt_ini).unwrap());
+        assert_eq!(ini.get("audio", "bass_management").as_deref(), Some("1"));
+        let error = write_settings(
+            &paths,
+            &[SettingEdit::new("settings.bass_management", "maybe")],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not a boolean value"), "{error}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn runtime_switches_round_trip_through_the_xc2_section() {
         // The F1 page and the launcher edit the same [xc2] keys. Writing one must keep the other switches and the
         // UNBURGER voice pack selection intact, and reading it back must show the value the game will use.
@@ -1297,6 +1357,514 @@ mod tests {
         assert!(text.starts_with("# game-written\n"));
         assert!(text.contains("mode = on ; F1 owns this\n"));
         assert!(text.contains("device = Speakers\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xb3_graphics_toggles_round_trip_and_preserve_other_content() {
+        let root = temp_root("xb3-graphics-roundtrip");
+        fs::create_dir_all(&root).unwrap();
+        let paths = SettingsPaths::from_install_root(&root);
+        fs::write(
+            &paths.nxrt_ini,
+            "# game-written\r\n[nvn]\r\nmirror_capture = off ; keep\r\nUnknownKey = 5\r\n\r\n[play]\r\ncontrols = ./controls.ini\r\n",
+        )
+        .unwrap();
+        fs::write(
+            &paths.controls_ini,
+            "# bindings\r\n[DISPLAY]\r\nRender_Above_1080P = TRUE ; F1\r\nvsync = 1\r\nUnknownKey = 7\r\n\r\n[audio]\r\ndevice = default\r\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("custom.ini"),
+            "[display]\nrender_above_1080p = 0\n",
+        )
+        .unwrap();
+
+        let before = read_settings(&paths);
+        assert_eq!(before.value("settings.xb3_ao_grid_fix"), Some("0"));
+        assert_eq!(before.value("settings.xb3_shadow_edge_fix"), Some("0"));
+        assert_eq!(before.value("settings.render_above_1080p"), Some("1"));
+        assert_eq!(before.value("settings.pin_scene_quality"), Some("0"));
+        assert!(before.controls_enabled());
+
+        let report = write_settings(
+            &paths,
+            &[
+                SettingEdit::new("settings.xb3_ao_grid_fix", "true"),
+                SettingEdit::new("settings.xb3_shadow_edge_fix", "on"),
+                SettingEdit::new("settings.render_above_1080p", "0"),
+                SettingEdit::new("settings.pin_scene_quality", "yes"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            report.changed,
+            vec![
+                "settings.xb3_ao_grid_fix".to_string(),
+                "settings.xb3_shadow_edge_fix".to_string(),
+                "settings.render_above_1080p".to_string(),
+                "settings.pin_scene_quality".to_string(),
+            ]
+        );
+        assert_eq!(report.written.len(), 2);
+
+        let nxrt = fs::read_to_string(&paths.nxrt_ini).unwrap();
+        assert!(nxrt.starts_with(
+            "# game-written\r\n[nvn]\r\nmirror_capture = off ; keep\r\nUnknownKey = 5\r\n"
+        ));
+        assert!(nxrt.contains("xb3_ao_grid_fix = 1\r\n"));
+        assert!(nxrt.contains("xb3_shadow_edge_fix = 1\r\n"));
+        assert!(nxrt.contains("[play]\r\ncontrols = ./controls.ini\r\n"));
+        assert!(!nxrt.contains("render_above_1080p"));
+        assert!(!nxrt.contains("pin_scene_quality"));
+
+        let controls = fs::read_to_string(&paths.controls_ini).unwrap();
+        assert!(controls.starts_with(
+            "# bindings\r\n[DISPLAY]\r\nRender_Above_1080P = 0 ; F1\r\nvsync = 1\r\nUnknownKey = 7\r\n"
+        ));
+        assert!(controls.contains("pin_scene_quality = 1\r\n"));
+        assert!(controls.contains("[audio]\r\ndevice = default\r\n"));
+        assert!(!controls.contains("xb3_ao_grid_fix"));
+        assert!(!controls.contains("xb3_shadow_edge_fix"));
+        assert_eq!(
+            fs::read_to_string(root.join("custom.ini")).unwrap(),
+            "[display]\nrender_above_1080p = 0\n"
+        );
+
+        let after = read_settings(&paths);
+        assert_eq!(after.value("settings.xb3_ao_grid_fix"), Some("1"));
+        assert_eq!(after.value("settings.xb3_shadow_edge_fix"), Some("1"));
+        assert_eq!(after.value("settings.render_above_1080p"), Some("0"));
+        assert_eq!(after.value("settings.pin_scene_quality"), Some("1"));
+
+        fs::write(
+            &paths.controls_ini,
+            "[display]\r\nrender_above_1080p = 1\r\npin_scene_quality = 0\r\n",
+        )
+        .unwrap();
+        write_settings(
+            &paths,
+            &[
+                SettingEdit::new("settings.render_above_1080p", "off"),
+                SettingEdit::new("settings.pin_scene_quality", "TRUE"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&paths.controls_ini).unwrap(),
+            "[display]\r\nrender_above_1080p = 0\r\npin_scene_quality = 1\r\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xb3_graphics_edits_only_write_changed_keys_and_refuse_missing_controls() {
+        let base = temp_root("xb3-graphics-files");
+        let root = base.join("Game Folder");
+        fs::create_dir_all(&root).unwrap();
+        let paths = SettingsPaths::from_install_root(&root);
+        assert_eq!(paths.nxrt_ini, root.join("nxrt.ini"));
+        assert_eq!(paths.controls_ini, root.join("controls.ini"));
+
+        // Missing files read as off without creating anything.
+        let snapshot = read_settings(&paths);
+        for id in [
+            "settings.xb3_ao_grid_fix",
+            "settings.xb3_shadow_edge_fix",
+            "settings.render_above_1080p",
+            "settings.pin_scene_quality",
+        ] {
+            assert_eq!(snapshot.value(id), Some("0"), "{id}");
+        }
+        assert!(!paths.nxrt_ini.exists());
+        assert!(!paths.controls_ini.exists());
+
+        // Saving another setting never materializes the new keys or a controls file.
+        write_settings(&paths, &[SettingEdit::new("settings.prep_mode", "smooth")]).unwrap();
+        let nxrt = fs::read_to_string(&paths.nxrt_ini).unwrap();
+        assert!(nxrt.contains("prep_mode = smooth"));
+        for key in [
+            "xb3_ao_grid_fix",
+            "xb3_shadow_edge_fix",
+            "render_above_1080p",
+            "pin_scene_quality",
+        ] {
+            assert!(!nxrt.contains(key), "{key} must stay absent");
+        }
+        assert!(!paths.controls_ini.exists());
+
+        // One new nxrt toggle writes only that key.
+        write_settings(&paths, &[SettingEdit::new("settings.xb3_ao_grid_fix", "1")]).unwrap();
+        let nxrt = fs::read_to_string(&paths.nxrt_ini).unwrap();
+        assert!(nxrt.contains("xb3_ao_grid_fix = 1"));
+        assert!(!nxrt.contains("xb3_shadow_edge_fix"));
+
+        // A controls.ini edit with no controls file refuses transactionally and writes nothing.
+        let nxrt_before = fs::read(&paths.nxrt_ini).unwrap();
+        let error = write_settings(
+            &paths,
+            &[
+                SettingEdit::new("settings.xb3_shadow_edge_fix", "1"),
+                SettingEdit::new("settings.render_above_1080p", "1"),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(error, SettingsError::ControlsIniMissing);
+        assert_eq!(fs::read(&paths.nxrt_ini).unwrap(), nxrt_before);
+        assert!(!paths.controls_ini.exists());
+
+        // Saving only one nxrt toggle leaves controls.ini absent.
+        write_settings(
+            &paths,
+            &[SettingEdit::new("settings.xb3_shadow_edge_fix", "1")],
+        )
+        .unwrap();
+        assert!(!paths.controls_ini.exists());
+
+        // A controls-only edit writes that file and leaves a missing nxrt.ini uncreated.
+        let other = temp_root("xb3-graphics-controls-only");
+        fs::create_dir_all(&other).unwrap();
+        let other_paths = SettingsPaths::from_install_root(&other);
+        fs::write(&other_paths.controls_ini, "[display]\nvsync = 1\n").unwrap();
+        write_settings(
+            &other_paths,
+            &[SettingEdit::new("settings.render_above_1080p", "1")],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&other_paths.controls_ini).unwrap(),
+            "[display]\nvsync = 1\nrender_above_1080p = 1\n"
+        );
+        assert!(!other_paths.nxrt_ini.exists());
+
+        // The explicit './controls.ini' default spelling is accepted for controls switches.
+        fs::write(&other_paths.nxrt_ini, "[play]\ncontrols = ./controls.ini\n").unwrap();
+        write_settings(
+            &other_paths,
+            &[SettingEdit::new("settings.pin_scene_quality", "1")],
+        )
+        .unwrap();
+        let controls = fs::read_to_string(&other_paths.controls_ini).unwrap();
+        assert!(controls.contains("render_above_1080p = 1\n"));
+        assert!(controls.contains("pin_scene_quality = 1\n"));
+        assert_eq!(
+            fs::read_to_string(&other_paths.nxrt_ini).unwrap(),
+            "[play]\ncontrols = ./controls.ini\n"
+        );
+
+        // A custom [play] controls selection refuses controls switches without touching any file.
+        fs::write(&other_paths.nxrt_ini, "[play]\ncontrols = alternate.ini\n").unwrap();
+        fs::write(
+            other.join("alternate.ini"),
+            "[display]\nrender_above_1080p = 0\n",
+        )
+        .unwrap();
+        let nxrt_before = fs::read(&other_paths.nxrt_ini).unwrap();
+        let controls_before = fs::read(&other_paths.controls_ini).unwrap();
+        let alternate_before = fs::read(other.join("alternate.ini")).unwrap();
+        let error = write_settings(
+            &other_paths,
+            &[SettingEdit::new("settings.pin_scene_quality", "0")],
+        )
+        .unwrap_err();
+        assert_eq!(error, SettingsError::ControlsPathUnsupported);
+        assert!(error.to_string().contains("F1 > Display"));
+        assert_eq!(fs::read(&other_paths.nxrt_ini).unwrap(), nxrt_before);
+        assert_eq!(
+            fs::read(&other_paths.controls_ini).unwrap(),
+            controls_before
+        );
+        assert_eq!(
+            fs::read(other.join("alternate.ini")).unwrap(),
+            alternate_before
+        );
+
+        // Existing HDR/audio edits still target the install-root controls.ini under a custom
+        // selection, leaving the selection and alternate file untouched.
+        write_settings(&other_paths, &[SettingEdit::new("settings.hdr_mode", "on")]).unwrap();
+        assert!(fs::read_to_string(&other_paths.controls_ini)
+            .unwrap()
+            .contains("[hdr]\nmode = on\n"));
+        assert_eq!(fs::read(&other_paths.nxrt_ini).unwrap(), nxrt_before);
+        assert_eq!(
+            fs::read(other.join("alternate.ini")).unwrap(),
+            alternate_before
+        );
+
+        fs::remove_file(&other_paths.controls_ini).unwrap();
+        let error = write_settings(
+            &other_paths,
+            &[SettingEdit::new("settings.pin_scene_quality", "0")],
+        )
+        .unwrap_err();
+        assert_eq!(error, SettingsError::ControlsPathUnsupported);
+        assert!(error.to_string().contains("custom path"));
+        assert!(!other_paths.controls_ini.exists());
+        assert_eq!(fs::read(&other_paths.nxrt_ini).unwrap(), nxrt_before);
+        assert_eq!(
+            fs::read(other.join("alternate.ini")).unwrap(),
+            alternate_before
+        );
+
+        // With a default ini selection and no controls.ini, the missing-file error returns.
+        fs::write(&other_paths.nxrt_ini, "[play]\ncontrols = controls.ini\n").unwrap();
+        let default_nxrt_before = fs::read(&other_paths.nxrt_ini).unwrap();
+        let error = write_settings(
+            &other_paths,
+            &[SettingEdit::new("settings.pin_scene_quality", "0")],
+        )
+        .unwrap_err();
+        assert_eq!(error, SettingsError::ControlsIniMissing);
+        assert!(!other_paths.controls_ini.exists());
+        assert_eq!(
+            fs::read(&other_paths.nxrt_ini).unwrap(),
+            default_nxrt_before
+        );
+        assert_eq!(
+            fs::read(other.join("alternate.ini")).unwrap(),
+            alternate_before
+        );
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn xb3_controls_selection_guard_rejects_custom_and_pending_paths_transactionally() {
+        let root = temp_root("xb3-controls-guard");
+        fs::create_dir_all(&root).unwrap();
+        let paths = SettingsPaths::from_install_root(&root);
+        fs::write(&paths.controls_ini, "[display]\nvsync = 1\n").unwrap();
+        fs::write(&paths.nxrt_ini, "[play]\ncontrols = custom.ini\n").unwrap();
+        fs::write(root.join("custom.ini"), "[display]\nvsync = 0\n").unwrap();
+        let nxrt_before = fs::read(&paths.nxrt_ini).unwrap();
+        let controls_before = fs::read(&paths.controls_ini).unwrap();
+        let custom_before = fs::read(root.join("custom.ini")).unwrap();
+
+        for id in ["settings.render_above_1080p", "settings.pin_scene_quality"] {
+            let error = write_settings(&paths, &[SettingEdit::new(id, "1")]).unwrap_err();
+            assert_eq!(error, SettingsError::ControlsPathUnsupported, "{id}");
+            assert_eq!(fs::read(&paths.nxrt_ini).unwrap(), nxrt_before);
+            assert_eq!(fs::read(&paths.controls_ini).unwrap(), controls_before);
+            assert_eq!(fs::read(root.join("custom.ini")).unwrap(), custom_before);
+        }
+
+        // Resetting the selection in the same batch is rejected while the on-disk value is
+        // non-standard, so the new switch never lands in the wrong file.
+        let error = write_settings(
+            &paths,
+            &[
+                SettingEdit::new("settings.controls", "controls.ini"),
+                SettingEdit::new("settings.pin_scene_quality", "1"),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(error, SettingsError::ControlsPathUnsupported);
+        assert_eq!(fs::read(&paths.nxrt_ini).unwrap(), nxrt_before);
+        assert_eq!(fs::read(&paths.controls_ini).unwrap(), controls_before);
+        assert_eq!(fs::read(root.join("custom.ini")).unwrap(), custom_before);
+
+        // Unrelated nxrt edits still work under a custom controls selection.
+        write_settings(&paths, &[SettingEdit::new("settings.xb3_ao_grid_fix", "1")]).unwrap();
+        assert!(fs::read_to_string(&paths.nxrt_ini)
+            .unwrap()
+            .contains("xb3_ao_grid_fix = 1"));
+        assert_eq!(fs::read(&paths.controls_ini).unwrap(), controls_before);
+        assert_eq!(fs::read(root.join("custom.ini")).unwrap(), custom_before);
+
+        // A simultaneous pending custom path edit refuses a default root without writing either
+        // file or creating the custom path.
+        let default_root = temp_root("xb3-controls-pending");
+        fs::create_dir_all(&default_root).unwrap();
+        let default_paths = SettingsPaths::from_install_root(&default_root);
+        fs::write(&default_paths.controls_ini, "[display]\nvsync = 1\n").unwrap();
+        fs::write(&default_paths.nxrt_ini, "[play]\ncontrols = controls.ini\n").unwrap();
+        let nxrt_before = fs::read(&default_paths.nxrt_ini).unwrap();
+        let controls_before = fs::read(&default_paths.controls_ini).unwrap();
+        let error = write_settings(
+            &default_paths,
+            &[
+                SettingEdit::new("settings.controls", "custom.ini"),
+                SettingEdit::new("settings.render_above_1080p", "1"),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(error, SettingsError::ControlsPathUnsupported);
+        assert_eq!(fs::read(&default_paths.nxrt_ini).unwrap(), nxrt_before);
+        assert_eq!(
+            fs::read(&default_paths.controls_ini).unwrap(),
+            controls_before
+        );
+        assert!(!default_root.join("custom.ini").exists());
+
+        // A standard pending selection allows a new controls switch.
+        write_settings(
+            &default_paths,
+            &[
+                SettingEdit::new("settings.controls", "./controls.ini"),
+                SettingEdit::new("settings.pin_scene_quality", "1"),
+            ],
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&default_paths.nxrt_ini)
+            .unwrap()
+            .contains("controls = ./controls.ini"));
+        assert!(fs::read_to_string(&default_paths.controls_ini)
+            .unwrap()
+            .contains("pin_scene_quality = 1"));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&default_root);
+    }
+
+    #[test]
+    fn xb3_controls_environment_guard_follows_precedence_and_reports_custom_before_missing() {
+        let base = temp_root("xb3-controls-env");
+
+        let missing = base.join("missing");
+        fs::create_dir_all(&missing).unwrap();
+        let paths = SettingsPaths::from_install_root(&missing);
+        fs::write(
+            &paths.launch_env,
+            "NXRT_PLAY_CONTROLS = custom-controls.ini\n",
+        )
+        .unwrap();
+        let launch_before = fs::read(&paths.launch_env).unwrap();
+        for id in ["settings.render_above_1080p", "settings.pin_scene_quality"] {
+            let error = write_settings(&paths, &[SettingEdit::new(id, "1")]).unwrap_err();
+            assert_eq!(error, SettingsError::ControlsPathUnsupported, "{id}");
+            assert!(error.to_string().contains("custom path"));
+            assert!(error.to_string().contains("F1 > Display"));
+            assert!(!paths.controls_ini.exists());
+            assert!(!paths.nxrt_ini.exists());
+            assert!(!missing.join("custom-controls.ini").exists());
+            assert_eq!(fs::read(&paths.launch_env).unwrap(), launch_before);
+        }
+
+        fs::write(&paths.controls_ini, "[display]\nvsync = 1\n").unwrap();
+        fs::write(
+            missing.join("custom-controls.ini"),
+            "[display]\nvsync = 0\n",
+        )
+        .unwrap();
+        let controls_before = fs::read(&paths.controls_ini).unwrap();
+        let custom_before = fs::read(missing.join("custom-controls.ini")).unwrap();
+        let error = write_settings(
+            &paths,
+            &[SettingEdit::new("settings.render_above_1080p", "1")],
+        )
+        .unwrap_err();
+        assert_eq!(error, SettingsError::ControlsPathUnsupported);
+        assert_eq!(fs::read(&paths.controls_ini).unwrap(), controls_before);
+        assert_eq!(
+            fs::read(missing.join("custom-controls.ini")).unwrap(),
+            custom_before
+        );
+        assert_eq!(fs::read(&paths.launch_env).unwrap(), launch_before);
+
+        // Existing HDR behavior is unchanged under a custom launch.env selection.
+        write_settings(&paths, &[SettingEdit::new("settings.hdr_mode", "on")]).unwrap();
+        assert!(fs::read_to_string(&paths.controls_ini)
+            .unwrap()
+            .contains("[hdr]\nmode = on\n"));
+        assert_eq!(
+            fs::read(missing.join("custom-controls.ini")).unwrap(),
+            custom_before
+        );
+        assert_eq!(fs::read(&paths.launch_env).unwrap(), launch_before);
+
+        // A standard launch.env value overrides a custom ini selection.
+        let standard = base.join("standard-env");
+        fs::create_dir_all(&standard).unwrap();
+        let standard_paths = SettingsPaths::from_install_root(&standard);
+        fs::write(
+            &standard_paths.nxrt_ini,
+            "[play]\ncontrols = custom-ini.ini\n",
+        )
+        .unwrap();
+        fs::write(&standard_paths.controls_ini, "[display]\nvsync = 1\n").unwrap();
+        fs::write(standard.join("custom-ini.ini"), "[display]\nvsync = 0\n").unwrap();
+        fs::write(
+            &standard_paths.launch_env,
+            "NXRT_PLAY_CONTROLS = ./controls.ini\n",
+        )
+        .unwrap();
+        let nxrt_before = fs::read(&standard_paths.nxrt_ini).unwrap();
+        let custom_before = fs::read(standard.join("custom-ini.ini")).unwrap();
+        write_settings(
+            &standard_paths,
+            &[SettingEdit::new("settings.render_above_1080p", "1")],
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&standard_paths.controls_ini)
+            .unwrap()
+            .contains("render_above_1080p = 1"));
+        assert_eq!(fs::read(&standard_paths.nxrt_ini).unwrap(), nxrt_before);
+        assert_eq!(
+            fs::read(standard.join("custom-ini.ini")).unwrap(),
+            custom_before
+        );
+
+        // A standard environment value with missing controls.ini still reports the missing file.
+        let missing_standard = base.join("missing-standard");
+        fs::create_dir_all(&missing_standard).unwrap();
+        let missing_paths = SettingsPaths::from_install_root(&missing_standard);
+        fs::write(
+            &missing_paths.launch_env,
+            "NXRT_PLAY_CONTROLS = ./controls.ini\n",
+        )
+        .unwrap();
+        let error = write_settings(
+            &missing_paths,
+            &[SettingEdit::new("settings.render_above_1080p", "1")],
+        )
+        .unwrap_err();
+        assert_eq!(error, SettingsError::ControlsIniMissing);
+        assert!(!missing_paths.controls_ini.exists());
+        assert!(!missing_paths.nxrt_ini.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn xb3_graphics_keys_are_case_insensitive_and_keep_crlf() {
+        let root = temp_root("xb3-graphics-case");
+        fs::create_dir_all(&root).unwrap();
+        let paths = SettingsPaths::from_install_root(&root);
+        fs::write(
+            &paths.nxrt_ini,
+            "[NVN]\r\nXB3_AO_GRID_FIX = YES ; keep\r\nXB3_SHADOW_EDGE_FIX = OFF\r\n",
+        )
+        .unwrap();
+        fs::write(
+            &paths.controls_ini,
+            "[DISPLAY]\r\nPIN_SCENE_QUALITY = ON\r\nRENDER_ABOVE_1080P = FALSE\r\nUnknown = 1\r\n",
+        )
+        .unwrap();
+        let snapshot = read_settings(&paths);
+        assert_eq!(snapshot.value("settings.xb3_ao_grid_fix"), Some("1"));
+        assert_eq!(snapshot.value("settings.xb3_shadow_edge_fix"), Some("0"));
+        assert_eq!(snapshot.value("settings.pin_scene_quality"), Some("1"));
+        assert_eq!(snapshot.value("settings.render_above_1080p"), Some("0"));
+
+        write_settings(
+            &paths,
+            &[
+                SettingEdit::new("settings.xb3_ao_grid_fix", "0"),
+                SettingEdit::new("settings.xb3_shadow_edge_fix", "1"),
+                SettingEdit::new("settings.pin_scene_quality", "0"),
+                SettingEdit::new("settings.render_above_1080p", "1"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&paths.nxrt_ini).unwrap(),
+            "[NVN]\r\nXB3_AO_GRID_FIX = 0 ; keep\r\nXB3_SHADOW_EDGE_FIX = 1\r\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.controls_ini).unwrap(),
+            "[DISPLAY]\r\nPIN_SCENE_QUALITY = 0\r\nRENDER_ABOVE_1080P = 1\r\nUnknown = 1\r\n"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

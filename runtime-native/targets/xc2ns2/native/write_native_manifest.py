@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Write the native XC2 ELF install manifest through the shared canonical writer."""
+"""Write the native XB2 ELF install manifest through the shared canonical writer."""
 from __future__ import annotations
 
 import argparse
@@ -22,16 +22,20 @@ def main() -> int:
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--runtime-build", default="")
     parser.add_argument("--compiler", default=os.environ.get("CXX", "clang++"))
+    parser.add_argument("--cpu-variant", default=None)
     parser.add_argument("--nav-patch", default="")
     args = parser.parse_args()
     install = pathlib.Path(args.install).resolve()
     exefs = pathlib.Path(args.exefs).resolve()
     runtime_build = pathlib.Path(args.runtime_build).resolve() if args.runtime_build else M.runtime_build_dir()
+    if args.cpu_variant is not None:
+        M.normalize_cpu_variant(args.cpu_variant)
     document, _ = M.build_document(
         "xc2ns2", install, exefs,
         pathlib.Path(args.runtime_native).resolve(),
         pathlib.Path(args.upstream).resolve(),
         runtime_build, args.compiler, nav_patch_arg=args.nav_patch,
+        cpu_variant=args.cpu_variant,
     )
     M.write_manifest_document(install, document)
     return 0

@@ -60,6 +60,28 @@ inline uint64_t counter_delta(uint64_t before, uint64_t after) {
     return after >= before ? after - before : 0;
 }
 
+// Per-frame growth of a cumulative counter over one report interval. The first sample establishes the
+// baseline and reports zero. A later sample smaller than the previous one means a counter reset or a
+// 64-bit wrap; the growth reports zero and that sample becomes the new baseline. The `frames` argument
+// counts every presented frame in the interval, not only the frames whose detailed timings were
+// sampled; the function returns zero if no frames were presented.
+struct CounterPerFrame {
+    uint64_t last = 0;
+    bool started = false;
+
+    void reset() {
+        last = 0;
+        started = false;
+    }
+
+    double advance(uint64_t now, uint64_t frames) {
+        const uint64_t growth = started ? counter_delta(last, now) : 0;
+        started = true;
+        last = now;
+        return frames ? static_cast<double>(growth) / static_cast<double>(frames) : 0.0;
+    }
+};
+
 // Whether one more pre-uploaded texture fits the per-submission byte budget [nvn] tex_preupload_kb. The
 // first texture of a submission always fits (a budget smaller than every texture would stall the stream).
 // Checked before the texture's image is made, so an upload deferred to the next submission does not leave

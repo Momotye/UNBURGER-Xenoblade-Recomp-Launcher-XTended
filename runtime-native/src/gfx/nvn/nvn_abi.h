@@ -25,6 +25,7 @@
 #include "nxrt/abi.h"
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
+#include "nxrt/ftrace.h"
 #include "nxrt/nvn.h"
 #include <nvn/nvn.h>
 
@@ -132,6 +133,14 @@ inline thread_local bool t_cmdmem_pending = false;
 inline std::atomic<uint32_t> g_cmdmem_pending_count{0};
 void cmdmem_run_pending(::Ctx* c);
 
+// [nvn] gprof_rec_split (default false, api_cmdbuf.cpp sets the flag at BeginRecording): while this thread records, each NVN entry
+// point is timed and the time and call count are added to the 10-second nvn.gprof line (api_device.cpp). Disabled: one relaxed
+// load per NVN call and no timing.
+inline thread_local bool t_in_recording = false;
+inline std::atomic<bool> g_gprof_rec_split{false};
+inline thread_local int64_t t_host_rec_ns = 0;
+inline thread_local uint64_t t_host_rec_calls = 0;
+
 template <auto Fn>
 struct Thunk;
 
@@ -143,12 +152,18 @@ struct Thunk<Fn> {
     static constexpr char kRet = class_of<R>();
     static constexpr char kArgs[sizeof...(A) + 1] = {class_of<A>()..., '\0'};
     static void call(::Ctx* c) {
+        const bool measure = g_gprof_rec_split.load(std::memory_order_relaxed) && t_in_recording;
+        const uint64_t t0 = measure ? nxrt::ft::now_ns() : 0;
         ArgReader rd{c};
         if constexpr (std::is_void_v<R>) {
             std::apply(Fn, std::tuple<A...>{rd.template next<A>()...});
         } else {
             R r = std::apply(Fn, std::tuple<A...>{rd.template next<A>()...});
             write_result<R>(c, r);
+        }
+        if (measure && t_in_recording) [[unlikely]] {   // not a call that ended the recording (EndRecording)
+            t_host_rec_ns += static_cast<int64_t>(nxrt::ft::now_ns() - t0);
+            ++t_host_rec_calls;
         }
         if (g_cmdmem_pending_count.load(std::memory_order_relaxed) != 0 && t_cmdmem_pending) [[unlikely]]
             cmdmem_run_pending(c);

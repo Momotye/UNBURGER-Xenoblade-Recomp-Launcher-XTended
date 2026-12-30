@@ -986,8 +986,6 @@ fn step_artifact_complete(
                 crate::runtime::BuildTarget::WindowsGnu => {
                     crate::setup::xb3::xb3_lift_complete(install_root)
                 }
-                // The native Windows Setup engine is not part of this launcher yet, so no step
-                // can claim completion for its target.
                 crate::runtime::BuildTarget::WindowsNative => false,
             },
             crate::game::GameKind::Xc2 => match build_target {
@@ -1111,10 +1109,11 @@ fn step_artifact_complete(
                 crate::setup::native_windows::link_current(install_root, game)
             }
         },
-        // The native step is complete only with translated shaders, their result rows, the
-        // runtime-generated prefill marker and a preparation the launcher can prove is current.
-        // A directory alone (the old gate) let a failed/empty run resume as finished. The Proton
-        // target keeps its existing artifact contract.
+        // The native step requires translated shaders, their result rows, the runtime-generated
+        // prefill marker and a playable preparation for the current executable. Compatible cache
+        // growth and a pending optional prewarm are allowed (an XB1 install with recorded pipeline
+        // keys also needs an initial preparation attempt); a stale or invalid preparation is not.
+        // The Proton target keeps its existing artifact contract.
         "shaders" => match build_target {
             crate::runtime::BuildTarget::LinuxGnu => {
                 crate::setup::archive_shaders::native_shaders_step_complete(game, install_root)
@@ -3023,12 +3022,14 @@ impl SetupOrchestrator<'_> {
         Ok("native Linux Zig link completed".into())
     }
 
-    /// Native ELF link: run the native build script, then write the native manifest in Rust.
+    /// Native ELF link: run the native build script, verify the manifest it wrote, then publish
+    /// the launcher's canonical native manifest in Rust.
     ///
     /// The lift is shared and read-only. The script recompiles only the portable lifted C++ for
     /// x86-64 ELF and writes `xc2_boot`, `build/native/` and `work/native/`. The Rust writer
-    /// then recomputes the lift and refuses the link unless it equals the Windows manifest's
-    /// entry, so a manifest can never claim archives built from different inputs.
+    /// requires the script's manifest to record the actual ELF bytes, CPU variant and link
+    /// inputs, recomputes the lift, and refuses the link unless they agree, so a manifest can
+    /// never claim archives built from different inputs.
     fn run_native_elf_link(
         &self,
         request: &SetupRequest,
@@ -3054,7 +3055,13 @@ impl SetupOrchestrator<'_> {
                 .native_build_script
                 .clone()
                 .or_else(|| std::env::var_os("XC3_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
-            let script = crate::setup::xb3::resolve_xb3_build_script(explicit.as_deref(), None);
+            let script = match crate::setup::xb3::resolve_xb3_build_script_state(
+                explicit.as_deref(),
+                None,
+            ) {
+                Ok(script) => script,
+                Err(detail) => return Err(fail(SetupFailure::NativeBuild, detail)),
+            };
             let capability = crate::setup::xb3::probe_xb3_native_build(
                 self.native.host_is_linux,
                 &request.install_root,
@@ -3066,7 +3073,13 @@ impl SetupOrchestrator<'_> {
                 .native_build_script
                 .clone()
                 .or_else(|| std::env::var_os("XC1_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
-            let script = crate::setup::xb1::resolve_xb1_build_script(explicit.as_deref(), None);
+            let script = match crate::setup::xb1::resolve_xb1_build_script_state(
+                explicit.as_deref(),
+                None,
+            ) {
+                Ok(script) => script,
+                Err(detail) => return Err(fail(SetupFailure::NativeBuild, detail)),
+            };
             let capability = crate::setup::xb1::probe_xb1_native_build(
                 self.native.host_is_linux,
                 &request.install_root,
@@ -3078,7 +3091,13 @@ impl SetupOrchestrator<'_> {
                 .native_build_script
                 .clone()
                 .or_else(|| std::env::var_os("XCX_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
-            let script = crate::setup::xcx::resolve_xcx_build_script(explicit.as_deref(), None);
+            let script = match crate::setup::xcx::resolve_xcx_build_script_state(
+                explicit.as_deref(),
+                None,
+            ) {
+                Ok(script) => script,
+                Err(detail) => return Err(fail(SetupFailure::NativeBuild, detail)),
+            };
             let capability = crate::setup::xcx::probe_xcx_native_build(
                 self.native.host_is_linux,
                 &request.install_root,
@@ -3090,8 +3109,13 @@ impl SetupOrchestrator<'_> {
                 .native_build_script
                 .clone()
                 .or_else(|| std::env::var_os("XC2_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
-            let script =
-                crate::setup::native_build::resolve_build_script(explicit.as_deref(), None);
+            let script = match crate::setup::native_build::resolve_build_script_state(
+                explicit.as_deref(),
+                None,
+            ) {
+                Ok(script) => script,
+                Err(detail) => return Err(fail(SetupFailure::NativeBuild, detail)),
+            };
             let capability = crate::setup::native_build::probe_native_build(
                 self.native.host_is_linux,
                 &request.install_root,
@@ -3222,25 +3246,25 @@ impl SetupOrchestrator<'_> {
         }
         .map_err(|detail| fail(SetupFailure::NativeBuild, detail))?;
         let outcome = if xb3 {
-            crate::setup::xb3::write_xb3_native_manifest(
+            crate::setup::xb3::write_xb3_native_manifest_after_build(
                 &request.install_root,
                 &runtime_native,
                 &upstream,
             )
         } else if xb1 {
-            crate::setup::xb1::write_xb1_native_manifest(
+            crate::setup::xb1::write_xb1_native_manifest_after_build(
                 &request.install_root,
                 &runtime_native,
                 &upstream,
             )
         } else if xcx {
-            crate::setup::xcx::write_xcx_native_manifest(
+            crate::setup::xcx::write_xcx_native_manifest_after_build(
                 &request.install_root,
                 &runtime_native,
                 &upstream,
             )
         } else {
-            crate::setup::native_build::write_native_manifest(
+            crate::setup::native_build::write_native_manifest_after_build(
                 &request.install_root,
                 &runtime_native,
                 &upstream,
@@ -3283,13 +3307,6 @@ impl SetupOrchestrator<'_> {
         Ok("native ELF link completed (build/native/install-manifest.json)".into())
     }
 
-    /// Native shader step. The archive walk is backend-independent and runs here, on a clean
-    /// native-only install: provision the pinned ELF harness → index/extract/translate the profile
-    /// archive → run the native headless prefill once to collect the runtime-generated blocks →
-    /// translate those blocks → retype the stencil-plane samplers → precompile the pipeline cache.
-    /// No Proton, UMU, Wine or Windows executable is involved, and no cache from another backend
-    /// is required. A previously translated cache is reused and only refreshed when the archive,
-    /// the harness or the scripts changed.
     /// XB1 native shader step. The title has no `.ard` archive: the runtime names every block it
     /// cannot translate, so a bounded headless pass is the only shader source. The pass runs once
     /// while the cache is incomplete; afterwards a Play session's discovered blocks are drained
@@ -4128,6 +4145,13 @@ impl SetupOrchestrator<'_> {
         }
     }
 
+    /// Native shader step. The archive walk is backend-independent and runs here, on a clean
+    /// native-only install: provision the pinned ELF harness → index/extract/translate the profile
+    /// archive → run the native headless prefill once to collect the runtime-generated blocks →
+    /// translate those blocks → retype the stencil-plane samplers → precompile the pipeline cache.
+    /// No Proton, UMU, Wine or Windows executable is involved, and no cache from another backend
+    /// is required. A previously translated cache is reused and only refreshed when the archive,
+    /// the harness or the scripts changed.
     fn run_native_shaders(
         &self,
         request: &SetupRequest,
@@ -4163,6 +4187,29 @@ impl SetupOrchestrator<'_> {
                 format!(
                     "{} has no completed `link` entry; finish the native link step first",
                     layout.platform.manifest.display()
+                ),
+            ));
+        }
+        let native_ready = match options.game {
+            crate::game::GameKind::Xc2 => {
+                crate::setup::native_build::native_ready(&request.install_root)
+            }
+            crate::game::GameKind::Xc3 => {
+                crate::setup::xb3::xb3_native_ready(&request.install_root)
+            }
+            crate::game::GameKind::Xcx => {
+                crate::setup::xcx::xcx_native_ready(&request.install_root)
+            }
+            crate::game::GameKind::Xc1 => {
+                crate::setup::xb1::xb1_native_ready(&request.install_root)
+            }
+        };
+        if !native_ready {
+            return Err(fail(
+                SetupFailure::ManifestMismatch,
+                format!(
+                    "the native ELF {} is not verified and runnable on this processor; finish the native link step first",
+                    exe.display()
                 ),
             ));
         }
@@ -5888,8 +5935,8 @@ impl SetupOrchestrator<'_> {
                     });
                 }
                 Err(error) => {
-                    // Non-enforcing callers (status-only and hermetic tests) keep the old
-                    // behaviour: the upstream engine reports the missing harness itself.
+                    // Non-enforcing callers (status-only and hermetic tests) warn and continue;
+                    // the upstream engine reports the missing harness itself.
                     let _ = writeln!(log, "warning: the shaders step has no harness: {error}");
                     None
                 }
@@ -6414,12 +6461,20 @@ fn xb3_current_identity(
             ));
         }
     }
-    let Some(script) = crate::setup::xb3::resolve_xb3_build_script(explicit.as_deref(), None)
-    else {
-        return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
-            "no XC3 native build script: a packaged deploy has no sources to recompute the link identity from"
-                .into(),
-        ));
+    let script = match crate::setup::xb3::resolve_xb3_build_script_state(explicit.as_deref(), None)
+    {
+        Ok(Some(script)) => script,
+        Ok(None) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
+                "no XC3 native build script: a packaged deploy has no sources to recompute the link identity from"
+                    .into(),
+            ));
+        }
+        Err(detail) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                detail,
+            ));
+        }
     };
     let (runtime_native, upstream) = match xb3_build_roots(&script, options) {
         Ok(roots) => roots,
@@ -6469,12 +6524,22 @@ fn xb2_current_identity(
             ));
         }
     }
-    let Some(script) = crate::setup::native_build::resolve_build_script(explicit.as_deref(), None)
-    else {
-        return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
-            "no XC2 native build script: a packaged deploy has no sources to recompute the link identity from"
-                .into(),
-        ));
+    let script = match crate::setup::native_build::resolve_build_script_state(
+        explicit.as_deref(),
+        None,
+    ) {
+        Ok(Some(script)) => script,
+        Ok(None) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
+                "no XC2 native build script: a packaged deploy has no sources to recompute the link identity from"
+                    .into(),
+            ));
+        }
+        Err(detail) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                detail,
+            ));
+        }
     };
     let (runtime_native, upstream) = match native_build_roots(&script, options) {
         Ok(roots) => roots,
@@ -6553,12 +6618,20 @@ fn xb1_current_identity(
             ));
         }
     }
-    let Some(script) = crate::setup::xb1::resolve_xb1_build_script(explicit.as_deref(), None)
-    else {
-        return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
-            "no XB1 native build script: a packaged deploy has no sources to recompute the link identity from"
-                .into(),
-        ));
+    let script = match crate::setup::xb1::resolve_xb1_build_script_state(explicit.as_deref(), None)
+    {
+        Ok(Some(script)) => script,
+        Ok(None) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
+                "no XB1 native build script: a packaged deploy has no sources to recompute the link identity from"
+                    .into(),
+            ));
+        }
+        Err(detail) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                detail,
+            ));
+        }
     };
     let (runtime_native, upstream) = match xb1_build_roots(&script, options) {
         Ok(roots) => roots,
@@ -6637,12 +6710,20 @@ fn xcx_current_identity(
             ));
         }
     }
-    let Some(script) = crate::setup::xcx::resolve_xcx_build_script(explicit.as_deref(), None)
-    else {
-        return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
-            "no XBX native build script: a packaged deploy has no sources to recompute the link identity from"
-                .into(),
-        ));
+    let script = match crate::setup::xcx::resolve_xcx_build_script_state(explicit.as_deref(), None)
+    {
+        Ok(Some(script)) => script,
+        Ok(None) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
+                "no XBX native build script: a packaged deploy has no sources to recompute the link identity from"
+                    .into(),
+            ));
+        }
+        Err(detail) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                detail,
+            ));
+        }
     };
     let (runtime_native, upstream) = match xcx_build_roots(&script, options) {
         Ok(roots) => roots,
@@ -6922,6 +7003,27 @@ mod tests {
     /// launcher requires; the values are the runtime's business.
     const PREPARE_STATE: &str = "key: scheme=3 programs=1 rasters=2 keys=0123456789abcdef keyrecords=0 gpu=GPU driver=1 api=2 cache=abc salt=\n\
 programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
+
+    fn write_native_manifest_fixture(install: &Path, exe: &Path, cpu: Option<&str>) {
+        let mut manifest = serde_json::json!({
+            "version": 1,
+            "lift": {"main": "hash"},
+            "link": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "artifact": {
+                "size": fs::metadata(exe).unwrap().len(),
+                "sha256": crate::setup::native_artifacts::sha256_of_file(exe),
+            },
+        });
+        if let Some(cpu) = cpu {
+            manifest["cpu"] = serde_json::json!(cpu);
+        }
+        fs::create_dir_all(install.join("build/native")).unwrap();
+        fs::write(
+            install.join("build/native/install-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
 
     fn complete_install(root: &Path) {
         for module in super::super::native_link::EXPECTED_MODULES {
@@ -8262,12 +8364,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         fs::write(install.join("romfs").join("bf2.ard"), b"ard").unwrap();
         let exe = install.join("xc2_boot");
         fs::write(&exe, b"\x7fELF\x02\x01\x01\x00native").unwrap();
-        fs::create_dir_all(install.join("build/native")).unwrap();
-        fs::write(
-            install.join("build/native/install-manifest.json"),
-            br#"{"lift":{"main":"hash"},"link":{"main":"hash"}}"#,
-        )
-        .unwrap();
+        write_native_manifest_fixture(install, &exe, None);
         let shader_dir = install.join("app/tools/shader-cache");
         fs::create_dir_all(&shader_dir).unwrap();
         for script in ["build_cache.py", "extract_embedded.py", "ard_index.py"] {
@@ -9071,6 +9168,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         let exe = install.join("xc2_boot");
         let exe_for_runner = exe.clone();
         let install_for_runner = install.clone();
+        let runtime_for_runner = runtime_native.clone();
+        let upstream_for_runner = upstream.clone();
         let runner = FakeRunner::new(move |command| {
             let exefs = command
                 .env
@@ -9082,6 +9181,13 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             assert_eq!(command.cwd, install_for_runner);
             assert!(!install_for_runner.join("build/exefs-patched").exists());
             native_elf_with_build_id(&exe_for_runner, b"original");
+            write_fake_native_script_manifest(
+                crate::game::GameKind::Xc2,
+                &install_for_runner,
+                &runtime_for_runner,
+                &upstream_for_runner,
+                None,
+            );
             Ok(CommandOutput {
                 status: 0,
                 stdout: "native compile 1/109\nnative compile 109/109\n".into(),
@@ -9134,6 +9240,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         let exe = install.join("xc2_boot");
         let exe_for_runner = exe.clone();
         let install_for_runner = install.clone();
+        let runtime_for_runner = runtime_native.clone();
+        let upstream_for_runner = upstream.clone();
         let python_for_runner = python.clone();
         let runner = FakeRunner::new(move |command| {
             let value = command
@@ -9147,6 +9255,13 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             assert_eq!(command.cwd, install_for_runner);
             assert!(!install_for_runner.join("build/exefs-patched").exists());
             native_elf_with_build_id(&exe_for_runner, b"original");
+            write_fake_native_script_manifest(
+                crate::game::GameKind::Xc2,
+                &install_for_runner,
+                &runtime_for_runner,
+                &upstream_for_runner,
+                None,
+            );
             Ok(CommandOutput {
                 status: 0,
                 stdout: "native compile 1/109\nnative compile 109/109\n".into(),
@@ -9407,12 +9522,11 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         fs::create_dir_all(install.join("romfs")).unwrap();
         fs::write(install.join("romfs").join("bf2.ard"), b"ard-fixture").unwrap();
         fs::write(install.join("xc2_boot"), b"\x7fELF\x02\x01\x01\x00native").unwrap();
-        fs::create_dir_all(install.join("build/native")).unwrap();
-        fs::write(
-            install.join("build/native/install-manifest.json"),
-            br#"{"lift":{"main":"hash"},"link":{"main":"hash"}}"#,
-        )
-        .unwrap();
+        write_native_manifest_fixture(
+            install,
+            &install.join("xc2_boot"),
+            Some(crate::setup::native_build::NATIVE_CPU_VARIANT),
+        );
         fs::create_dir_all(install.join("exefs")).unwrap();
         for module in ["main", "rtld"] {
             fs::write(install.join("exefs").join(module), b"module").unwrap();
@@ -10497,6 +10611,9 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         let exe_for_fake = exe.clone();
         let prepare_state_for_fake = prepare_state.clone();
         let pipeline_cache_for_fake = pipeline_cache.clone();
+        let install_for_fake = install.clone();
+        let runtime_for_fake = runtime_native.clone();
+        let upstream_for_fake = upstream.clone();
         let runner = FakeRunner::new(move |command| {
             if command
                 .args
@@ -10506,6 +10623,13 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 // A real relink writes new bytes; a timestamp-only rewrite would not need a new
                 // preparation and is covered by the prepare-signature tests.
                 native_elf_with_build_id(&exe_for_fake, b"relinked");
+                write_fake_native_script_manifest(
+                    crate::game::GameKind::Xc2,
+                    &install_for_fake,
+                    &runtime_for_fake,
+                    &upstream_for_fake,
+                    None,
+                );
                 return Ok(CommandOutput {
                     status: 0,
                     stdout: "native compile 1/109\nnative compile 109/109\n".into(),
@@ -10659,6 +10783,77 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         );
     }
 
+    /// A failed after-build manifest verification stops the Setup run before the shaders step:
+    /// the prefill marker and the preparation signature stay untouched.
+    #[test]
+    fn failed_script_manifest_stops_setup_before_the_shader_prefill() {
+        let (root, runtime_native, upstream, harness, script) =
+            native_relink_fixture("script-manifest-prefill");
+        let install = &root.0;
+        let exe = install.join("xc2_boot");
+        let prepare_state = install.join("shader_cache/prepare.state");
+        let prefilled = install.join("build/prefilled");
+        let prepare_bytes = fs::read(&prepare_state).unwrap();
+        let prefilled_bytes = fs::read(&prefilled).unwrap();
+        fs::write(
+            runtime_native.join("src/relink.cpp"),
+            b"// force the link step to run\n",
+        )
+        .unwrap();
+        let exe_for_fake = exe.clone();
+        let runner = FakeRunner::new(move |command| {
+            if command
+                .args
+                .iter()
+                .any(|arg| arg.ends_with("build_native_boot.sh"))
+            {
+                native_elf_with_build_id(&exe_for_fake, b"relinked");
+                let manifest = exe_for_fake
+                    .parent()
+                    .unwrap()
+                    .join("build/native/install-manifest.json");
+                fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+                fs::write(&manifest, b"{broken").unwrap();
+                return Ok(CommandOutput {
+                    status: 0,
+                    stdout: "native compile 1/109\nnative compile 109/109\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            panic!("unexpected child {:?} {:?}", command.program, command.args);
+        });
+        let mut opts = options(false);
+        opts.resume = true;
+        opts.build_target = crate::runtime::BuildTarget::LinuxGnu;
+        opts.game = crate::game::GameKind::Xc2;
+        opts.run_upstream_doctor = false;
+        opts.shader_harness = Some(harness);
+        opts.native_runtime_root = Some(runtime_native);
+        opts.native_upstream_root = Some(upstream);
+        opts.native_build_script = Some(script);
+        let orchestrator = SetupOrchestrator {
+            runner: &runner,
+            native: NativeLinuxSetup::with_zig(install.join("zig")),
+            translation: None,
+            observer: None,
+            bootstrap_http: None,
+        };
+        let report = orchestrator.run(&request(install), &opts, &CancelToken::new());
+        assert!(!report.completed(), "{:?}", report.error);
+        let error = report.error.as_ref().expect("setup failed");
+        assert_eq!(error.step, "link");
+        assert_eq!(error.reason, SetupFailure::ManifestMismatch);
+        assert_eq!(runner.calls().len(), 1, "the prefill must not start");
+        assert_ne!(
+            report.step("shaders").unwrap().state,
+            StepRunState::Done,
+            "the shaders step must not run after a failed manifest verification"
+        );
+        assert_eq!(fs::read(&prepare_state).unwrap(), prepare_bytes);
+        assert_eq!(fs::read(&prefilled).unwrap(), prefilled_bytes);
+        assert!(!install.join("build/m3_applied.json").exists());
+    }
+
     /// The fixture the two block-translation tests share: a native install whose archive walk
     /// succeeds, and whose prefill collections are answered by each test's own fake.
     fn native_block_fixture(root: &TempDir) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
@@ -10667,12 +10862,11 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         fs::write(install.join("romfs").join("bf2.ard"), b"ard-fixture").unwrap();
         let exe = install.join("xc2_boot");
         fs::write(&exe, b"\x7fELF\x02\x01\x01\x00native").unwrap();
-        fs::create_dir_all(install.join("build/native")).unwrap();
-        fs::write(
-            install.join("build/native/install-manifest.json"),
-            br#"{"lift":{"main":"hash"},"link":{"main":"hash"}}"#,
-        )
-        .unwrap();
+        write_native_manifest_fixture(
+            install,
+            &exe,
+            Some(crate::setup::native_build::NATIVE_CPU_VARIANT),
+        );
         fs::create_dir_all(install.join("exefs")).unwrap();
         for module in ["main", "rtld"] {
             fs::write(install.join("exefs").join(module), b"module").unwrap();
@@ -10890,6 +11084,59 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             !install.join("build/prefilled").is_file(),
             "a failed prefill must not leave a resume marker behind"
         );
+    }
+
+    #[test]
+    fn shader_prefill_rejects_an_unrunnable_or_malformed_cpu_manifest_before_running() {
+        for (tag, cpu_value) in [
+            ("unknown", serde_json::json!("x86_64+unknown")),
+            ("malformed", serde_json::json!(7)),
+            ("empty", serde_json::json!("")),
+        ] {
+            let root = TempDir::new(&format!("shader-cpu-{tag}"));
+            let (harness, _cache, _exe, _missing, _block_results) = native_block_fixture(&root);
+            let install = &root.0;
+            let manifest_path = install.join("build/native/install-manifest.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+            manifest["cpu"] = cpu_value;
+            fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let runner = FakeRunner::ok();
+            let orchestrator = SetupOrchestrator {
+                runner: &runner,
+                native: NativeLinuxSetup::with_zig(install.join("zig")),
+                translation: None,
+                observer: None,
+                bootstrap_http: None,
+            };
+            let mut opts = options(false);
+            opts.build_target = crate::runtime::BuildTarget::LinuxGnu;
+            opts.shader_harness = Some(harness);
+            let mut log = Vec::new();
+            let mut tracker = ProgressTracker::default();
+            let error = orchestrator
+                .run_native_shaders(
+                    &request(install),
+                    &opts,
+                    &CancelToken::new(),
+                    &mut log,
+                    &mut tracker,
+                )
+                .expect_err("a manifest for an unusable CPU variant must fail before prefill");
+            assert_eq!(error.step, "shaders");
+            assert_eq!(error.reason, SetupFailure::ManifestMismatch);
+            assert!(
+                error
+                    .detail
+                    .contains("not verified and runnable on this processor"),
+                "{tag}: {}",
+                error.detail
+            );
+            assert!(
+                runner.calls().is_empty(),
+                "{tag}: an incompatible executable must not launch the prefill"
+            );
+        }
     }
 
     fn orchestrator_pe(subsystem: u16, dll: bool) -> Vec<u8> {
@@ -11406,6 +11653,233 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         (rt, upstream, install, script)
     }
 
+    /// Write the native manifest a real build script writes after its link, using the same
+    /// canonical fields the Rust writers and the Python wrapper produce.
+    fn write_fake_native_script_manifest(
+        game: crate::game::GameKind,
+        install: &Path,
+        runtime_native: &Path,
+        upstream: &Path,
+        cpu: Option<&str>,
+    ) {
+        use crate::setup::native_build::{
+            elf_identity_named, native_abi, native_compiler_identity_from_env, native_cpu_variant,
+            native_lift, native_link_hash_for_cpu, native_link_hash_with_closure_for_cpu,
+            native_stub_hash, nav_patch_payload,
+        };
+        let cpu: &str = match cpu {
+            Some(cpu) => cpu,
+            None => native_cpu_variant(),
+        };
+        let abi = native_abi(runtime_native).unwrap();
+        let compiler = native_compiler_identity_from_env();
+        let exe_name = game.profile().executable;
+        let exe = install.join(exe_name);
+        let artifact = elf_identity_named(&exe, exe_name).unwrap();
+        let document = match game {
+            crate::game::GameKind::Xc2 => {
+                let lift = native_lift(install).unwrap();
+                let lifted = serde_json::to_value(&lift).unwrap();
+                let stub = native_stub_hash(upstream);
+                let nav_patch = nav_patch_payload(runtime_native);
+                let closure =
+                    crate::setup::native_build::Xb2LinkIdentity::compute(runtime_native, upstream)
+                        .closure;
+                let link = native_link_hash_for_cpu(cpu, &abi, &stub, &lift, &nav_patch, &compiler);
+                serde_json::json!({
+                    "version": 1_u64,
+                    "lift": lifted,
+                    "link": link,
+                    "abi": abi,
+                    "cpu": cpu,
+                    "stub": stub,
+                    "closure": closure,
+                    "nav_patch": nav_patch,
+                    "artifact": artifact,
+                    "lift_reused_from": "build/install-manifest.json",
+                    "compiler": compiler,
+                })
+            }
+            crate::game::GameKind::Xc1 => {
+                let lift = crate::setup::xb1::xb1_verified_lift(install).unwrap();
+                let lifted = serde_json::to_value(&lift).unwrap();
+                let identity =
+                    crate::setup::xb1::Xb1LinkIdentity::compute(runtime_native, upstream);
+                let link = native_link_hash_with_closure_for_cpu(
+                    cpu,
+                    &abi,
+                    &identity.stub,
+                    &identity.closure,
+                    &lift,
+                    &compiler,
+                );
+                serde_json::json!({
+                    "version": 1_u64,
+                    "target": "xc1de",
+                    "lift": lifted,
+                    "link": link,
+                    "abi": abi,
+                    "cpu": cpu,
+                    "stub": identity.stub,
+                    "closure": identity.closure,
+                    "artifact": artifact,
+                    "lift_reused_from": format!(
+                        "{} (per-module inputs verified)",
+                        crate::setup::xb1::XB1_LIFT_RECORDS_REL
+                    ),
+                    "compiler": compiler,
+                })
+            }
+            crate::game::GameKind::Xc3 => {
+                let (_, reused_from) = crate::setup::xb3::xb3_lift_evidence(install).unwrap();
+                let lift = crate::setup::xb3::xb3_native_lift(install).unwrap();
+                let lifted = serde_json::to_value(&lift).unwrap();
+                let identity =
+                    crate::setup::xb3::Xb3LinkIdentity::compute(runtime_native, upstream);
+                let link = native_link_hash_with_closure_for_cpu(
+                    cpu,
+                    &abi,
+                    &identity.stub,
+                    &identity.closure,
+                    &lift,
+                    &compiler,
+                );
+                let reused = if reused_from == "build/install-manifest.json" {
+                    reused_from.to_string()
+                } else {
+                    format!("{reused_from} (launcher-owned; no upstream lift record present)")
+                };
+                serde_json::json!({
+                    "version": 1_u64,
+                    "target": "xc3ns2",
+                    "lift": lifted,
+                    "link": link,
+                    "abi": abi,
+                    "cpu": cpu,
+                    "stub": identity.stub,
+                    "closure": identity.closure,
+                    "artifact": artifact,
+                    "lift_reused_from": reused,
+                    "compiler": compiler,
+                })
+            }
+            crate::game::GameKind::Xcx => {
+                let lift = crate::setup::xcx::xcx_verified_lift(install).unwrap();
+                let lifted = serde_json::to_value(&lift).unwrap();
+                let identity =
+                    crate::setup::xcx::XcxLinkIdentity::compute(runtime_native, upstream);
+                let link = native_link_hash_with_closure_for_cpu(
+                    cpu,
+                    &abi,
+                    &identity.stub,
+                    &identity.closure,
+                    &lift,
+                    &compiler,
+                );
+                serde_json::json!({
+                    "version": 1_u64,
+                    "target": "xcxns2",
+                    "lift": lifted,
+                    "link": link,
+                    "abi": abi,
+                    "cpu": cpu,
+                    "stub": identity.stub,
+                    "closure": identity.closure,
+                    "artifact": artifact,
+                    "lift_reused_from": format!(
+                        "{} (per-module inputs verified)",
+                        crate::setup::xcx::XCX_LIFT_RECORDS_REL
+                    ),
+                    "compiler": compiler,
+                })
+            }
+        };
+        let path = install.join("build/native/install-manifest.json");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut bytes = serde_json::to_string_pretty(&document).unwrap();
+        bytes.push('\n');
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// Run one native ELF link with a fake build script that writes an ELF and then calls
+    /// `behavior(install, runtime_native, upstream, executable)`. The test keeps a prepare state
+    /// marker so a failed validation can prove it was neither finalized nor invalidated.
+    fn run_native_link_with_script_behavior(
+        game: crate::game::GameKind,
+        tag: &str,
+        behavior: impl Fn(&Path, &Path, &Path, &Path) + 'static,
+    ) -> (
+        TempDir,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        Result<String, SetupError>,
+        Vec<AdapterCommand>,
+    ) {
+        let root = TempDir::new(tag);
+        let (runtime_native, upstream, install, script) = native_link_title_fixture(&root.0, game);
+        let prepare_state = install.join("shader_cache/prepare.state");
+        fs::create_dir_all(prepare_state.parent().unwrap()).unwrap();
+        fs::write(&prepare_state, PREPARE_STATE.as_bytes()).unwrap();
+        fs::write(
+            install.join("build/lift-state.json"),
+            b"{\"sentinel\":true}\n",
+        )
+        .unwrap();
+        let install_for_runner = install.clone();
+        let runtime_for_runner = runtime_native.clone();
+        let upstream_for_runner = upstream.clone();
+        let runner = FakeRunner::new(move |command| {
+            if command
+                .args
+                .iter()
+                .any(|arg| arg.ends_with("build_native_boot.sh"))
+            {
+                let exe = install_for_runner.join(game.profile().executable);
+                native_elf_with_build_id(&exe, b"script-build");
+                behavior(
+                    &install_for_runner,
+                    &runtime_for_runner,
+                    &upstream_for_runner,
+                    &exe,
+                );
+                return Ok(CommandOutput {
+                    status: 0,
+                    stdout: "native compile 1/109\nnative compile 109/109\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            panic!("unexpected child {:?} {:?}", command.program, command.args);
+        });
+        let mut opts = options(false);
+        opts.game = game;
+        opts.build_target = crate::runtime::BuildTarget::LinuxGnu;
+        opts.run_upstream_doctor = false;
+        opts.native_build_script = Some(script);
+        opts.native_runtime_root = Some(runtime_native.clone());
+        opts.native_upstream_root = Some(upstream.clone());
+        let orchestrator = SetupOrchestrator {
+            runner: &runner,
+            native: NativeLinuxSetup::with_zig(install.join("zig")),
+            translation: None,
+            observer: None,
+            bootstrap_http: None,
+        };
+        let mut log = Vec::new();
+        let mut tracker = ProgressTracker::default();
+        let result = orchestrator.run_native_elf_link(
+            &request(&install),
+            &opts,
+            &CancelToken::new(),
+            &mut log,
+            &mut tracker,
+        );
+        let calls = runner.calls();
+        (root, runtime_native, upstream, install, result, calls)
+    }
+
     #[test]
     fn relink_invalidates_prepare_state_for_all_titles() {
         for game in [
@@ -11422,6 +11896,9 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             fs::write(&prepare_state, PREPARE_STATE.as_bytes()).unwrap();
             let exe = install.join(game.profile().executable);
             let exe_for_runner = exe.clone();
+            let install_for_runner = install.clone();
+            let runtime_for_runner = runtime_native.clone();
+            let upstream_for_runner = upstream.clone();
             let runner = FakeRunner::new(move |command| {
                 if command
                     .args
@@ -11429,6 +11906,13 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                     .any(|arg| arg.ends_with("build_native_boot.sh"))
                 {
                     native_elf_with_build_id(&exe_for_runner, b"relinked");
+                    write_fake_native_script_manifest(
+                        game,
+                        &install_for_runner,
+                        &runtime_for_runner,
+                        &upstream_for_runner,
+                        None,
+                    );
                     return Ok(CommandOutput {
                         status: 0,
                         stdout: "native compile 1/109\nnative compile 109/109\n".into(),
@@ -11475,6 +11959,232 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 text.contains("link: removed shader_cache/prepare.state; the shaders step runs prepare for the new executable"),
                 "{game}: {text}"
             );
+        }
+    }
+
+    fn rewrite_native_script_manifest(install: &Path, update: impl FnOnce(&mut serde_json::Value)) {
+        let path = install.join("build/native/install-manifest.json");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        update(&mut document);
+        let mut bytes = serde_json::to_string_pretty(&document).unwrap();
+        bytes.push('\n');
+        fs::write(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn script_manifest_failures_preserve_inputs_and_skip_finalize_and_prefill_for_all_titles() {
+        type Behavior = Box<dyn Fn(&Path, &Path, &Path, &Path)>;
+        for game in [
+            crate::game::GameKind::Xc1,
+            crate::game::GameKind::Xc2,
+            crate::game::GameKind::Xc3,
+            crate::game::GameKind::Xcx,
+        ] {
+            let cases: Vec<(&str, Behavior)> = vec![
+                ("missing", Box::new(|_, _, _, _| {})),
+                (
+                    "corrupt",
+                    Box::new(|install, _, _, _| {
+                        let path = install.join("build/native/install-manifest.json");
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        fs::write(path, b"{not valid json").unwrap();
+                    }),
+                ),
+                (
+                    "non-object",
+                    Box::new(|install, _, _, _| {
+                        let path = install.join("build/native/install-manifest.json");
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        fs::write(path, b"[]").unwrap();
+                    }),
+                ),
+                (
+                    "malformed-artifact",
+                    Box::new(move |install, runtime_native, upstream, _| {
+                        write_fake_native_script_manifest(
+                            game,
+                            install,
+                            runtime_native,
+                            upstream,
+                            None,
+                        );
+                        rewrite_native_script_manifest(install, |document| {
+                            document["artifact"] = serde_json::json!([]);
+                        });
+                    }),
+                ),
+                (
+                    "malformed-cpu",
+                    Box::new(move |install, runtime_native, upstream, _| {
+                        write_fake_native_script_manifest(
+                            game,
+                            install,
+                            runtime_native,
+                            upstream,
+                            None,
+                        );
+                        rewrite_native_script_manifest(install, |document| {
+                            document["cpu"] = serde_json::json!(7);
+                        });
+                    }),
+                ),
+                (
+                    "missing-cpu",
+                    Box::new(move |install, runtime_native, upstream, _| {
+                        write_fake_native_script_manifest(
+                            game,
+                            install,
+                            runtime_native,
+                            upstream,
+                            None,
+                        );
+                        rewrite_native_script_manifest(install, |document| {
+                            document.as_object_mut().unwrap().remove("cpu");
+                        });
+                    }),
+                ),
+                (
+                    "unknown-cpu",
+                    Box::new(move |install, runtime_native, upstream, _| {
+                        write_fake_native_script_manifest(
+                            game,
+                            install,
+                            runtime_native,
+                            upstream,
+                            None,
+                        );
+                        rewrite_native_script_manifest(install, |document| {
+                            document["cpu"] = serde_json::json!("x86_64+unknown");
+                        });
+                    }),
+                ),
+                (
+                    "wrong-artifact-size",
+                    Box::new(move |install, runtime_native, upstream, _| {
+                        write_fake_native_script_manifest(
+                            game,
+                            install,
+                            runtime_native,
+                            upstream,
+                            None,
+                        );
+                        rewrite_native_script_manifest(install, |document| {
+                            let size = document["artifact"]["size"].as_u64().unwrap();
+                            document["artifact"]["size"] = serde_json::json!(size + 1);
+                        });
+                    }),
+                ),
+                (
+                    "wrong-artifact-sha",
+                    Box::new(move |install, runtime_native, upstream, _| {
+                        write_fake_native_script_manifest(
+                            game,
+                            install,
+                            runtime_native,
+                            upstream,
+                            None,
+                        );
+                        rewrite_native_script_manifest(install, |document| {
+                            document["artifact"]["sha256"] = serde_json::json!("0".repeat(64));
+                        });
+                    }),
+                ),
+                (
+                    "stale-manifest-after-relink",
+                    Box::new(move |install, runtime_native, upstream, exe| {
+                        native_elf_with_build_id(exe, b"old-build");
+                        write_fake_native_script_manifest(
+                            game,
+                            install,
+                            runtime_native,
+                            upstream,
+                            None,
+                        );
+                        native_elf_with_build_id(exe, b"new-build");
+                    }),
+                ),
+                (
+                    "replaced-elf",
+                    Box::new(move |install, runtime_native, upstream, exe| {
+                        write_fake_native_script_manifest(
+                            game,
+                            install,
+                            runtime_native,
+                            upstream,
+                            None,
+                        );
+                        native_elf_with_build_id(exe, b"replaced-build");
+                    }),
+                ),
+            ];
+            for (case, behavior) in cases {
+                let expected =
+                    std::sync::Arc::new(std::sync::Mutex::new((None::<Vec<u8>>, Vec::<u8>::new())));
+                let recorder = expected.clone();
+                let wrapped =
+                    move |install: &Path, runtime_native: &Path, upstream: &Path, exe: &Path| {
+                        behavior(install, runtime_native, upstream, exe);
+                        let manifest =
+                            fs::read(install.join("build/native/install-manifest.json")).ok();
+                        let exe_bytes = fs::read(exe).unwrap();
+                        *recorder.lock().unwrap() = (manifest, exe_bytes);
+                    };
+                let (_root, _runtime_native, _upstream, install, result, calls) =
+                    run_native_link_with_script_behavior(
+                        game,
+                        &format!("manifest-failure-{}-{case}", game.label()),
+                        wrapped,
+                    );
+                let error = match result {
+                    Ok(detail) => {
+                        panic!("{game} {case}: manifest failure succeeded: {detail}")
+                    }
+                    Err(error) => error,
+                };
+                assert_eq!(
+                    error.reason,
+                    SetupFailure::ManifestMismatch,
+                    "{game} {case}: {}",
+                    error.detail
+                );
+                assert!(
+                    error.detail.contains("Native link verification failed"),
+                    "{game} {case}: {}",
+                    error.detail
+                );
+                assert_eq!(calls.len(), 1, "{game} {case}: only the build script ran");
+                let manifest_path = install.join("build/native/install-manifest.json");
+                let (expected_manifest, expected_exe) = expected.lock().unwrap().clone();
+                assert_eq!(
+                    fs::read(&manifest_path).ok(),
+                    expected_manifest,
+                    "{game} {case}: the script manifest input must be preserved"
+                );
+                assert_eq!(
+                    fs::read(install.join(game.profile().executable)).unwrap(),
+                    expected_exe,
+                    "{game} {case}: the script ELF input must be preserved"
+                );
+                assert!(
+                    !install.join("build/m3_applied.json").exists(),
+                    "{game} {case}: a failed manifest verification must not finalize the link"
+                );
+                assert_eq!(
+                    fs::read(install.join("shader_cache/prepare.state")).unwrap(),
+                    PREPARE_STATE.as_bytes(),
+                    "{game} {case}: a failed manifest verification must not invalidate the shader preparation"
+                );
+                assert!(
+                    !install.join("build/prefilled").exists(),
+                    "{game} {case}: a failed manifest verification must not prefill shaders"
+                );
+                assert_eq!(
+                    fs::read(install.join("build/lift-state.json")).unwrap(),
+                    b"{\"sentinel\":true}\n",
+                    "{game} {case}: a failed manifest verification must not write lift state"
+                );
+            }
         }
     }
 

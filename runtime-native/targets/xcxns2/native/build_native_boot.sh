@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Native Xenoblade X ELF boot: lift the four ExeFS modules, compile the boot and the game identity,
+# Native XBX ELF boot: lift the four ExeFS modules, compile the boot and the game identity,
 # recompile the lifted C++ for x86_64-linux and link one monolithic xcx_boot.
 #
-# Inputs (read-only): <install>/build/exefs-patched/, the installed nxrecomp payload and the
-# shared runtime build. Outputs: <install>/xcx_boot, <install>/build/lift/, <install>/build/native/
-# and <install>/work/native/. The script never writes to the player's ExeFS, RomFS, ini file,
-# saves or shader cache.
+# Inputs: <install>/build/exefs-patched/ (read-only), the installed nxrecomp payload, and the
+# shared runtime build (prepared here). The script installs XBX site lists and games/xcxns2/config.py
+# under <install>/app, and applies the maintained lifter correction to the installed nxrecomp
+# package.
+# Outputs: <install>/xcx_boot, <install>/build/lift/ (updated by lift_native.py),
+# <install>/build/native/ and <install>/work/native/. The boot, archives, manifest and identity are
+# published after verification, replacing the previous generation. The script never writes to the
+# player's ExeFS, RomFS, ini file, saves or shader cache.
 #
 # The ExeFS is four modules (main, sdk, subsdk0, rtld); the loader order is rtld, main, subsdk0,
 # sdk. The XBX game identity and adapter live in runtime-native/games/xcxns2; this target supplies
@@ -14,7 +18,7 @@
 #
 # Usage: XCX_INSTALL=<install> [XCX_UPSTREAM=<dir>] [XCX_PYTHON=<python>] [NXRT_GFX_BUILD=<dir>] build_native_boot.sh
 #        XCX_INSTALL=<install> build_native_boot.sh --check-boot-inputs
-#        XCX_INSTALL=<install> XCX_EXEFS=<tree> build_native_boot.sh --check-codegen-signature
+#        XCX_INSTALL=<install> build_native_boot.sh --check-codegen-signature
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -123,15 +127,21 @@ setup_toolchain() {
         '-DXCX_BUILD_STAMP="native-xcx"')
   mapfile -t FLAGS < <(codegen_flags)
   CXX="${CXX:-clang++}"
+  CPU_VARIANT="$(native_cpu_variant "$CXX")"
+  LIFT_FLAGS=("${FLAGS[@]}")
+  while IFS= read -r _cpu_flag; do
+    [[ -n "$_cpu_flag" ]] && LIFT_FLAGS+=("$_cpu_flag")
+  done < <(native_cpu_variant_flags "$CPU_VARIANT")
   resolve_boot_sources
   codegen_prepare_env
 }
 
 fill_common_identity_args() {
   ID_COMMON_ARGS=(context --title xcxns2 --rt "$RT" --install "$GAME" --runtime-build "$RUNTIME_BUILD"
-    --compiler "$CXX")
+    --compiler "$CXX" --cpu-variant "$CPU_VARIANT")
   local item src
   for item in "${FLAGS[@]}"; do ID_COMMON_ARGS+=("--flag=$item"); done
+  for item in "${LIFT_FLAGS[@]}"; do ID_COMMON_ARGS+=("--lift-flag=$item"); done
   for item in "${DEFS[@]}"; do ID_COMMON_ARGS+=("--define=$item"); done
   for item in "${INCS[@]}"; do ID_COMMON_ARGS+=("--include=$item"); done
   ID_COMMON_ARGS+=("--lift-include=-I$RT/recomp/include")
@@ -472,7 +482,7 @@ for m in "${MODULES[@]}"; do
       echo "-- lift compile: $m/$obj_name (${DEC_LIFT_OBJECT_REASON[$key]:-stale})"
       task="$STAGE/lift-tasks/$m-$base.sh"
       nxrt_write_failing_task_script "$task" "compile failed: $src" \
-        "$CXX" "${FLAGS[@]}" -I"$RT/recomp/include" -I"$dir" -MMD -MP -MF "$dep" -c "$src" -o "$obj"
+        "$CXX" "${LIFT_FLAGS[@]}" -I"$RT/recomp/include" -I"$dir" -MMD -MP -MF "$dep" -c "$src" -o "$obj"
       lift_tasks+=("$task")
       compiled=$((compiled + 1))
     fi
@@ -577,7 +587,7 @@ ln -sfn "$GAME/app" "$STAGE_INSTALL/app"
 ln -sfn "$GAME/build/lift" "$STAGE_INSTALL/build/lift"
 ln -sfn "$WORK/logs" "$STAGE_INSTALL/work/native/logs"
 "$PY" "$HERE/write_native_manifest.py" --install "$STAGE_INSTALL" --exefs "$XCX_EXEFS_PATH" \
-  --runtime-native "$RT" --upstream "$UP" --runtime-build "$RUNTIME_BUILD" --compiler "$CXX"
+  --runtime-native "$RT" --upstream "$UP" --runtime-build "$RUNTIME_BUILD" --compiler "$CXX" --cpu-variant "$CPU_VARIANT"
 verify_archives_unchanged "between the link and the manifest write"
 
 fill_common_identity_args

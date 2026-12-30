@@ -68,6 +68,11 @@ std::map<uint64_t, Fixed> g_fixed;
 std::mutex g_state_mu;                    // init / shutdown
 std::atomic<bool> g_inited{false};
 std::atomic<uint64_t> g_default_heap{0};  // bytes, from Config or [memory] heap_gb
+std::atomic<bool> g_shared_host_import_unavailable{false};
+std::atomic<bool> g_heap_private_fallback{false};
+std::atomic<uint64_t> g_heap_policy_epoch{1};
+
+void bump_heap_policy_epoch() { g_heap_policy_epoch.fetch_add(1, std::memory_order_release); }
 std::mutex g_alias_base_mu;
 std::atomic<uint64_t> g_alias_base{0};
 std::atomic<uint64_t> g_alias_guard{0};   // init()-time MEM_RESERVE holding the alias window before Vulkan/drivers load
@@ -431,6 +436,9 @@ void shutdown() {
         if (g_section) CloseHandle(g_section);
         g_section = nullptr;
         g_heap_size = 0;
+        g_heap_private_fallback.store(false, std::memory_order_release);
+        ww::set_capture_owns_vamm(false);
+        bump_heap_policy_epoch();
         g_commit_bits.clear();
         g_heap_cls.clear();
         g_committed = 0;
@@ -693,7 +701,7 @@ bool heap_create(uint64_t reserve_bytes) {
     // path is a REACTIVE fallback, only when the section or its view actually fails: the private path costs the alias views
     // every NVN pool needs. [memory] heap_section = 1 forbids the fallback (a failure is then an error), 0 forbids the
     // section.
-    auto make_private = [&](const char* why) -> bool {
+    auto make_private = [&](const char* why, bool compat = false) -> bool {
         void* p = VirtualAlloc(reinterpret_cast<void*>(kHeapBase), static_cast<SIZE_T>(size), MEM_RESERVE, PAGE_NOACCESS);
         if (reinterpret_cast<uint64_t>(p) != kHeapBase) {
             NXLOG_E(kTag, "heap_create: VirtualAlloc(MEM_RESERVE %llu MiB) at %llx failed, error %lu", static_cast<unsigned long long>(size >> 20),
@@ -702,12 +710,33 @@ bool heap_create(uint64_t reserve_bytes) {
             return false;
         }
         init_heap_tables(size);
+        g_heap_private_fallback.store(compat, std::memory_order_release);
+        bump_heap_policy_epoch();
         NXLOG_I(kTag, "heap: private memory of %llu MiB at %llx, no section (%s): no alias views, pools import at their own address",
                 static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(kHeapBase), why);
         return true;
     };
     if (mode == "0") return make_private("[memory] heap_section = 0");
     if (mode != "1" && wine) return make_private("Wine");
+    // A Linux GPU driver that refuses external import of shared mappings but accepts private memory cannot use a section
+    // for guest pools. With automatic selection, use private primary memory instead. An explicit mirror capture needs
+    // tracked section views, so an explicit capture request keeps the section path.
+    const std::string pm = nxrt::config_get_str("nvn", "pool_mirror", "on");
+    const bool pool_mirror_on = pm == "on" || pm == "1" || pm == "true";
+    const std::string mc = nxrt::config_get_str("nvn", "mirror_capture", "0");
+    const bool capture_explicit = pool_mirror_on && !mc.empty() && mc != "auto" && mc != "0" && mc != "false" && mc != "no" && mc != "off" &&
+                                  nxrt::config_get_bool("nvn", "mirror_capture", false);
+    const bool shared_unavailable = g_shared_host_import_unavailable.load(std::memory_order_acquire);
+    if (mode == "auto" && shared_unavailable) {
+        if (capture_explicit) {
+            NXLOG_W(kTag, "heap_create: shared section host import is unavailable on the selected GPU driver, but [nvn] mirror_capture requests tracked copies: keeping the shared section instead of the private fallback");
+        } else {
+            NXLOG_W(kTag, "heap_create: shared section host import is unavailable on the selected GPU driver: private memory instead (no alias or private views; pool captures disabled)");
+            return make_private("shared section host import unavailable on the selected GPU driver", true);
+        }
+    } else if (mode == "1" && shared_unavailable) {
+        NXLOG_W(kTag, "heap_create: [memory] heap_section = 1 keeps the shared section although the device probe refused its host import");
+    }
     HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
                                     static_cast<DWORD>(size >> 32), static_cast<DWORD>(size & 0xFFFFFFFFu), nullptr);
     if (!sec) {
@@ -743,6 +772,8 @@ bool heap_create(uint64_t reserve_bytes) {
     }
     g_section = sec;
     init_heap_tables(size);
+    g_heap_private_fallback.store(false, std::memory_order_release);
+    bump_heap_policy_epoch();
     NXLOG_I(kTag, "heap: section of %llu MiB, primary view at %llx", static_cast<unsigned long long>(size >> 20),
             static_cast<unsigned long long>(kHeapBase));
     return true;
@@ -756,6 +787,22 @@ bool heap_exists() {
 bool heap_has_section() {
     std::lock_guard lk(g_heap_mu);
     return g_section != nullptr;
+}
+
+void set_shared_host_import_unavailable(bool unavailable) {
+    if (g_shared_host_import_unavailable.exchange(unavailable, std::memory_order_acq_rel) != unavailable) bump_heap_policy_epoch();
+}
+
+bool shared_host_import_unavailable() {
+    return g_shared_host_import_unavailable.load(std::memory_order_acquire);
+}
+
+bool heap_private_fallback() {
+    return g_heap_private_fallback.load(std::memory_order_acquire);
+}
+
+uint64_t heap_policy_epoch() {
+    return g_heap_policy_epoch.load(std::memory_order_acquire);
 }
 
 uint64_t heap_reserved() {
@@ -796,7 +843,8 @@ bool heap_commit(uint64_t offset, uint64_t size) {
         if (!commit_pages_locked(start / kPage, eager_end / kPage)) return false;
         // commit_pages_locked skips pages whose host pages are already charged, so a recommit after heap_decommit (which
         // leaves the real bit set behind the PAGE_NOACCESS it applied) has to restore the protection itself, like Windows.
-        if (!VirtualProtect(reinterpret_cast<void*>(kHeapBase + start), eager_end - start, PAGE_READWRITE, nullptr)) {
+        DWORD old = 0;   // Windows refuses a null pointer here
+        if (!VirtualProtect(reinterpret_cast<void*>(kHeapBase + start), eager_end - start, PAGE_READWRITE, &old)) {
             NXLOG_E(kTag, "heap_commit: [%llx, +%llx) could not be made read-write", static_cast<unsigned long long>(start),
                     static_cast<unsigned long long>(eager_end - start));
             return false;

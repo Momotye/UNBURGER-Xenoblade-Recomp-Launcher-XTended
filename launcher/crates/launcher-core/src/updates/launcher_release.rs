@@ -15,7 +15,12 @@
 //! * the download is verified against the release's SHA-256 before any file next to the executable
 //!   is touched, and the candidate image is verified as an AppImage that contains the launcher;
 //! * the previous image is copied aside before the atomic rename and kept for one-click rollback;
-//! * a pending replacement is resolved on the next check, so an interrupted install converges;
+//! * state, downloads, backups and pending records belong to one normalized absolute executable
+//!   path and record the target image's SHA-256, so portable images do not share installed version
+//!   or rollback history; backups are direct regular files in the instance previous directory;
+//! * an update check is read-only for images and state files; a pending replacement is resolved
+//!   only before an explicitly consented install or rollback, so an interrupted install converges
+//!   while an unrecognized existing target is preserved for manual restoration;
 //! * a running game blocks a replacement, and no game, save, configuration or UNBURGER file is
 //!   read or written.
 //!
@@ -40,7 +45,8 @@ use crate::updates::{is_newer, parse_version, UpdateConsent};
 
 /// Product version of the launcher this build represents:
 /// `<upstream major>.<upstream minor>.<upstream patch>.<launcher revision>`. The installed version
-/// from the state file takes precedence after the first managed replacement.
+/// from a state record bound to the executable path and current image hash takes precedence after a
+/// managed replacement.
 pub const LAUNCHER_VERSION: &str = crate::version::LAUNCHER_PRODUCT_VERSION;
 
 /// Environment variable holding the release-index location. A local path is accepted for
@@ -86,6 +92,40 @@ fn path_is_safe_relative(path: &Path) -> bool {
         && path
             .components()
             .all(|component| matches!(component, Component::Normal(_)))
+}
+
+fn normalized_absolute_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.file_name().is_some() {
+                    normalized.pop();
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn regular_file_hash(path: &Path) -> Result<String, LauncherReleaseError> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(LauncherReleaseError::Refused(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    sha256_file(path)
 }
 
 /// Available bytes on the filesystem that contains `path`. The path itself may not exist yet; the
@@ -508,10 +548,22 @@ impl LauncherPaths {
     }
 
     pub fn new(executable: impl Into<PathBuf>, data_root: impl Into<PathBuf>) -> Self {
+        let executable = executable.into();
+        let normalized = normalized_absolute_path(&executable);
+        let namespace =
+            crate::updates::checksum::sha256_hex(normalized.to_string_lossy().as_bytes());
         Self {
-            executable: executable.into(),
-            state_root: data_root.into().join("launcher-release"),
+            executable,
+            state_root: data_root
+                .into()
+                .join("launcher-release")
+                .join("instances")
+                .join(namespace),
         }
+    }
+
+    fn normalized_executable(&self) -> PathBuf {
+        normalized_absolute_path(&self.executable)
     }
 
     pub fn state_file(&self) -> PathBuf {
@@ -584,6 +636,9 @@ pub struct PendingReplace {
 pub struct LauncherState {
     #[serde(default = "default_state_schema")]
     pub schema: u32,
+    /// Normalized absolute path of the managed image this record describes.
+    #[serde(default)]
+    pub executable: Option<PathBuf>,
     /// The installed release version. Missing for an image installed before this module existed.
     #[serde(default)]
     pub version: Option<String>,
@@ -604,6 +659,7 @@ impl Default for LauncherState {
     fn default() -> Self {
         Self {
             schema: STATE_SCHEMA,
+            executable: None,
             version: None,
             image_sha256: None,
             previous: None,
@@ -823,69 +879,548 @@ impl LauncherInstaller {
     }
 
     pub fn load_state(&self) -> Result<LauncherState, LauncherReleaseError> {
+        let current_hash = regular_file_hash(&self.paths.executable).ok();
+        self.load_state_with_hash(current_hash.as_deref())
+    }
+
+    fn load_state_with_hash(
+        &self,
+        current_hash: Option<&str>,
+    ) -> Result<LauncherState, LauncherReleaseError> {
+        let Some(state) = self.read_persisted_state()? else {
+            return Ok(self.current_state(current_hash));
+        };
+        if !self.state_matches_target(&state, current_hash) {
+            return Ok(self.current_state(current_hash));
+        }
+        let mut state = state;
+        if let Some(previous) = state.previous.clone() {
+            if self.verify_previous_backup(&previous, false).is_err() {
+                state.previous = None;
+            }
+        }
+        Ok(state)
+    }
+
+    fn state_layout(&self) -> Result<(PathBuf, PathBuf, PathBuf), LauncherReleaseError> {
+        let instances = self.paths.state_root.parent().ok_or_else(|| {
+            LauncherReleaseError::Refused(format!(
+                "launcher state root {} has no parent directory",
+                self.paths.state_root.display()
+            ))
+        })?;
+        let base = instances.parent().ok_or_else(|| {
+            LauncherReleaseError::Refused(format!(
+                "launcher state root {} has no launcher-release directory",
+                self.paths.state_root.display()
+            ))
+        })?;
+        if instances.file_name() != Some(std::ffi::OsStr::new("instances"))
+            || self.paths.state_root.file_name().is_none()
+        {
+            return Err(LauncherReleaseError::Refused(format!(
+                "launcher state root {} is not inside the launcher-release instances directory",
+                self.paths.state_root.display()
+            )));
+        }
+        Ok((
+            base.to_path_buf(),
+            instances.to_path_buf(),
+            self.paths.state_root.clone(),
+        ))
+    }
+
+    fn require_real_directory(path: &Path) -> Result<(), LauncherReleaseError> {
+        let metadata = fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(LauncherReleaseError::Refused(format!(
+                "{} is not a real directory",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_real_directory(path: &Path) -> Result<(), LauncherReleaseError> {
+        match fs::create_dir(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error(path, error)),
+        }
+        Self::require_real_directory(path)
+    }
+
+    fn verify_instance_directories(
+        &self,
+    ) -> Result<(PathBuf, PathBuf, PathBuf), LauncherReleaseError> {
+        let (base, instances, state_root) = self.state_layout()?;
+        Self::require_real_directory(&base)?;
+        Self::require_real_directory(&instances)?;
+        Self::require_real_directory(&state_root)?;
+        let canonical_base = fs::canonicalize(&base).map_err(|error| io_error(&base, error))?;
+        let expected_instances = canonical_base.join("instances");
+        if fs::canonicalize(&instances).map_err(|error| io_error(&instances, error))?
+            != expected_instances
+        {
+            return Err(LauncherReleaseError::Refused(format!(
+                "launcher state directory {} is outside the expected instances path",
+                instances.display()
+            )));
+        }
+        let key = state_root.file_name().ok_or_else(|| {
+            LauncherReleaseError::Refused(format!(
+                "launcher state root {} has no instance name",
+                state_root.display()
+            ))
+        })?;
+        let expected_state = expected_instances.join(key);
+        if fs::canonicalize(&state_root).map_err(|error| io_error(&state_root, error))?
+            != expected_state
+        {
+            return Err(LauncherReleaseError::Refused(format!(
+                "launcher state directory {} is not a real instance directory",
+                state_root.display()
+            )));
+        }
+        Ok((base, instances, state_root))
+    }
+
+    fn ensure_instance_directories(
+        &self,
+    ) -> Result<(PathBuf, PathBuf, PathBuf), LauncherReleaseError> {
+        let (base, instances, state_root) = self.state_layout()?;
+        fs::create_dir_all(&base).map_err(|error| io_error(&base, error))?;
+        Self::require_real_directory(&base)?;
+        Self::ensure_real_directory(&instances)?;
+        Self::ensure_real_directory(&state_root)?;
+        self.verify_instance_directories()
+    }
+
+    fn verify_managed_child_directory(&self, dir: &Path) -> Result<PathBuf, LauncherReleaseError> {
+        let (base, _, state_root) = self.verify_instance_directories()?;
+        if dir.parent() != Some(state_root.as_path()) {
+            return Err(LauncherReleaseError::Refused(format!(
+                "{} is not inside the launcher instance directory",
+                dir.display()
+            )));
+        }
+        let name = dir.file_name().ok_or_else(|| {
+            LauncherReleaseError::Refused(format!("{} has no directory name", dir.display()))
+        })?;
+        if !path_is_safe_relative(Path::new(name)) {
+            return Err(LauncherReleaseError::Refused(format!(
+                "{} is not a plain directory name",
+                dir.display()
+            )));
+        }
+        Self::require_real_directory(dir)?;
+        let canonical_base = fs::canonicalize(&base).map_err(|error| io_error(&base, error))?;
+        let key = state_root.file_name().ok_or_else(|| {
+            LauncherReleaseError::Refused(format!(
+                "launcher state root {} has no instance name",
+                state_root.display()
+            ))
+        })?;
+        let expected = canonical_base.join("instances").join(key).join(name);
+        if fs::canonicalize(dir).map_err(|error| io_error(dir, error))? != expected {
+            return Err(LauncherReleaseError::Refused(format!(
+                "{} is not a real directory inside the launcher instance",
+                dir.display()
+            )));
+        }
+        Ok(dir.to_path_buf())
+    }
+
+    fn ensure_managed_child_directory(&self, dir: &Path) -> Result<PathBuf, LauncherReleaseError> {
+        self.ensure_instance_directories()?;
+        Self::ensure_real_directory(dir)?;
+        self.verify_managed_child_directory(dir)
+    }
+
+    fn verify_previous_directory(&self) -> Result<PathBuf, LauncherReleaseError> {
+        self.verify_managed_child_directory(&self.paths.previous_dir())
+    }
+
+    fn ensure_previous_directory(&self) -> Result<PathBuf, LauncherReleaseError> {
+        self.ensure_managed_child_directory(&self.paths.previous_dir())
+    }
+
+    fn ensure_scratch_directory(&self) -> Result<PathBuf, LauncherReleaseError> {
+        self.ensure_managed_child_directory(&self.paths.scratch())
+    }
+
+    fn read_persisted_state(&self) -> Result<Option<LauncherState>, LauncherReleaseError> {
+        match fs::symlink_metadata(&self.paths.state_root) {
+            Ok(_) => {
+                self.verify_instance_directories()?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(&self.paths.state_root, error)),
+        }
         let path = self.paths.state_file();
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                let mut state: LauncherState = serde_json::from_str(&text)
-                    .map_err(|error| LauncherReleaseError::InvalidMetadata(error.to_string()))?;
-                if state.schema != STATE_SCHEMA {
-                    return Err(LauncherReleaseError::InvalidMetadata(format!(
-                        "launcher state schema {} is not supported",
-                        state.schema
-                    )));
-                }
-                if state.version.is_none() && state.image_sha256.is_none() {
-                    state.version = Some(LAUNCHER_VERSION.to_string());
-                    state.image_sha256 = sha256_file(&self.paths.executable).ok();
-                }
-                Ok(state)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let state = LauncherState {
-                    version: Some(LAUNCHER_VERSION.to_string()),
-                    image_sha256: sha256_file(&self.paths.executable).ok(),
-                    ..LauncherState::default()
-                };
-                Ok(state)
-            }
-            Err(error) => Err(io_error(&path, error)),
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(&path, error)),
+        };
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(LauncherReleaseError::InvalidMetadata(format!(
+                "launcher state {} is not a regular file",
+                path.display()
+            )));
+        }
+        let text = fs::read_to_string(&path).map_err(|error| io_error(&path, error))?;
+        let state: LauncherState = serde_json::from_str(&text)
+            .map_err(|error| LauncherReleaseError::InvalidMetadata(error.to_string()))?;
+        if state.schema != STATE_SCHEMA {
+            return Err(LauncherReleaseError::InvalidMetadata(format!(
+                "launcher state schema {} is not supported",
+                state.schema
+            )));
+        }
+        Ok(Some(state))
+    }
+
+    fn current_state(&self, current_hash: Option<&str>) -> LauncherState {
+        LauncherState {
+            executable: Some(self.paths.normalized_executable()),
+            version: Some(LAUNCHER_VERSION.to_string()),
+            image_sha256: current_hash.map(str::to_string),
+            ..LauncherState::default()
         }
     }
 
+    fn state_matches_target(&self, state: &LauncherState, current_hash: Option<&str>) -> bool {
+        let Some(version) = state.version.as_deref() else {
+            return false;
+        };
+        if parse_version(version).is_none() {
+            return false;
+        }
+        let Some(recorded_hash) = state.image_sha256.as_deref() else {
+            return false;
+        };
+        let Some(current_hash) = current_hash else {
+            return false;
+        };
+        is_sha256(recorded_hash)
+            && recorded_hash.eq_ignore_ascii_case(current_hash)
+            && state.executable.as_deref() == Some(self.paths.normalized_executable().as_path())
+    }
+
     fn save_state(&self, state: &LauncherState) -> Result<(), LauncherReleaseError> {
+        let normalized = self.paths.normalized_executable();
+        if let Some(recorded) = state.executable.as_deref() {
+            if recorded != normalized.as_path() {
+                return Err(LauncherReleaseError::Refused(
+                    "launcher state does not describe the current executable".into(),
+                ));
+            }
+        }
+        let mut persisted = state.clone();
+        persisted.executable = Some(normalized);
+        self.ensure_instance_directories()?;
         let path = self.paths.state_file();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
+        match fs::symlink_metadata(&path) {
+            Ok(metadata)
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_file() =>
+            {
+                return Err(LauncherReleaseError::Refused(format!(
+                    "launcher state {} is not a regular file",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&path, error)),
         }
         let temp = path.with_file_name(format!(".state-{}.json", unique_suffix()));
-        let text = serde_json::to_string_pretty(state)
+        let text = serde_json::to_string_pretty(&persisted)
             .map_err(|error| LauncherReleaseError::InvalidMetadata(error.to_string()))?;
-        let mut file = File::create(&temp).map_err(|error| io_error(&temp, error))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| io_error(&temp, error))?;
         file.write_all(text.as_bytes())
             .map_err(|error| io_error(&temp, error))?;
         file.sync_all().map_err(|error| io_error(&temp, error))?;
+        drop(file);
         fs::rename(&temp, &path).map_err(|error| io_error(&path, error))?;
         sync_parent(&path)
     }
 
-    /// Resolve a replacement that was interrupted. The current image is compared with the pending
-    /// identity and the retained backup, so a crash before or after the rename converges.
+    fn validate_backup_path(&self, path: &Path) -> Result<PathBuf, LauncherReleaseError> {
+        if !path.is_absolute() {
+            return Err(LauncherReleaseError::Refused(format!(
+                "the retained image path {} is not absolute",
+                path.display()
+            )));
+        }
+        let normalized = normalized_absolute_path(path);
+        if normalized != path {
+            return Err(LauncherReleaseError::Refused(format!(
+                "the retained image path {} is not normalized",
+                path.display()
+            )));
+        }
+        let previous = self.verify_previous_directory()?;
+        let previous_normalized = normalized_absolute_path(&previous);
+        if normalized.parent() != Some(previous_normalized.as_path()) {
+            return Err(LauncherReleaseError::Refused(format!(
+                "the retained image {} is not a direct child of {}",
+                normalized.display(),
+                previous.display()
+            )));
+        }
+        let name = normalized.file_name().ok_or_else(|| {
+            LauncherReleaseError::Refused(format!(
+                "the retained image {} has no file name",
+                normalized.display()
+            ))
+        })?;
+        if !path_is_safe_relative(Path::new(name)) {
+            return Err(LauncherReleaseError::Refused(format!(
+                "the retained image {} does not have a plain file name",
+                normalized.display()
+            )));
+        }
+        let metadata =
+            fs::symlink_metadata(&normalized).map_err(|error| io_error(&normalized, error))?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(LauncherReleaseError::Refused(format!(
+                "the retained image {} is not a regular file",
+                normalized.display()
+            )));
+        }
+        let canonical_previous =
+            fs::canonicalize(&previous).map_err(|error| io_error(&previous, error))?;
+        let canonical_path =
+            fs::canonicalize(&normalized).map_err(|error| io_error(&normalized, error))?;
+        if canonical_path != canonical_previous.join(name) {
+            return Err(LauncherReleaseError::Refused(format!(
+                "the retained image {} resolves outside the instance previous directory",
+                normalized.display()
+            )));
+        }
+        Ok(normalized)
+    }
+
+    fn prepare_backup_path(&self, path: &Path) -> Result<PathBuf, LauncherReleaseError> {
+        if !path.is_absolute() {
+            return Err(LauncherReleaseError::Refused(format!(
+                "the retained image path {} is not absolute",
+                path.display()
+            )));
+        }
+        let normalized = normalized_absolute_path(path);
+        if normalized != path {
+            return Err(LauncherReleaseError::Refused(format!(
+                "the retained image path {} is not normalized",
+                path.display()
+            )));
+        }
+        let previous = self.ensure_previous_directory()?;
+        let previous_normalized = normalized_absolute_path(&previous);
+        if normalized.parent() != Some(previous_normalized.as_path()) {
+            return Err(LauncherReleaseError::Refused(format!(
+                "the retained image {} is not a direct child of {}",
+                normalized.display(),
+                previous.display()
+            )));
+        }
+        let name = normalized.file_name().ok_or_else(|| {
+            LauncherReleaseError::Refused(format!(
+                "the retained image {} has no file name",
+                normalized.display()
+            ))
+        })?;
+        if !path_is_safe_relative(Path::new(name)) {
+            return Err(LauncherReleaseError::Refused(format!(
+                "the retained image {} does not have a plain file name",
+                normalized.display()
+            )));
+        }
+        match fs::symlink_metadata(&normalized) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                    return Err(LauncherReleaseError::Refused(format!(
+                        "the retained backup path {} is not a regular file",
+                        normalized.display()
+                    )));
+                }
+                let canonical_previous =
+                    fs::canonicalize(&previous).map_err(|error| io_error(&previous, error))?;
+                let canonical_path =
+                    fs::canonicalize(&normalized).map_err(|error| io_error(&normalized, error))?;
+                if canonical_path != canonical_previous.join(name) {
+                    return Err(LauncherReleaseError::Refused(format!(
+                        "the retained backup path {} resolves outside the instance previous directory",
+                        normalized.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&normalized, error)),
+        }
+        Ok(normalized)
+    }
+
+    fn verify_previous_backup(
+        &self,
+        previous: &InstalledImage,
+        verify_image: bool,
+    ) -> Result<PathBuf, LauncherReleaseError> {
+        if !is_sha256(&previous.sha256) || parse_version(&previous.version).is_none() {
+            return Err(LauncherReleaseError::Refused(format!(
+                "the retained image {} has invalid metadata",
+                previous.path.display()
+            )));
+        }
+        let backup = self.validate_backup_path(&previous.path)?;
+        let actual = sha256_file(&backup)?;
+        if !actual.eq_ignore_ascii_case(&previous.sha256) {
+            return Err(LauncherReleaseError::Verification(
+                "the retained image does not match its recorded checksum".into(),
+            ));
+        }
+        if verify_image {
+            let scratch = self.ensure_scratch_directory()?;
+            self.verifier.verify(&backup, &previous.version, &scratch)?;
+        }
+        Ok(backup)
+    }
+
+    fn write_backup(
+        &self,
+        source: &Path,
+        backup: &Path,
+        expected_sha256: &str,
+    ) -> Result<bool, LauncherReleaseError> {
+        let backup = self.prepare_backup_path(backup)?;
+        match fs::symlink_metadata(&backup) {
+            Ok(_) => {
+                let actual = sha256_file(&backup)?;
+                if actual.eq_ignore_ascii_case(expected_sha256) {
+                    return Ok(false);
+                }
+                return Err(LauncherReleaseError::Refused(format!(
+                    "the retained backup path {} already exists with different contents",
+                    backup.display()
+                )));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&backup, error)),
+        }
+        let source_metadata =
+            fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
+        if source_metadata.file_type().is_symlink() || !source_metadata.file_type().is_file() {
+            return Err(LauncherReleaseError::Refused(format!(
+                "{} is not a regular file",
+                source.display()
+            )));
+        }
+        let parent = backup.parent().ok_or_else(|| {
+            LauncherReleaseError::Refused(format!(
+                "the retained backup {} has no parent directory",
+                backup.display()
+            ))
+        })?;
+        let temp = parent.join(format!(".backup-{}.tmp", unique_suffix()));
+        let mut reader = File::open(source).map_err(|error| io_error(source, error))?;
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| io_error(&temp, error))?;
+        if let Err(error) = io::copy(&mut reader, &mut writer) {
+            let _ = fs::remove_file(&temp);
+            return Err(io_error(&temp, error));
+        }
+        if let Err(error) = writer.sync_all() {
+            let _ = fs::remove_file(&temp);
+            return Err(io_error(&temp, error));
+        }
+        drop(writer);
+        let actual = sha256_file(&temp)?;
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            let _ = fs::remove_file(&temp);
+            return Err(LauncherReleaseError::Verification(
+                "the retained backup does not match the installed image".into(),
+            ));
+        }
+        match fs::hard_link(&temp, &backup) {
+            Ok(()) => {
+                let _ = fs::remove_file(&temp);
+                sync_parent(&backup)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&temp);
+                self.validate_backup_path(&backup)?;
+                let existing = sha256_file(&backup)?;
+                if existing.eq_ignore_ascii_case(expected_sha256) {
+                    Ok(false)
+                } else {
+                    Err(LauncherReleaseError::Refused(format!(
+                        "the retained backup path {} collides with a different file",
+                        backup.display()
+                    )))
+                }
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                Err(io_error(&backup, error))
+            }
+        }
+    }
+
+    /// Resolve a replacement that was interrupted for this executable. Recovery is called before
+    /// an explicitly consented install or rollback; an update check is read-only. A crash before
+    /// the rename clears pending without replacing the current image, a crash after the rename
+    /// verifies and finalizes the new image with its verified backup, a missing executable is
+    /// restored from a verified backup, and an unrecognized existing file is preserved for manual
+    /// restoration.
     pub fn recover(&self) -> Result<Option<LauncherState>, LauncherReleaseError> {
-        let mut state = self.load_state()?;
+        let Some(mut state) = self.read_persisted_state()? else {
+            return Ok(None);
+        };
         let Some(pending) = state.pending.clone() else {
             return Ok(None);
         };
-        let current = sha256_file(&self.paths.executable).ok();
-        if current.as_deref() == Some(pending.sha256.as_str())
-            && self
-                .verifier
-                .verify(
-                    &self.paths.executable,
-                    &pending.version,
-                    &self.paths.scratch(),
-                )
-                .is_ok()
+        if !self.pending_matches_target(&state, &pending) {
+            return Err(LauncherReleaseError::Verification(format!(
+                "the pending launcher update for {} does not match the current executable or its backup paths",
+                self.paths.executable.display()
+            )));
+        }
+        let backup = self.verify_previous_backup(&pending.previous, true)?;
+        let current = match fs::symlink_metadata(&self.paths.executable) {
+            Ok(metadata)
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_file() =>
+            {
+                return Err(LauncherReleaseError::Verification(format!(
+                    "the launcher path {} is not a regular file; restore the launcher manually",
+                    self.paths.executable.display()
+                )));
+            }
+            Ok(_) => Some(regular_file_hash(&self.paths.executable)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(io_error(&self.paths.executable, error)),
+        };
+        if current
+            .as_deref()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&pending.sha256))
         {
+            let scratch = self.ensure_scratch_directory()?;
+            self.verifier
+                .verify(&self.paths.executable, &pending.version, &scratch)?;
+            if !regular_file_hash(&self.paths.executable)?.eq_ignore_ascii_case(&pending.sha256) {
+                return Err(LauncherReleaseError::Verification(format!(
+                    "the launcher image {} changed during recovery; restore the launcher manually",
+                    self.paths.executable.display()
+                )));
+            }
             state.version = Some(pending.version);
             state.image_sha256 = Some(pending.sha256);
             state.previous = Some(pending.previous);
@@ -893,10 +1428,41 @@ impl LauncherInstaller {
             self.save_state(&state)?;
             return Ok(Some(state));
         }
-        if pending.backup.is_file()
-            && sha256_file(&pending.backup).ok() == Some(pending.previous.sha256.clone())
+        if current
+            .as_deref()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&pending.previous.sha256))
         {
-            let staged = self.stage_copy(&pending.backup)?;
+            state.version = Some(pending.previous.version);
+            state.image_sha256 = Some(pending.previous.sha256);
+            state.pending = None;
+            self.save_state(&state)?;
+            return Ok(Some(state));
+        }
+        if current.is_none() {
+            let staged = self.stage_copy(&backup)?;
+            if !regular_file_hash(&staged)
+                .ok()
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&pending.previous.sha256))
+            {
+                let _ = fs::remove_file(&staged);
+                return Err(LauncherReleaseError::Verification(
+                    "the restored launcher image does not match its recorded checksum".into(),
+                ));
+            }
+            match fs::symlink_metadata(&self.paths.executable) {
+                Ok(_) => {
+                    let _ = fs::remove_file(&staged);
+                    return Err(LauncherReleaseError::Verification(format!(
+                        "the launcher path {} changed during recovery; restore the launcher manually",
+                        self.paths.executable.display()
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    let _ = fs::remove_file(&staged);
+                    return Err(io_error(&self.paths.executable, error));
+                }
+            }
             fs::rename(&staged, &self.paths.executable)
                 .map_err(|error| io_error(&self.paths.executable, error))?;
             sync_parent(&self.paths.executable)?;
@@ -907,9 +1473,32 @@ impl LauncherInstaller {
             return Ok(Some(state));
         }
         Err(LauncherReleaseError::Verification(format!(
-            "an interrupted update left {} and its backup cannot be verified; restore the launcher manually",
+            "the current launcher image {} does not match the interrupted update; restore the launcher manually",
             self.paths.executable.display()
         )))
+    }
+
+    fn pending_matches_target(&self, state: &LauncherState, pending: &PendingReplace) -> bool {
+        let normalized = self.paths.normalized_executable();
+        let Some(version) = state.version.as_deref() else {
+            return false;
+        };
+        let Some(image_sha256) = state.image_sha256.as_deref() else {
+            return false;
+        };
+        state.executable.as_deref() == Some(normalized.as_path())
+            && parse_version(version).is_some()
+            && parse_version(&pending.version).is_some()
+            && parse_version(&pending.previous.version).is_some()
+            && version == pending.previous.version
+            && is_sha256(image_sha256)
+            && image_sha256.eq_ignore_ascii_case(&pending.previous.sha256)
+            && is_sha256(&pending.sha256)
+            && is_sha256(&pending.previous.sha256)
+            && normalized_absolute_path(&pending.backup)
+                == normalized_absolute_path(&pending.previous.path)
+            && self.validate_backup_path(&pending.backup).is_ok()
+            && self.validate_backup_path(&pending.previous.path).is_ok()
     }
 
     pub fn plan(&self) -> Result<InstallPlan, LauncherReleaseError> {
@@ -960,13 +1549,15 @@ impl LauncherInstaller {
             return Err(LauncherReleaseError::ManualUpdateRequired(reason));
         }
         let _ = self.recover()?;
-        let mut state = self.load_state()?;
+        let current_hash = regular_file_hash(&self.paths.executable)?;
+        let mut state = self.load_state_with_hash(Some(&current_hash))?;
         let installed = state.installed_version();
         if !is_newer(&installed, &release.version) {
             return Err(LauncherReleaseError::NoUpdate);
         }
         self.ensure_writable(&self.paths.executable)?;
 
+        self.ensure_managed_child_directory(&self.paths.downloads())?;
         let download = self.download_path(release);
         if let Some(parent) = download.parent() {
             fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
@@ -990,31 +1581,54 @@ impl LauncherInstaller {
             });
         }
         let staged = self.stage_copy(&download)?;
-        let scratch = self.paths.scratch();
-        fs::create_dir_all(&scratch).map_err(|error| io_error(&scratch, error))?;
+        let scratch = self.ensure_scratch_directory()?;
+        if !regular_file_hash(&staged)
+            .ok()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&release.appimage.sha256))
+        {
+            let _ = fs::remove_file(&staged);
+            return Err(LauncherReleaseError::Verification(
+                "the staged image does not match the release checksum".into(),
+            ));
+        }
         if let Err(error) = self.verifier.verify(&staged, &release.version, &scratch) {
             let _ = fs::remove_file(&staged);
             return Err(error);
+        }
+        if !regular_file_hash(&staged)
+            .ok()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&release.appimage.sha256))
+        {
+            let _ = fs::remove_file(&staged);
+            return Err(LauncherReleaseError::Verification(
+                "the staged image changed during verification".into(),
+            ));
         }
 
         let previous_target = InstalledImage {
             version: installed.clone(),
             path: self.paths.executable.clone(),
-            sha256: sha256_file(&self.paths.executable)?,
+            sha256: current_hash,
         };
         let backup = self.backup_path(&previous_target);
-        if let Some(parent) = backup.parent() {
-            fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
-        }
-        if let Err(error) = fs::copy(&self.paths.executable, &backup) {
+        let backup_created =
+            match self.write_backup(&self.paths.executable, &backup, &previous_target.sha256) {
+                Ok(created) => created,
+                Err(error) => {
+                    let _ = fs::remove_file(&staged);
+                    return Err(error);
+                }
+            };
+        if !regular_file_hash(&self.paths.executable)
+            .ok()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&previous_target.sha256))
+        {
             let _ = fs::remove_file(&staged);
-            return Err(io_error(&backup, error));
-        }
-        if sha256_file(&backup)? != previous_target.sha256 {
-            let _ = fs::remove_file(&backup);
-            let _ = fs::remove_file(&staged);
+            if backup_created {
+                let _ = fs::remove_file(&backup);
+            }
             return Err(LauncherReleaseError::Verification(
-                "the retained backup does not match the installed image".into(),
+                "the installed image changed while the update was prepared".into(),
             ));
         }
 
@@ -1031,11 +1645,31 @@ impl LauncherInstaller {
         });
         self.save_state(&state)?;
 
+        let target_unchanged = regular_file_hash(&self.paths.executable)
+            .ok()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&previous_target.sha256));
+        let staged_unchanged = regular_file_hash(&staged)
+            .ok()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&release.appimage.sha256));
+        if !target_unchanged || !staged_unchanged {
+            let _ = fs::remove_file(&staged);
+            state.pending = None;
+            let cleared = self.save_state(&state).is_ok();
+            if cleared && backup_created {
+                let _ = fs::remove_file(&backup);
+            }
+            return Err(LauncherReleaseError::Verification(
+                "the target or staged image changed before replacement".into(),
+            ));
+        }
+
         if let Err(error) = fs::rename(&staged, &self.paths.executable) {
             let _ = fs::remove_file(&staged);
-            let _ = fs::remove_file(&backup);
             state.pending = None;
-            let _ = self.save_state(&state);
+            let cleared = self.save_state(&state).is_ok();
+            if cleared && backup_created {
+                let _ = fs::remove_file(&backup);
+            }
             return Err(io_error(&self.paths.executable, error));
         }
         sync_parent(&self.paths.executable)?;
@@ -1044,12 +1678,30 @@ impl LauncherInstaller {
             .verifier
             .verify(&self.paths.executable, &release.version, &scratch)
         {
-            if let Ok(restore) = self.stage_copy(&backup) {
-                let _ = fs::rename(&restore, &self.paths.executable);
+            let target_is_replaced = regular_file_hash(&self.paths.executable)
+                .ok()
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&release.appimage.sha256));
+            if target_is_replaced {
+                if let Ok(restore) = self.stage_copy(&backup) {
+                    let restore_matches = regular_file_hash(&restore)
+                        .ok()
+                        .is_some_and(|hash| hash.eq_ignore_ascii_case(&previous_target.sha256));
+                    let target_still_replaced = regular_file_hash(&self.paths.executable)
+                        .ok()
+                        .is_some_and(|hash| hash.eq_ignore_ascii_case(&release.appimage.sha256));
+                    if restore_matches
+                        && target_still_replaced
+                        && fs::rename(&restore, &self.paths.executable).is_ok()
+                    {
+                        let _ = sync_parent(&self.paths.executable);
+                        let _ = fs::remove_file(&backup);
+                        state.pending = None;
+                        let _ = self.save_state(&state);
+                    } else {
+                        let _ = fs::remove_file(&restore);
+                    }
+                }
             }
-            let _ = fs::remove_file(&backup);
-            state.pending = None;
-            let _ = self.save_state(&state);
             return Err(error);
         }
 
@@ -1082,27 +1734,40 @@ impl LauncherInstaller {
             return Err(LauncherReleaseError::ManualUpdateRequired(reason));
         }
         let _ = self.recover()?;
-        let mut state = self.load_state()?;
+        let current_hash = regular_file_hash(&self.paths.executable)?;
+        let mut state = self.load_state_with_hash(Some(&current_hash))?;
         let previous = state.previous.clone().ok_or(LauncherReleaseError::Refused(
             "no previous launcher image is retained".into(),
         ))?;
-        if !previous.path.is_file() {
-            return Err(LauncherReleaseError::Refused(format!(
-                "the retained image {} is missing",
-                previous.path.display()
-            )));
-        }
-        if sha256_file(&previous.path)? != previous.sha256 {
+        let backup = self.verify_previous_backup(&previous, true)?;
+        self.ensure_writable(&self.paths.executable)?;
+        if !regular_file_hash(&self.paths.executable)
+            .ok()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&current_hash))
+        {
             return Err(LauncherReleaseError::Verification(
-                "the retained image does not match its recorded checksum".into(),
+                "the installed image changed while the rollback was prepared".into(),
             ));
         }
-        let scratch = self.paths.scratch();
-        fs::create_dir_all(&scratch).map_err(|error| io_error(&scratch, error))?;
-        self.verifier
-            .verify(&previous.path, &previous.version, &scratch)?;
-        self.ensure_writable(&self.paths.executable)?;
-        let staged = self.stage_copy(&previous.path)?;
+        let staged = self.stage_copy(&backup)?;
+        if !regular_file_hash(&staged)
+            .ok()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&previous.sha256))
+        {
+            let _ = fs::remove_file(&staged);
+            return Err(LauncherReleaseError::Verification(
+                "the staged rollback image does not match the retained image".into(),
+            ));
+        }
+        if !regular_file_hash(&self.paths.executable)
+            .ok()
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(&current_hash))
+        {
+            let _ = fs::remove_file(&staged);
+            return Err(LauncherReleaseError::Verification(
+                "the installed image changed while the rollback was prepared".into(),
+            ));
+        }
         fs::rename(&staged, &self.paths.executable)
             .map_err(|error| io_error(&self.paths.executable, error))?;
         sync_parent(&self.paths.executable)?;
@@ -1200,15 +1865,42 @@ impl LauncherInstaller {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "launcher.AppImage".into());
         let staged = parent.join(format!(".{name}.staged-{}", unique_suffix()));
-        fs::copy(source, &staged).map_err(|error| io_error(&staged, error))?;
+        let source_metadata =
+            fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
+        if source_metadata.file_type().is_symlink() || !source_metadata.file_type().is_file() {
+            return Err(LauncherReleaseError::Refused(format!(
+                "{} is not a regular file",
+                source.display()
+            )));
+        }
+        let mut reader = File::open(source).map_err(|error| io_error(source, error))?;
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(|error| io_error(&staged, error))?;
+        if let Err(error) = io::copy(&mut reader, &mut writer) {
+            let _ = fs::remove_file(&staged);
+            return Err(io_error(&staged, error));
+        }
+        if let Err(error) = writer.sync_all() {
+            let _ = fs::remove_file(&staged);
+            return Err(io_error(&staged, error));
+        }
+        drop(writer);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
-                .map_err(|error| io_error(&staged, error))?;
+            if let Err(error) = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)) {
+                let _ = fs::remove_file(&staged);
+                return Err(io_error(&staged, error));
+            }
         }
         let file = File::open(&staged).map_err(|error| io_error(&staged, error))?;
-        file.sync_all().map_err(|error| io_error(&staged, error))?;
+        if let Err(error) = file.sync_all() {
+            let _ = fs::remove_file(&staged);
+            return Err(io_error(&staged, error));
+        }
         Ok(staged)
     }
 }
@@ -1282,7 +1974,8 @@ pub struct LauncherReleaseSnapshot {
 
 impl LauncherReleaseSnapshot {
     /// Initial state that does not read the state file or hash the running image. The first check
-    /// fills in the recorded installed version, so constructing a session stays cheap at startup.
+    /// fills in the effective installed version for this executable, so constructing a session
+    /// stays cheap at startup.
     pub fn new(installer: &LauncherInstaller, configured: bool) -> Self {
         Self {
             running: false,
@@ -1550,10 +2243,11 @@ fn run_task(
 ) {
     match task {
         Task::Check => {
-            let recovered = installer.recover();
+            let state_result = installer.load_state();
             match source.index() {
                 Ok(index) => {
-                    let state = installer.load_state().unwrap_or_default();
+                    let state_error = state_result.as_ref().err().map(|error| error.to_string());
+                    let state = state_result.unwrap_or_default();
                     let mut snapshot = inner.lock();
                     snapshot.installed_version = state.installed_version();
                     snapshot.mode = installer.paths().mode();
@@ -1561,7 +2255,7 @@ fn run_task(
                     snapshot.selected_version = None;
                     snapshot.state = LauncherReleaseRunState::Done;
                     snapshot.running = false;
-                    snapshot.error = recovered.err().map(|error| error.to_string());
+                    snapshot.error = state_error;
                     let message = match snapshot.available_version() {
                         Some(version) => format!("Launcher {version} is available."),
                         None => "The installed launcher is current.".into(),
@@ -1767,6 +2461,89 @@ mod tests {
         }
     }
 
+    fn bound_state(executable: &Path, version: &str, bytes: &[u8]) -> LauncherState {
+        LauncherState {
+            executable: Some(normalized_absolute_path(executable)),
+            version: Some(version.into()),
+            image_sha256: Some(crate::updates::checksum::sha256_hex(bytes)),
+            ..LauncherState::default()
+        }
+    }
+
+    fn write_index(path: &Path, releases: Vec<LauncherRelease>) {
+        let index = ReleaseIndex {
+            schema: RELEASE_INDEX_SCHEMA,
+            channel: Some("stable".into()),
+            releases,
+        };
+        fs::write(path, serde_json::to_string(&index).unwrap()).unwrap();
+    }
+
+    struct MutateStagedVerifier {
+        target: PathBuf,
+    }
+
+    impl ImageVerifier for MutateStagedVerifier {
+        fn verify(
+            &self,
+            image: &Path,
+            expected_version: &str,
+            scratch: &Path,
+        ) -> Result<(), LauncherReleaseError> {
+            StructuralVerifier::new().verify(image, expected_version, scratch)?;
+            if image != self.target.as_path() {
+                let mut bytes = fs::read(image).map_err(|error| io_error(image, error))?;
+                bytes.push(0);
+                fs::write(image, bytes).map_err(|error| io_error(image, error))?;
+            }
+            Ok(())
+        }
+    }
+
+    struct TargetChangingVerifier {
+        target: PathBuf,
+        replacement: Vec<u8>,
+    }
+
+    impl ImageVerifier for TargetChangingVerifier {
+        fn verify(
+            &self,
+            image: &Path,
+            expected_version: &str,
+            scratch: &Path,
+        ) -> Result<(), LauncherReleaseError> {
+            StructuralVerifier::new().verify(image, expected_version, scratch)?;
+            if image != self.target.as_path() {
+                fs::write(&self.target, &self.replacement)
+                    .map_err(|error| io_error(&self.target, error))?;
+            }
+            Ok(())
+        }
+    }
+
+    struct PostRenameFailureVerifier {
+        target: PathBuf,
+        replacement: Vec<u8>,
+    }
+
+    impl ImageVerifier for PostRenameFailureVerifier {
+        fn verify(
+            &self,
+            image: &Path,
+            expected_version: &str,
+            scratch: &Path,
+        ) -> Result<(), LauncherReleaseError> {
+            if image == self.target.as_path() {
+                fs::write(&self.target, &self.replacement)
+                    .map_err(|error| io_error(&self.target, error))?;
+                return Err(LauncherReleaseError::Verification(
+                    "simulated post-rename verification failure".into(),
+                ));
+            }
+            StructuralVerifier::new().verify(image, expected_version, scratch)
+        }
+    }
+
     struct Fixture {
         root: TempDir,
         executable: PathBuf,
@@ -1782,7 +2559,12 @@ mod tests {
             fs::write(&executable, installed).unwrap();
             let paths = LauncherPaths::new(&executable, root.0.join("data"));
             fs::create_dir_all(&paths.state_root).unwrap();
-            fs::write(paths.state_file(), br#"{"schema":1,"version":"0.3.6"}"#).unwrap();
+            let state = bound_state(&executable, "0.3.6", installed);
+            fs::write(
+                paths.state_file(),
+                serde_json::to_string_pretty(&state).unwrap(),
+            )
+            .unwrap();
             Self {
                 root,
                 executable,
@@ -2132,7 +2914,12 @@ mod tests {
         // missing state file reports the current product version, so when the fixture release
         // matches it the install would return "no update" before the writability check runs.
         fs::create_dir_all(&paths.state_root).unwrap();
-        fs::write(paths.state_file(), br#"{"schema":1,"version":"0.3.6"}"#).unwrap();
+        let state = bound_state(&executable, "0.3.6", &image("old"));
+        fs::write(
+            paths.state_file(),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
         let installer = LauncherInstaller::with_parts(
             paths,
             Box::new(FakeHttp::new(image("new"))),
@@ -2207,9 +2994,39 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_interrupted_image_is_restored_from_the_backup() {
+    fn an_unrecognized_interrupted_image_is_preserved_for_manual_restore() {
         let old = image("old");
-        let fixture = Fixture::new("recover-restore", &old);
+        let fixture = Fixture::new("recover-manual", &old);
+        let installer = fixture.installer(image("new"));
+        let backup = fixture.paths.previous_dir().join("backup.AppImage");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, &old).unwrap();
+        let mut state = installer.load_state().unwrap();
+        state.pending = Some(PendingReplace {
+            version: "0.3.7".into(),
+            sha256: crate::updates::checksum::sha256_hex(&image("new")),
+            backup: backup.clone(),
+            previous: InstalledImage {
+                version: "0.3.6".into(),
+                path: backup.clone(),
+                sha256: crate::updates::checksum::sha256_hex(&old),
+            },
+        });
+        let unknown = b"owner replacement bytes".to_vec();
+        fs::write(&fixture.executable, &unknown).unwrap();
+        installer.save_state(&state).unwrap();
+        let state_before = fs::read(fixture.paths.state_file()).unwrap();
+        let error = installer.recover().unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fixture.read(), unknown);
+        assert_eq!(fs::read(fixture.paths.state_file()).unwrap(), state_before);
+        assert_eq!(fs::read(&backup).unwrap(), old);
+    }
+
+    #[test]
+    fn a_missing_interrupted_image_is_restored_from_the_backup() {
+        let old = image("old");
+        let fixture = Fixture::new("recover-missing", &old);
         let installer = fixture.installer(image("new"));
         let backup = fixture.paths.previous_dir().join("backup.AppImage");
         fs::create_dir_all(backup.parent().unwrap()).unwrap();
@@ -2225,10 +3042,11 @@ mod tests {
                 sha256: crate::updates::checksum::sha256_hex(&old),
             },
         });
-        fs::write(&fixture.executable, b"truncated").unwrap();
         installer.save_state(&state).unwrap();
+        fs::remove_file(&fixture.executable).unwrap();
         let recovered = installer.recover().unwrap().unwrap();
         assert_eq!(recovered.version.as_deref(), Some("0.3.6"));
+        assert!(recovered.pending.is_none());
         assert_eq!(fixture.read(), old);
     }
 
@@ -2295,7 +3113,719 @@ mod tests {
         assert!(session.install_version("0.3.7", granted()));
         let snapshot = session.wait();
         assert_eq!(snapshot.state, LauncherReleaseRunState::Done);
-        assert_eq!(snapshot.outcome.unwrap().version, "0.3.7");
+        assert_eq!(snapshot.outcome.as_ref().unwrap().version, "0.3.7");
+        assert_eq!(snapshot.installed_version, "0.3.7");
         assert_eq!(fixture.read(), new);
+        assert!(session.rollback(granted()));
+        let snapshot = session.wait();
+        assert_eq!(snapshot.state, LauncherReleaseRunState::Done);
+        assert_eq!(snapshot.installed_version, "0.3.6");
+        assert!(snapshot.outcome.as_ref().unwrap().rolled_back);
+        assert_eq!(fixture.read(), old);
+    }
+
+    #[test]
+    fn two_images_with_the_same_file_name_use_separate_state_namespaces() {
+        let root = TempDir::new("namespaces");
+        let first_dir = root.0.join("first");
+        let second_dir = root.0.join("second");
+        fs::create_dir_all(&first_dir).unwrap();
+        fs::create_dir_all(&second_dir).unwrap();
+        let name = "Xenoblade-Recomp-Launcher-0.3.6-x86_64.AppImage";
+        let first = first_dir.join(name);
+        let second = second_dir.join(name);
+        fs::write(&first, image("first")).unwrap();
+        fs::write(&second, image("second")).unwrap();
+        let first_paths = LauncherPaths::new(&first, root.0.join("data"));
+        let second_paths = LauncherPaths::new(&second, root.0.join("data"));
+        assert_ne!(first_paths.state_file(), second_paths.state_file());
+        assert_ne!(first_paths.previous_dir(), second_paths.previous_dir());
+        let dotted = first_dir.join(".").join(name);
+        let dotted_paths = LauncherPaths::new(&dotted, root.0.join("data"));
+        assert_eq!(first_paths.state_file(), dotted_paths.state_file());
+    }
+
+    #[test]
+    fn a_legacy_shared_state_does_not_offer_an_older_release_or_allow_downgrade() {
+        let root = TempDir::new("legacy-shared");
+        let executable = root
+            .0
+            .join("Xenoblade-Recomp-Launcher-0.3.6-x86_64.AppImage");
+        let current = image("current-0.4.0.12");
+        let older = image("older-0.4.0.11");
+        fs::write(&executable, &current).unwrap();
+        let paths = LauncherPaths::new(&executable, root.0.join("data"));
+        let legacy_root = root.0.join("data/launcher-release");
+        fs::create_dir_all(&legacy_root).unwrap();
+        let legacy_state = legacy_root.join("state.json");
+        let legacy_bytes = br#"{"schema":1,"version":"0.4.0.6"}"#;
+        fs::write(&legacy_state, legacy_bytes).unwrap();
+        let installer = LauncherInstaller::with_parts(
+            paths.clone(),
+            Box::new(FakeHttp::new(older.clone())),
+            Box::new(StructuralVerifier::new()),
+        );
+        let state = installer.load_state().unwrap();
+        assert_eq!(state.version.as_deref(), Some(LAUNCHER_VERSION));
+        assert_eq!(
+            state.executable.as_deref(),
+            Some(normalized_absolute_path(&executable).as_path())
+        );
+        let plan = installer.plan().unwrap();
+        assert_eq!(plan.installed_version, LAUNCHER_VERSION);
+        assert!(plan.previous_version.is_none());
+        let index_path = root.0.join("index.json");
+        write_index(
+            &index_path,
+            vec![
+                release("0.4.0.6", &image("older-0.4.0.6")),
+                release("0.4.0.11", &older),
+            ],
+        );
+        let session_installer = LauncherInstaller::with_parts(
+            paths.clone(),
+            Box::new(FakeHttp::new(older.clone())),
+            Box::new(StructuralVerifier::new()),
+        );
+        let mut session = LauncherReleaseSession::new(
+            session_installer,
+            Box::new(FileReleaseSource::new(index_path)),
+            true,
+        );
+        assert!(session.check());
+        let snapshot = session.wait();
+        assert_eq!(snapshot.state, LauncherReleaseRunState::Done);
+        assert_eq!(snapshot.installed_version, LAUNCHER_VERSION);
+        assert!(snapshot.available_version().is_none());
+        assert_eq!(snapshot.message, "The installed launcher is current.");
+        assert_eq!(fs::read(&executable).unwrap(), current);
+        assert_eq!(fs::read(&legacy_state).unwrap(), legacy_bytes.as_slice());
+        assert!(!paths.state_file().exists());
+        assert!(!paths.downloads().exists());
+        let error = installer
+            .install(&release("0.4.0.11", &older), granted(), &mut |_| {
+                DownloadControl::Continue
+            })
+            .unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::NoUpdate));
+        assert_eq!(fs::read(&executable).unwrap(), current);
+        assert_eq!(fs::read(&legacy_state).unwrap(), legacy_bytes.as_slice());
+        assert!(!paths.downloads().exists());
+    }
+
+    #[test]
+    fn missing_hash_corrupt_and_foreign_state_are_not_trusted() {
+        let root = TempDir::new("untrusted-state");
+        let executable = root
+            .0
+            .join("Xenoblade-Recomp-Launcher-0.3.6-x86_64.AppImage");
+        let bytes = image("current-0.4.0.12");
+        let older = image("older-0.4.0.11");
+        fs::write(&executable, &bytes).unwrap();
+        let paths = LauncherPaths::new(&executable, root.0.join("data"));
+        fs::create_dir_all(&paths.state_root).unwrap();
+        let installer = LauncherInstaller::with_parts(
+            paths.clone(),
+            Box::new(FakeHttp::new(older.clone())),
+            Box::new(StructuralVerifier::new()),
+        );
+
+        let version_only = br#"{"schema":1,"version":"0.4.0.6"}"#;
+        fs::write(paths.state_file(), version_only).unwrap();
+        assert_eq!(
+            installer.load_state().unwrap().installed_version(),
+            LAUNCHER_VERSION
+        );
+        assert_eq!(
+            installer.plan().unwrap().installed_version,
+            LAUNCHER_VERSION
+        );
+        let error = installer
+            .install(&release("0.4.0.11", &older), granted(), &mut |_| {
+                DownloadControl::Continue
+            })
+            .unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::NoUpdate));
+        assert_eq!(
+            fs::read(paths.state_file()).unwrap(),
+            version_only.as_slice()
+        );
+        assert_eq!(fs::read(&executable).unwrap(), bytes);
+
+        let foreign = bound_state(&executable, "0.4.0.6", &image("other"));
+        let foreign_bytes = serde_json::to_string_pretty(&foreign).unwrap();
+        fs::write(paths.state_file(), &foreign_bytes).unwrap();
+        assert_eq!(
+            installer.load_state().unwrap().installed_version(),
+            LAUNCHER_VERSION
+        );
+        assert!(installer.plan().unwrap().previous_version.is_none());
+        assert_eq!(
+            fs::read(paths.state_file()).unwrap(),
+            foreign_bytes.as_bytes()
+        );
+
+        let other_executable = root.0.join("other.AppImage");
+        let wrong_path = bound_state(&other_executable, "0.4.0.6", &bytes);
+        let wrong_path_bytes = serde_json::to_string_pretty(&wrong_path).unwrap();
+        fs::write(paths.state_file(), &wrong_path_bytes).unwrap();
+        assert_eq!(
+            installer.load_state().unwrap().installed_version(),
+            LAUNCHER_VERSION
+        );
+
+        fs::write(paths.state_file(), b"{not json").unwrap();
+        let index_path = root.0.join("index.json");
+        write_index(&index_path, vec![release("0.4.0.11", &older)]);
+        let session_installer = LauncherInstaller::with_parts(
+            paths.clone(),
+            Box::new(FakeHttp::new(older.clone())),
+            Box::new(StructuralVerifier::new()),
+        );
+        let mut session = LauncherReleaseSession::new(
+            session_installer,
+            Box::new(FileReleaseSource::new(index_path)),
+            true,
+        );
+        assert!(session.check());
+        let snapshot = session.wait();
+        assert_eq!(snapshot.state, LauncherReleaseRunState::Done);
+        assert_eq!(snapshot.installed_version, LAUNCHER_VERSION);
+        assert!(snapshot.available_version().is_none());
+        assert!(snapshot.error.is_some());
+        assert_eq!(fs::read(paths.state_file()).unwrap(), b"{not json");
+        let error = installer
+            .install(&release("0.4.0.11", &older), granted(), &mut |_| {
+                DownloadControl::Continue
+            })
+            .unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::InvalidMetadata(_)));
+        assert_eq!(fs::read(&executable).unwrap(), bytes);
+    }
+
+    #[test]
+    fn foreign_pending_records_do_not_replace_another_image() {
+        let root = TempDir::new("foreign-pending");
+        let first_dir = root.0.join("first");
+        let second_dir = root.0.join("second");
+        fs::create_dir_all(&first_dir).unwrap();
+        fs::create_dir_all(&second_dir).unwrap();
+        let name = "Xenoblade-Recomp-Launcher-0.3.6-x86_64.AppImage";
+        let first = first_dir.join(name);
+        let second = second_dir.join(name);
+        let old = image("old");
+        let new = image("new");
+        let current = image("current-0.4.0.12");
+        fs::write(&first, &old).unwrap();
+        fs::write(&second, &current).unwrap();
+        let first_paths = LauncherPaths::new(&first, root.0.join("data"));
+        let second_paths = LauncherPaths::new(&second, root.0.join("data"));
+        let backup = first_paths.previous_dir().join("backup.AppImage");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, &old).unwrap();
+        let mut first_state = bound_state(&first, "0.3.6", &old);
+        first_state.pending = Some(PendingReplace {
+            version: "0.3.7".into(),
+            sha256: crate::updates::checksum::sha256_hex(&new),
+            backup: backup.clone(),
+            previous: InstalledImage {
+                version: "0.3.6".into(),
+                path: backup.clone(),
+                sha256: crate::updates::checksum::sha256_hex(&old),
+            },
+        });
+        fs::create_dir_all(&first_paths.state_root).unwrap();
+        let first_state_bytes = serde_json::to_string_pretty(&first_state).unwrap();
+        fs::write(first_paths.state_file(), &first_state_bytes).unwrap();
+        let legacy_root = root.0.join("data/launcher-release");
+        fs::create_dir_all(&legacy_root).unwrap();
+        let legacy_state = legacy_root.join("state.json");
+        fs::write(&legacy_state, &first_state_bytes).unwrap();
+        let second_installer = LauncherInstaller::with_parts(
+            second_paths.clone(),
+            Box::new(FakeHttp::new(new.clone())),
+            Box::new(StructuralVerifier::new()),
+        );
+        assert_eq!(
+            second_installer.load_state().unwrap().installed_version(),
+            LAUNCHER_VERSION
+        );
+        assert!(second_installer.recover().unwrap().is_none());
+        assert_eq!(fs::read(&second).unwrap(), current);
+        assert_eq!(
+            fs::read(&legacy_state).unwrap(),
+            first_state_bytes.as_bytes()
+        );
+        assert!(!second_paths.state_file().exists());
+        fs::create_dir_all(&second_paths.state_root).unwrap();
+        fs::write(second_paths.state_file(), &first_state_bytes).unwrap();
+        let error = second_installer.recover().unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fs::read(&second).unwrap(), current);
+        assert_eq!(
+            fs::read(second_paths.state_file()).unwrap(),
+            first_state_bytes.as_bytes()
+        );
+        let error = second_installer
+            .install(&release("0.3.7", &new), granted(), &mut |_| {
+                DownloadControl::Continue
+            })
+            .unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fs::read(&second).unwrap(), current);
+        assert_eq!(
+            fs::read(first_paths.state_file()).unwrap(),
+            first_state_bytes.as_bytes()
+        );
+        assert_eq!(fs::read(&backup).unwrap(), old);
+    }
+
+    #[test]
+    fn an_update_check_is_read_only_with_pending_state_and_offline_source() {
+        let old = image("old");
+        let new = image("new");
+        let fixture = Fixture::new("check-readonly", &old);
+        let installer = fixture.installer(new.clone());
+        let release_new = release("0.3.7", &new);
+        let backup = fixture.paths.previous_dir().join("backup.AppImage");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, &old).unwrap();
+        let mut state = installer.load_state().unwrap();
+        state.pending = Some(PendingReplace {
+            version: release_new.version.clone(),
+            sha256: release_new.appimage.sha256.clone(),
+            backup: backup.clone(),
+            previous: InstalledImage {
+                version: "0.3.6".into(),
+                path: backup.clone(),
+                sha256: crate::updates::checksum::sha256_hex(&old),
+            },
+        });
+        fs::write(&fixture.executable, &new).unwrap();
+        installer.save_state(&state).unwrap();
+        let state_before = fs::read(fixture.paths.state_file()).unwrap();
+        let target_before = fixture.read();
+        let missing_index = fixture.root.0.join("missing-index.json");
+        let session_installer = fixture.installer(new.clone());
+        let mut session = LauncherReleaseSession::new(
+            session_installer,
+            Box::new(FileReleaseSource::new(missing_index)),
+            true,
+        );
+        assert!(session.check());
+        let snapshot = session.wait();
+        assert_eq!(snapshot.state, LauncherReleaseRunState::Failed);
+        assert_eq!(fixture.read(), target_before);
+        assert_eq!(fs::read(fixture.paths.state_file()).unwrap(), state_before);
+        assert!(!fixture.paths.downloads().exists());
+        assert!(!fixture.paths.scratch().exists());
+        let index_path = fixture.root.0.join("index.json");
+        write_index(
+            &index_path,
+            vec![release("0.4.0.13", &image("newer-0.4.0.13"))],
+        );
+        let session_installer = fixture.installer(new.clone());
+        let mut session = LauncherReleaseSession::new(
+            session_installer,
+            Box::new(FileReleaseSource::new(index_path)),
+            true,
+        );
+        assert!(session.check());
+        let snapshot = session.wait();
+        assert_eq!(snapshot.state, LauncherReleaseRunState::Done);
+        assert_eq!(snapshot.installed_version, LAUNCHER_VERSION);
+        assert_eq!(snapshot.available_version(), Some("0.4.0.13"));
+        assert_eq!(fixture.read(), target_before);
+        assert_eq!(fs::read(fixture.paths.state_file()).unwrap(), state_before);
+        assert!(!fixture.paths.downloads().exists());
+        assert!(!fixture.paths.scratch().exists());
+    }
+
+    #[test]
+    fn a_pending_update_before_the_rename_clears_without_replacing_the_current_image() {
+        let old = image("old");
+        let new = image("new");
+        let fixture = Fixture::new("recover-before", &old);
+        let installer = fixture.installer(new.clone());
+        let release_new = release("0.3.7", &new);
+        let mut state = installer.load_state().unwrap();
+        let backup = fixture.paths.previous_dir().join("backup.AppImage");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, &old).unwrap();
+        state.pending = Some(PendingReplace {
+            version: release_new.version.clone(),
+            sha256: release_new.appimage.sha256.clone(),
+            backup: backup.clone(),
+            previous: InstalledImage {
+                version: "0.3.6".into(),
+                path: backup.clone(),
+                sha256: crate::updates::checksum::sha256_hex(&old),
+            },
+        });
+        installer.save_state(&state).unwrap();
+        let recovered = installer.recover().unwrap().unwrap();
+        assert_eq!(recovered.version.as_deref(), Some("0.3.6"));
+        assert!(recovered.pending.is_none());
+        assert_eq!(fixture.read(), old);
+        assert!(backup.is_file());
+    }
+
+    #[test]
+    fn recovery_refuses_an_unknown_current_image_and_unsafe_backup_paths() {
+        let old = image("old");
+        let new = image("new");
+        let newer = image("newer-0.4.0.12");
+        let fixture = Fixture::new("recover-unknown", &old);
+        let installer = fixture.installer(new.clone());
+        let backup = fixture.paths.previous_dir().join("backup.AppImage");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, &old).unwrap();
+        let mut state = installer.load_state().unwrap();
+        state.pending = Some(PendingReplace {
+            version: "0.3.7".into(),
+            sha256: crate::updates::checksum::sha256_hex(&new),
+            backup: backup.clone(),
+            previous: InstalledImage {
+                version: "0.3.6".into(),
+                path: backup.clone(),
+                sha256: crate::updates::checksum::sha256_hex(&old),
+            },
+        });
+        fs::write(&fixture.executable, &newer).unwrap();
+        installer.save_state(&state).unwrap();
+        let state_before = fs::read(fixture.paths.state_file()).unwrap();
+        let error = installer.recover().unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fixture.read(), newer);
+        assert_eq!(fs::read(fixture.paths.state_file()).unwrap(), state_before);
+        assert_eq!(fs::read(&backup).unwrap(), old);
+        let outside = fixture.root.0.join("outside-backup.AppImage");
+        fs::write(&outside, &old).unwrap();
+        let mut unsafe_state = state.clone();
+        unsafe_state.pending = Some(PendingReplace {
+            version: "0.3.7".into(),
+            sha256: crate::updates::checksum::sha256_hex(&new),
+            backup: outside.clone(),
+            previous: InstalledImage {
+                version: "0.3.6".into(),
+                path: outside.clone(),
+                sha256: crate::updates::checksum::sha256_hex(&old),
+            },
+        });
+        let unsafe_bytes = serde_json::to_string_pretty(&unsafe_state).unwrap();
+        fs::write(fixture.paths.state_file(), &unsafe_bytes).unwrap();
+        fs::write(&fixture.executable, &old).unwrap();
+        let error = installer.recover().unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fixture.read(), old);
+        assert_eq!(
+            fs::read(fixture.paths.state_file()).unwrap(),
+            unsafe_bytes.as_bytes()
+        );
+        assert_eq!(fs::read(&outside).unwrap(), old);
+    }
+
+    #[test]
+    fn a_replaced_target_reports_new_version_and_supports_rollback_before_restart() {
+        let old = image("old");
+        let new = image("new");
+        let fixture = Fixture::new("replaced-version", &old);
+        let installer = fixture.installer(new.clone());
+        let release_new = release("0.3.7", &new);
+        let outcome = installer
+            .install(&release_new, granted(), &mut |_| DownloadControl::Continue)
+            .unwrap();
+        assert_eq!(outcome.version, "0.3.7");
+        let state = installer.load_state().unwrap();
+        assert_eq!(state.version.as_deref(), Some("0.3.7"));
+        assert_eq!(
+            state.executable.as_deref(),
+            Some(normalized_absolute_path(&fixture.executable).as_path())
+        );
+        let plan = installer.plan().unwrap();
+        assert_eq!(plan.installed_version, "0.3.7");
+        assert_eq!(plan.previous_version.as_deref(), Some("0.3.6"));
+        assert_eq!(plan.state, fixture.paths.state_file());
+        let index_path = fixture.root.0.join("index.json");
+        write_index(
+            &index_path,
+            vec![release_new.clone(), release("0.3.6", &old)],
+        );
+        let session_installer = fixture.installer(new.clone());
+        let mut session = LauncherReleaseSession::new(
+            session_installer,
+            Box::new(FileReleaseSource::new(index_path)),
+            true,
+        );
+        assert!(session.check());
+        let snapshot = session.wait();
+        assert_eq!(snapshot.installed_version, "0.3.7");
+        assert!(snapshot.available_version().is_none());
+        let rollback = installer.rollback(granted()).unwrap();
+        assert_eq!(rollback.version, "0.3.6");
+        assert_eq!(fixture.read(), old);
+        let state = installer.load_state().unwrap();
+        assert_eq!(state.version.as_deref(), Some("0.3.6"));
+        assert!(state.previous.is_none());
+    }
+
+    #[test]
+    fn recovery_requires_pending_backup_and_previous_path_to_agree() {
+        let old = image("old");
+        let new = image("new");
+        let fixture = Fixture::new("pending-mismatch", &old);
+        let installer = fixture.installer(new.clone());
+        let release_new = release("0.3.7", &new);
+        let backup_a = fixture.paths.previous_dir().join("backup-a.AppImage");
+        let backup_b = fixture.paths.previous_dir().join("backup-b.AppImage");
+        fs::create_dir_all(backup_a.parent().unwrap()).unwrap();
+        fs::write(&backup_a, &old).unwrap();
+        fs::write(&backup_b, &old).unwrap();
+        let mut state = installer.load_state().unwrap();
+        state.pending = Some(PendingReplace {
+            version: release_new.version.clone(),
+            sha256: release_new.appimage.sha256.clone(),
+            backup: backup_a.clone(),
+            previous: InstalledImage {
+                version: "0.3.6".into(),
+                path: backup_b.clone(),
+                sha256: crate::updates::checksum::sha256_hex(&old),
+            },
+        });
+        fs::write(&fixture.executable, &new).unwrap();
+        installer.save_state(&state).unwrap();
+        let state_before = fs::read(fixture.paths.state_file()).unwrap();
+        let error = installer.recover().unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fixture.read(), new);
+        assert_eq!(fs::read(fixture.paths.state_file()).unwrap(), state_before);
+        let corrupt = PendingReplace {
+            version: release_new.version.clone(),
+            sha256: release_new.appimage.sha256.clone(),
+            backup: backup_a.clone(),
+            previous: InstalledImage {
+                version: "0.3.6".into(),
+                path: backup_a.clone(),
+                sha256: crate::updates::checksum::sha256_hex(&old),
+            },
+        };
+        state.pending = Some(corrupt);
+        installer.save_state(&state).unwrap();
+        fs::write(&backup_a, b"not the old image").unwrap();
+        let state_before = fs::read(fixture.paths.state_file()).unwrap();
+        let error = installer.recover().unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fixture.read(), new);
+        assert_eq!(fs::read(fixture.paths.state_file()).unwrap(), state_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_rejects_symlinked_backup_and_previous_directory_paths() {
+        use std::os::unix::fs::symlink;
+        let old = image("old");
+        let new = image("new");
+        let release_new = release("0.3.7", &new);
+        let fixture = Fixture::new("recover-symlink", &old);
+        let installer = fixture.installer(new.clone());
+        let previous_dir = fixture.paths.previous_dir();
+        fs::create_dir_all(&previous_dir).unwrap();
+        let outside = fixture.root.0.join("outside-old.AppImage");
+        fs::write(&outside, &old).unwrap();
+        let link_backup = previous_dir.join("backup-link.AppImage");
+        symlink(&outside, &link_backup).unwrap();
+        let mut state = installer.load_state().unwrap();
+        state.pending = Some(PendingReplace {
+            version: release_new.version.clone(),
+            sha256: release_new.appimage.sha256.clone(),
+            backup: link_backup.clone(),
+            previous: InstalledImage {
+                version: "0.3.6".into(),
+                path: link_backup,
+                sha256: crate::updates::checksum::sha256_hex(&old),
+            },
+        });
+        fs::write(&fixture.executable, &new).unwrap();
+        installer.save_state(&state).unwrap();
+        let state_before = fs::read(fixture.paths.state_file()).unwrap();
+        let error = installer.recover().unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fixture.read(), new);
+        assert_eq!(fs::read(fixture.paths.state_file()).unwrap(), state_before);
+        assert_eq!(fs::read(&outside).unwrap(), old);
+
+        let fixture = Fixture::new("recover-symlink-dir", &old);
+        let installer = fixture.installer(new.clone());
+        let previous_dir = fixture.paths.previous_dir();
+        let outside_dir = fixture.root.0.join("outside-previous");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_backup = outside_dir.join("backup.AppImage");
+        fs::write(&outside_backup, &old).unwrap();
+        symlink(&outside_dir, &previous_dir).unwrap();
+        let mut state = installer.load_state().unwrap();
+        state.pending = Some(PendingReplace {
+            version: release_new.version,
+            sha256: release_new.appimage.sha256,
+            backup: previous_dir.join("backup.AppImage"),
+            previous: InstalledImage {
+                version: "0.3.6".into(),
+                path: previous_dir.join("backup.AppImage"),
+                sha256: crate::updates::checksum::sha256_hex(&old),
+            },
+        });
+        fs::write(&fixture.executable, &new).unwrap();
+        installer.save_state(&state).unwrap();
+        let state_before = fs::read(fixture.paths.state_file()).unwrap();
+        let error = installer.recover().unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fixture.read(), new);
+        assert_eq!(fs::read(fixture.paths.state_file()).unwrap(), state_before);
+        assert_eq!(fs::read(&outside_backup).unwrap(), old);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_refuses_symlinked_or_colliding_backup_path_before_writing() {
+        use std::os::unix::fs::symlink;
+        let old = image("old");
+        let new = image("new");
+        let fixture = Fixture::new("backup-collision-link", &old);
+        let installer = fixture.installer(new.clone());
+        let backup = installer.backup_path(&InstalledImage {
+            version: "0.3.6".into(),
+            path: fixture.executable.clone(),
+            sha256: crate::updates::checksum::sha256_hex(&old),
+        });
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        let outside = fixture.root.0.join("outside-backup-target");
+        fs::write(&outside, b"keep me").unwrap();
+        symlink(&outside, &backup).unwrap();
+        let error = installer
+            .install(&release("0.3.7", &new), granted(), &mut |_| {
+                DownloadControl::Continue
+            })
+            .unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Refused(_)));
+        assert_eq!(fixture.read(), old);
+        assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+        assert!(installer.load_state().unwrap().pending.is_none());
+
+        let fixture = Fixture::new("backup-collision-file", &old);
+        let installer = fixture.installer(new.clone());
+        let backup = installer.backup_path(&InstalledImage {
+            version: "0.3.6".into(),
+            path: fixture.executable.clone(),
+            sha256: crate::updates::checksum::sha256_hex(&old),
+        });
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, b"collision").unwrap();
+        let error = installer
+            .install(&release("0.3.7", &new), granted(), &mut |_| {
+                DownloadControl::Continue
+            })
+            .unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Refused(_)));
+        assert_eq!(fixture.read(), old);
+        assert_eq!(fs::read(&backup).unwrap(), b"collision");
+        assert!(installer.load_state().unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn install_rechecks_staged_identity_after_verification() {
+        let old = image("old");
+        let new = image("new");
+        let fixture = Fixture::new("staged-identity", &old);
+        let installer = LauncherInstaller::with_parts(
+            fixture.paths.clone(),
+            Box::new(FakeHttp::new(new.clone())),
+            Box::new(MutateStagedVerifier {
+                target: fixture.executable.clone(),
+            }),
+        );
+        let error = installer
+            .install(&release("0.3.7", &new), granted(), &mut |_| {
+                DownloadControl::Continue
+            })
+            .unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fixture.read(), old);
+        assert!(installer.load_state().unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn install_preserves_an_executor_changed_during_staging() {
+        let old = image("old");
+        let new = image("new");
+        let replacement = b"owner replacement during staging".to_vec();
+        let fixture = Fixture::new("target-change-staging", &old);
+        let installer = LauncherInstaller::with_parts(
+            fixture.paths.clone(),
+            Box::new(FakeHttp::new(new.clone())),
+            Box::new(TargetChangingVerifier {
+                target: fixture.executable.clone(),
+                replacement: replacement.clone(),
+            }),
+        );
+        let error = installer
+            .install(&release("0.3.7", &new), granted(), &mut |_| {
+                DownloadControl::Continue
+            })
+            .unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fixture.read(), replacement);
+        assert!(installer.load_state().unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn install_does_not_overwrite_an_executor_changed_during_verification_failure() {
+        let old = image("old");
+        let new = image("new");
+        let replacement = b"owner replacement after rename".to_vec();
+        let fixture = Fixture::new("target-change-failure", &old);
+        let installer = LauncherInstaller::with_parts(
+            fixture.paths.clone(),
+            Box::new(FakeHttp::new(new.clone())),
+            Box::new(PostRenameFailureVerifier {
+                target: fixture.executable.clone(),
+                replacement: replacement.clone(),
+            }),
+        );
+        let error = installer
+            .install(&release("0.3.7", &new), granted(), &mut |_| {
+                DownloadControl::Continue
+            })
+            .unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fixture.read(), replacement);
+        let raw: LauncherState =
+            serde_json::from_str(&fs::read_to_string(fixture.paths.state_file()).unwrap()).unwrap();
+        let pending = raw.pending.expect("pending transaction retained");
+        assert_eq!(fs::read(&pending.backup).unwrap(), old);
+        assert!(installer.paths().previous_dir().is_dir());
+    }
+
+    #[test]
+    fn rollback_preserves_an_executor_changed_during_verification() {
+        let old = image("old");
+        let new = image("new");
+        let fixture = Fixture::new("rollback-change", &old);
+        fixture
+            .installer(new.clone())
+            .install(&release("0.3.7", &new), granted(), &mut |_| {
+                DownloadControl::Continue
+            })
+            .unwrap();
+        let replacement = b"owner replacement during rollback".to_vec();
+        let installer = LauncherInstaller::with_parts(
+            fixture.paths.clone(),
+            Box::new(FakeHttp::new(new.clone())),
+            Box::new(TargetChangingVerifier {
+                target: fixture.executable.clone(),
+                replacement: replacement.clone(),
+            }),
+        );
+        let error = installer.rollback(granted()).unwrap_err();
+        assert!(matches!(error, LauncherReleaseError::Verification(_)));
+        assert_eq!(fixture.read(), replacement);
     }
 }

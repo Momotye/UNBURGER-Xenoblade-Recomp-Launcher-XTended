@@ -103,6 +103,7 @@ std::shared_ptr<AudioSink> sink_impl() {
         if (!chosen) chosen = std::make_shared<NullSink>();
         const std::string wav = config_get_str("audio", "wav_dump", "");
         if (!wav.empty()) chosen = make_wav_tee(chosen, wav);
+        if (want != "null") chosen = make_bass_sink(chosen);   // before the tee in the signal path: the file holds what the device plays
         g_sink = chosen;
         NXLOG_I("audio", "host audio sink: %s", g_sink->name());
     }
@@ -179,7 +180,7 @@ private:
                 s = g_sink;
             }
             if (s) {
-                const uint32_t q = s->queued_frames();
+                const uint32_t q = s->buffered_frames();
                 sum += q;
                 samples++;
                 qmin = std::min(qmin, q);

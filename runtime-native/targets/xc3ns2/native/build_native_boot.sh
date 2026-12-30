@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Native XB3 ELF boot: compile the XC3 boot + adapter, recompile the player's lifted C++ for
+# Native XB3 ELF boot: compile the XB3 boot + adapter, recompile the player's lifted C++ for
 # x86_64-linux, and link one monolithic xc3_boot. The shared runtime-native runtime is linked
-# unchanged; only the game adapter and the XC3 boot body are game-specific.
+# unchanged; only the game adapter and the XB3 boot body are game-specific.
 #
-# Inputs (read-only):
-#   <XC3_UPSTREAM>/src/                     XC3 boot, fixes and audio adapters (default
+# Inputs:
+#   <XC3_UPSTREAM>/src/                     XB3 boot, fixes and audio adapters (default
 #                                            runtime-native/vendor/xc3; override with XC3_UPSTREAM)
-#   <install>/build/lift/<module>/           the player's lifted C++ (Windows/XC3 lift output)
+#   <install>/build/lift/<module>/           the player's lifted C++ (Windows/XB3 lift output);
+#                                            updated in place when the lifter's inputs change
 #   <ExeFS input>                            build/exefs-patched while an ExeFS code patch is
 #                                            active, otherwise <install>/exefs. XC3_EXEFS names it.
 #   <runtime build>                          the shared NXRT_BUILD_GFX=ON runtime archives (prepared here)
-# Outputs (new files only):
+# The upstream source and ExeFS input are read-only. The script stages XB3 site lists and
+# games/xc3ns2/config.py under <install>/app, and when the installed nxrecomp package is present it
+# applies the maintained corrections to that package.
+# Outputs:
 #   <install>/xc3_boot                       the native ELF (no .exe)
+#   <install>/build/lift/                    lifted C++, updated by lift_native.py
+#   <install>/build/lift-state.json          launcher-owned lift record
 #   <install>/build/native/                  map, lifted archives, install manifest
 #   <install>/work/native/                   objects, markers, logs, build identity
 #   <runtime build>/.nxrt-inputs.fingerprint the named runtime input set the archives were
 #                                            verified against (deletion/rename detection)
+# The boot, archives, manifest and identity are published after verification, replacing the
+# previous generation.
 #
 # Every generation is staged under <install>/work/native/obj/.stage.* under an install build lock
 # and published only after the staged objects, markers, archives, manifest and identity verify.
@@ -157,6 +165,11 @@ setup_toolchain() {
         -DXC2_MODULES_7=1 '-DXC2_BUILD_STAMP="native-xc3"')
   mapfile -t FLAGS < <(codegen_flags)
   CXX="${CXX:-clang++}"
+  CPU_VARIANT="$(native_cpu_variant "$CXX")"
+  LIFT_FLAGS=("${FLAGS[@]}")
+  while IFS= read -r _cpu_flag; do
+    [[ -n "$_cpu_flag" ]] && LIFT_FLAGS+=("$_cpu_flag")
+  done < <(native_cpu_variant_flags "$CPU_VARIANT")
   codegen_prepare_env
 }
 
@@ -176,9 +189,10 @@ boot_compile_signature() {
 
 fill_common_identity_args() {
   ID_COMMON_ARGS=(context --title xc3ns2 --rt "$RT" --install "$GAME" --runtime-build "$RUNTIME_BUILD"
-    --compiler "$CXX")
+    --compiler "$CXX" --cpu-variant "$CPU_VARIANT")
   local item src extra
   for item in "${FLAGS[@]}"; do ID_COMMON_ARGS+=("--flag=$item"); done
+  for item in "${LIFT_FLAGS[@]}"; do ID_COMMON_ARGS+=("--lift-flag=$item"); done
   for item in "${DEFS[@]}"; do ID_COMMON_ARGS+=("--define=$item"); done
   for item in "${INCS[@]}"; do ID_COMMON_ARGS+=("--include=$item"); done
   ID_COMMON_ARGS+=("--lift-include=-I$RT/recomp/include")
@@ -601,7 +615,7 @@ main() {
       else
         echo "-- lift compile: $m/$obj_name (${DEC_LIFT_OBJECT_REASON[$key]:-stale})"
         task="$STAGE/lift-tasks/$m-$base.sh"
-        nxrt_write_task_script "$task" "$CXX" "${FLAGS[@]}" -I"$RT/recomp/include" -I"$dir" \
+        nxrt_write_task_script "$task" "$CXX" "${LIFT_FLAGS[@]}" -I"$RT/recomp/include" -I"$dir" \
           -MMD -MP -MF "$dep" -c "$src" -o "$obj"
         lift_tasks+=("$task")
         compiled=$((compiled + 1))
@@ -735,7 +749,7 @@ PY
   "$PY" "$HERE/write_native_manifest.py" --install "$STAGE_INSTALL" --exefs "$EXEFS" \
     --runtime-native "$RT" --upstream "$UP" --runtime-build "$RUNTIME_BUILD" --compiler "$CXX" --write-lift-state --lift-records "$lift_records"
   "$PY" "$HERE/write_native_manifest.py" --install "$STAGE_INSTALL" --exefs "$EXEFS" \
-    --runtime-native "$RT" --upstream "$UP" --runtime-build "$RUNTIME_BUILD" --compiler "$CXX"
+    --runtime-native "$RT" --upstream "$UP" --runtime-build "$RUNTIME_BUILD" --compiler "$CXX" --cpu-variant "$CPU_VARIANT"
   verify_archives_unchanged "between the link and the manifest write"
 
   fill_common_identity_args

@@ -73,6 +73,18 @@ Upstream engine utility entry points without a full setup:
 The table and order below describe the Linux package pipeline. The native Windows target uses the
 same step ids with its own engine and artifacts; see [Native Windows Setup](#native-windows-setup).
 
+The native Linux link resolves the title's
+`runtime-native/targets/<title>/native/build_native_boot.sh` in this order: an explicit
+build-script override, a supplied repository root and its ancestors, the packaged source closure
+beside the running executable
+(`<package>/usr/share/xenoblade-launcher/runtime-native`, or the legacy
+`<package>/usr/share/xc2-launcher`), the current working directory and its ancestors, then the
+running executable's directory and its ancestors for source builds. A missing explicit override
+fails without a fallback. A recognized packaged launcher accepts only the exact packaged
+`runtime-native` path and fails closed when that script is missing instead of using a checkout.
+AppImage mounts and symlinked `AppRun` launchers therefore use their own source closure. Setup's
+link reuse identity uses the same resolution.
+
 | Step | What it does | Output |
 |---|---|---|
 | `doctor` | provisions and validates tools, then checks the machine and dump | none |
@@ -168,6 +180,14 @@ import library, verifies the PE32+ x86-64 executable (console or Windows subsyst
 `<install>/build/native-windows/install-manifest.json` as one generation with rollback on a failed
 verification.
 
+The lifted C++ is compiled for `x86_64+cx16+fma` when the processor running Setup reports AVX and
+FMA3 through the operating-system feature check, else for `x86_64+cx16`; the boot stub and runtime
+keep the baseline. The variant is part of each lifted object's identity and is recorded in the
+manifest (`cpu`). An install whose recorded variant is `x86_64+cx16+fma` is stale on a processor
+without AVX/FMA3: Play rejects it until Setup compiles and links it again for the current
+processor. An install built with the portable `x86_64+cx16` variant remains valid on every
+supported x86-64 processor.
+
 `shaders` translates the title archive, drains the runtime inbox in
 `<install>/work/native-windows/missing` (the Play plan writes blocks it cannot translate there),
 translates the XB3 and XB1 static census, runs the shared XB3 repair and audit, and prepares the
@@ -238,9 +258,12 @@ upstream engine also reads the document. For the shared upstream/Proton manifest
 non-empty object; `setup::manifest` validates these same fields for readiness and Setup resume.
 The native Linux manifest writes its own SHA-256 `link` hash from the shared native writer over
 the ABI, CPU variant, stub, lift, runtime closure (or navigation patch) and compiler identities,
-with a non-empty `lift` object. The native Windows manifest uses its own link hash over the
-compiled objects, stub, runtime and ABI identities; its `lift` records the imported lifter, game
-config, ExeFS and site identity.
+with a non-empty `lift` object. The recorded CPU variant is part of readiness: a build for a
+processor the host cannot run is rejected before Play or headless preparation, while the portable
+baseline runs everywhere. The native Windows manifest uses its own link hash over the compiled
+objects, stub, runtime and ABI identities; its `lift` records the imported lifter, game config,
+ExeFS and site identity. Its recorded `cpu` names the generated-code variant the executable
+requires, and readiness rejects an unknown or unsupported variant.
 
 One shared canonical writer (`runtime-native/targets/shared/native_manifest_lib.py`, mirrored by
 the launcher's Rust writers) produces byte-identical native ELF manifests for all four title build

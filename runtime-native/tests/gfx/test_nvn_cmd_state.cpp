@@ -2,9 +2,11 @@
 // State and bind commands recorded into a command list (api_cmd_state.cpp). Each test records through abi::proc, ends the
 // recording and walks the list with RecordReader, checking op, payload fields, blob bytes and record size.
 #include <cstring>
+#include <vector>
 
 #include "nvn_cmd.h"
 #include "nvn_impl.h"
+#include "nxrt/config.h"
 #include "test_framework.h"
 NXTEST_GROUP(gfx_nvn_cmd_state)
 
@@ -173,6 +175,51 @@ NXTEST(all_entry_points_registered) {
     setup();
     CHECK_EQ(sizeof(kNames) / sizeof(kNames[0]), 61u);
     for (const char* name : kNames) CHECK_MSG(is_implemented(name), name);
+}
+
+NXTEST(cmd_list_hold_deduplicates_and_reset_clears_filter) {
+    setup();
+    struct HoldObj : Obj {
+        HoldObj() : Obj(Kind::None) {}
+    };
+    // Duplicate holds of one object keep one reference in the list.
+    {
+        CmdList list;
+        HoldObj* obj = new HoldObj();
+        list.hold(obj);      // caller ref + held ref
+        obj->unref();        // the list owns the only reference
+        list.hold(obj);
+        list.hold(obj);
+        CHECK_EQ(list.held.size(), 1u);
+        CHECK_EQ(obj->refs.load(), 1);
+        // A collision in the 64-slot filter falls through to hold(), which must keep every distinct object.
+        std::vector<HoldObj*> many;
+        for (int i = 0; i < 128; ++i) {
+            HoldObj* m = new HoldObj();
+            many.push_back(m);
+            list.hold(m);
+            list.hold(m);
+        }
+        CHECK_EQ(list.held.size(), 129u);
+        for (HoldObj* m : many) { m->unref(); CHECK_EQ(m->refs.load(), 1); }
+        list.reset();
+    }
+    // reset() clears the filter: the same object can be held again by the next list content.
+    {
+        CmdList list;
+        HoldObj* obj = new HoldObj();
+        list.hold(obj);
+        obj->unref();
+        obj->ref();          // an external reference survives reset
+        list.reset();
+        CHECK_EQ(obj->refs.load(), 1);
+        CHECK_EQ(list.held.size(), 0u);
+        list.hold(obj);
+        CHECK_EQ(list.held.size(), 1u);
+        CHECK_EQ(obj->refs.load(), 2);
+        list.reset();
+        obj->unref();
+    }
 }
 
 NXTEST(state_objects_recorded_by_value) {
@@ -597,6 +644,37 @@ NXTEST(no_op_functions_record_nothing) {
     abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATESAMPLERSPROC>("nvnCommandBufferBindSeparateSamplers")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, 1, &smp);
     const Ref<CmdList> list = r.end();
     expect_count(list, 0);
+}
+
+// [nvn] gprof_rec_split: the NVN thunks are timed only while recording, and the counters are handed to the 10-second
+// gprof window at EndRecording. Off leaves them at zero.
+NXTEST(gprof_rec_split_accumulates_only_while_recording) {
+    setup();
+    config_set("nvn", "gprof_rec_split", "0");
+    {
+        Recorder r;
+        CHECK(!abi::g_gprof_rec_split.load());
+        abi::proc<PFNNVNCOMMANDBUFFERSETPOINTSIZEPROC>("nvnCommandBufferSetPointSize")(&r.cb, 1.0f);
+        CHECK_EQ(abi::t_host_rec_calls, 0u);
+        const Ref<CmdList> list = r.end();
+        expect_count(list, 1);
+    }
+    CHECK(!abi::t_in_recording);
+    CHECK_EQ(abi::t_host_rec_calls, 0u);
+
+    config_set("nvn", "gprof_rec_split", "1");
+    {
+        Recorder r;
+        CHECK(abi::g_gprof_rec_split.load());
+        CHECK(abi::t_in_recording);
+        for (int i = 0; i < 3; ++i) abi::proc<PFNNVNCOMMANDBUFFERSETPOINTSIZEPROC>("nvnCommandBufferSetPointSize")(&r.cb, 2.0f + static_cast<float>(i));
+        CHECK(abi::t_host_rec_calls >= 3u);
+        const Ref<CmdList> list = r.end();
+        expect_count(list, 3);
+    }
+    CHECK(!abi::t_in_recording);
+    CHECK_EQ(abi::t_host_rec_calls, 0u);   // gprof_note_recording moved the totals to the 10-second window
+    config_set("nvn", "gprof_rec_split", "0");
 }
 
 NXTEST(nothing_recorded_outside_recording_or_for_null_arguments) {

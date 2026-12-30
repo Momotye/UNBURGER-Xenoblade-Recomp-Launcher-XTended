@@ -9,6 +9,15 @@ namespace nxrt::games::xc2ns2 {
 
 namespace {
 
+// Boot defaults applied by nxrt::init() only when neither the ini file nor the environment sets the key
+// (game::Info::ini_defaults; include/nxrt/game.h). early_fragment_tests = early patches the listed fragment shaders
+// in both the headless shader preparation and play, so the prepared modules are the ones Play creates. An explicit
+// value still wins.
+inline constexpr game::IniDefault kIniDefaults[] = {
+    {"nvn", "early_fragment_tests", "early"},
+    {nullptr, nullptr, nullptr},
+};
+
 // Read from the dump's main.npdm (1476 bytes): process "Application", main thread stack 0x100000 (1 MiB, at 0x1C),
 // main thread priority 0x2C = 44 on core 0, SystemResourceSize 0 (so the SDK takes the non-VAMM path: heap section).
 // Save sizes are placeholders until control.nacp is dumped; the boot log shows what the game asks for.
@@ -37,6 +46,7 @@ const game::Info& core_info() {
     static const game::Info info = [] {
         game::Info g = data_info();
         g.title_defaults = &title_defaults;
+        g.ini_defaults = kIniDefaults;
         // The DLC's openings are AV1 .webm and the game's movie player takes movie::VideoDecoder from its movie
         // module; the host one (media/movie_vdec.cpp, dav1d) hands it CPU frames. Without this flag those movies fail
         // to open and the player aborts (measured 2026-11-18: Iira's mv11010100 on both builds).

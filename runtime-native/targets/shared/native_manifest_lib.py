@@ -9,6 +9,7 @@ so a manifest written by the build script and one written by the launcher never 
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -16,13 +17,18 @@ import pathlib
 import platform
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 
 CPU_VARIANT = "x86_64+cx16"
+CPU_VARIANT_FMA = "x86_64+cx16+fma"
+CPU_VARIANTS = (CPU_VARIANT, CPU_VARIANT_FMA)
+CPU_VARIANT_FLAGS = {CPU_VARIANT: (), CPU_VARIANT_FMA: ("-mavx", "-mfma")}
 PACKAGE_BUCKET = 0x40000
 MODULES_7 = ("rtld", "main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "sdk")
 MODULES_4 = ("rtld", "main", "subsdk0", "sdk")
@@ -100,6 +106,249 @@ def platform_namespace() -> str:
     if system == "darwin":
         return "darwin-macho"
     return "generic-" + (system or "unknown")
+
+
+def normalize_cpu_variant(value) -> str:
+    if value is None or value == "":
+        return CPU_VARIANT
+    if value not in CPU_VARIANTS:
+        raise SystemExit("cpu variant: unknown variant %r" % (value,))
+    return value
+
+
+def cpu_variant_flags(value) -> list[str]:
+    return list(CPU_VARIANT_FLAGS[normalize_cpu_variant(value)])
+
+
+_CPU_HOST_PROBE_SOURCE = r"""
+#include <cpuid.h>
+
+static unsigned nxrt_xgetbv0(void) {
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return lo;
+}
+
+int main(void) {
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        return 1;
+    }
+    const unsigned osxsave = 1u << 27;
+    const unsigned avx = 1u << 28;
+    const unsigned fma = 1u << 12;
+    if ((ecx & (osxsave | avx | fma)) != (osxsave | avx | fma)) {
+        return 1;
+    }
+    return (nxrt_xgetbv0() & 0x6u) == 0x6u ? 0 : 1;
+}
+"""
+_HOST_PROBE_COMPILERS = (
+    "/usr/bin/cc",
+    "/usr/bin/gcc",
+    "/usr/bin/clang",
+    "/bin/cc",
+    "/bin/gcc",
+    "/bin/clang",
+    "/usr/local/bin/cc",
+    "/usr/local/bin/gcc",
+    "/usr/local/bin/clang",
+)
+_HOST_PROBE_TIMEOUT = 30.0
+
+
+_TERMINATE_GRACE = 1.0
+
+
+def _reap_process(proc: subprocess.Popen, timeout: float) -> tuple[str, str]:
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return stdout, stderr
+    except subprocess.TimeoutExpired:
+        return "", ""
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+
+
+def _terminate_process(proc: subprocess.Popen, grace: float = _TERMINATE_GRACE) -> tuple[str, str]:
+    """Stop a timed-out child with bounded TERM/KILL and reap it.
+
+    On POSIX the child owns the session process group created by `_run_bounded`; signal that
+    whole group so a descendant that inherited the pipes cannot survive. On other hosts terminate
+    and then kill the child process itself.
+    """
+    if os.name == "posix":
+        pgid = proc.pid
+        # A leader can exit while a descendant still holds the inherited pipes open. Signal the
+        # whole owned process group before reaping the leader so descendants do not survive.
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
+        stdout, stderr = _reap_process(proc, grace)
+        group_alive = True
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            group_alive = False
+        if group_alive or proc.poll() is None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            more_out, more_err = _reap_process(proc, grace)
+            if not stdout:
+                stdout = more_out
+            if not stderr:
+                stderr = more_err
+        try:
+            proc.wait(timeout=grace)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return stdout, stderr
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    stdout, stderr = _reap_process(proc, grace)
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        more_out, more_err = _reap_process(proc, grace)
+        if not stdout:
+            stdout = more_out
+        if not stderr:
+            stderr = more_err
+    try:
+        proc.wait(timeout=grace)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return stdout, stderr
+
+
+def _run_bounded(args, timeout: float, env=None, cwd=None):
+    """Run one command bounded by timeout and reaped on exit.
+
+    On POSIX the command starts in a new session and process group; other hosts terminate and
+    reap the child directly.
+    """
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            cwd=cwd,
+            text=True,
+            start_new_session=(os.name == "posix"),
+        )
+    except OSError:
+        return None, "", ""
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout, stderr
+    except subprocess.TimeoutExpired:
+        stdout, stderr = _terminate_process(proc)
+        return None, stdout, stderr
+    except (OSError, subprocess.SubprocessError):
+        _terminate_process(proc)
+        return None, "", ""
+
+
+def _host_probe_compiler() -> str | None:
+    for candidate in _HOST_PROBE_COMPILERS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def _probe_host_avx_fma() -> bool:
+    if platform.system().lower() != "linux":
+        return False
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return False
+    compiler = _host_probe_compiler()
+    if compiler is None:
+        return False
+    try:
+        with tempfile.TemporaryDirectory(prefix="nxrt-host-cpu.") as tmp:
+            work = pathlib.Path(tmp)
+            source = work / "probe.c"
+            executable = work / "probe"
+            source.write_text(_CPU_HOST_PROBE_SOURCE, encoding="utf-8")
+            env = {
+                "LC_ALL": "C",
+                "PATH": "/usr/bin:/bin",
+                "TMPDIR": str(work),
+            }
+            rc, _, _ = _run_bounded(
+                [compiler, "-O0", "-o", str(executable), str(source)],
+                _HOST_PROBE_TIMEOUT,
+                env=env,
+                cwd=str(work),
+            )
+            if rc != 0 or not executable.is_file():
+                return False
+            rc, _, _ = _run_bounded(
+                [str(executable)],
+                _HOST_PROBE_TIMEOUT,
+                env=env,
+                cwd=str(work),
+            )
+            return rc == 0
+    except (OSError, ValueError):
+        return False
+
+
+def host_supports_avx_fma() -> bool:
+    """True when a compiled CPUID probe reports AVX/FMA and the OS XMM/YMM state (XCR0)."""
+    return _probe_host_avx_fma()
+
+
+def compiler_supports_avx_fma(cxx: str, timeout: float = 30.0) -> bool:
+    env = dict(os.environ)
+    env.setdefault("LC_ALL", "C")
+    rc, _, _ = _run_bounded(
+        [cxx, "-mavx", "-mfma", "-x", "c++", "-fsyntax-only", os.devnull],
+        timeout,
+        env=env,
+    )
+    return rc == 0
+
+
+def resolve_cpu_variant(requested=None, compiler_cmd=None) -> str:
+    if requested is None:
+        requested = os.environ.get("NXRT_NATIVE_CPU_VARIANT", "")
+    if requested in ("", CPU_VARIANT):
+        return CPU_VARIANT
+    if requested != CPU_VARIANT_FMA:
+        return CPU_VARIANT
+    if not host_supports_avx_fma():
+        return CPU_VARIANT
+    cxx = str(compiler_cmd or os.environ.get("CXX") or "clang++")
+    if not compiler_supports_avx_fma(cxx):
+        return CPU_VARIANT
+    return CPU_VARIANT_FMA
+
+
+def validate_selected_cpu_variant(cpu_variant: str, compiler_cmd: str | None = None) -> str:
+    cpu_variant = normalize_cpu_variant(cpu_variant)
+    if cpu_variant != CPU_VARIANT_FMA:
+        return cpu_variant
+    if not host_supports_avx_fma():
+        raise SystemExit("cpu variant: x86_64+cx16+fma is not supported by this host")
+    cxx = str(compiler_cmd or os.environ.get("CXX") or "clang++")
+    if not compiler_supports_avx_fma(cxx):
+        raise SystemExit("cpu variant: %s does not accept -mavx -mfma" % cxx)
+    return cpu_variant
 
 
 def canonical_bytes(value) -> bytes:
@@ -542,11 +791,13 @@ def lift_verified(title: str, install: pathlib.Path, exefs: pathlib.Path,
 
 
 def link_hash(title: str, abi: dict, stub: str, closure: str | None, lift: dict,
-              compiler: dict, nav_patch: dict | None = None) -> str:
+              compiler: dict, nav_patch: dict | None = None,
+              cpu_variant: str | None = None) -> str:
+    cpu = normalize_cpu_variant(cpu_variant)
     if title == "xc2ns2":
         payload = {
             "abi": abi,
-            "cpu": CPU_VARIANT,
+            "cpu": cpu,
             "stub": stub,
             "lift": lift,
             "nav_patch": nav_patch or {},
@@ -555,7 +806,7 @@ def link_hash(title: str, abi: dict, stub: str, closure: str | None, lift: dict,
     else:
         payload = {
             "abi": abi,
-            "cpu": CPU_VARIANT,
+            "cpu": cpu,
             "stub": stub,
             "closure": closure,
             "lift": lift,
@@ -568,7 +819,12 @@ def link_hash(title: str, abi: dict, stub: str, closure: str | None, lift: dict,
 def build_document(title: str, install: pathlib.Path, exefs: pathlib.Path,
                    runtime_native: pathlib.Path, upstream: pathlib.Path,
                    runtime_build: pathlib.Path | None, compiler_cmd: str,
-                   nav_patch_arg: str = "", strict: bool = False) -> tuple[dict, dict | None]:
+                   nav_patch_arg: str = "", strict: bool = False,
+                   cpu_variant: str | None = None) -> tuple[dict, dict | None]:
+    if cpu_variant is None:
+        cpu_variant = resolve_cpu_variant(None, compiler_cmd)
+    else:
+        cpu_variant = validate_selected_cpu_variant(cpu_variant, compiler_cmd)
     cfg = TITLE_CONFIG[title]
     if not exefs.is_dir():
         raise SystemExit("lift: the ExeFS input %s is not a directory" % exefs)
@@ -588,7 +844,7 @@ def build_document(title: str, install: pathlib.Path, exefs: pathlib.Path,
         if not patch_path.is_file():
             raise SystemExit("nav patch: missing %s" % patch_path)
         nav_patch = {"name": patch_path.name, "sha256": sha256_file(patch_path)}
-    link = link_hash(title, abi, stub, closure, lift, compiler, nav_patch)
+    link = link_hash(title, abi, stub, closure, lift, compiler, nav_patch, cpu_variant=cpu_variant)
     exe = install / cfg["exe"]
     if not exe.is_file():
         raise SystemExit("artifact: %s is missing; run build_native_boot.sh first" % exe)
@@ -599,7 +855,7 @@ def build_document(title: str, install: pathlib.Path, exefs: pathlib.Path,
             "lift": lift,
             "link": link,
             "abi": abi,
-            "cpu": CPU_VARIANT,
+            "cpu": cpu_variant,
             "stub": stub,
             "closure": closure_hash(title, runtime_native, upstream, runtime_build),
             "nav_patch": nav_patch,
@@ -614,7 +870,7 @@ def build_document(title: str, install: pathlib.Path, exefs: pathlib.Path,
             "lift": lift,
             "link": link,
             "abi": abi,
-            "cpu": CPU_VARIANT,
+            "cpu": cpu_variant,
             "stub": stub,
             "closure": closure,
             "artifact": artifact,
@@ -668,3 +924,23 @@ def write_lift_state(install: pathlib.Path, records: pathlib.Path | None,
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes((json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     print("wrote %s" % path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["cpu-fma"]:
+        return 0 if host_supports_avx_fma() else 1
+    if args and args[0] == "cpu-variant":
+        if len(args) > 3:
+            print("usage: native_manifest_lib.py cpu-fma | cpu-variant [requested] [compiler]", file=sys.stderr)
+            return 2
+        requested = args[1] if len(args) > 1 else None
+        compiler = args[2] if len(args) > 2 else os.environ.get("CXX")
+        print(resolve_cpu_variant(requested, compiler))
+        return 0
+    print("usage: native_manifest_lib.py cpu-fma | cpu-variant [requested] [compiler]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

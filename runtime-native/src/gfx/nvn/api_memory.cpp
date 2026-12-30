@@ -19,6 +19,7 @@
 #include "nvn_core.h"
 #include "nvn_gpu.h"
 #include "nvn_impl.h"
+#include "nvn_texprep.h"
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
@@ -418,6 +419,7 @@ void texture_pool_register(const NVNtexturePool* pool, int id, const NVNtexture*
     pool_note_change(*tp, id);
     be::tx_mark("tx.reg", t);
     be::g_tex_scan_epoch.fetch_add(1, std::memory_order_relaxed);   // a new texture sits behind this id now
+    if (t && be::texprep::texture_prep_candidate(t)) be::g_tex_prep_epoch.fetch_add(1, std::memory_order_relaxed);
     if (t && gpu::active()) gpu::texture_registered(t);   // registered: it is going to be sampled (background preparation, nvn_texprep.h)
 }
 

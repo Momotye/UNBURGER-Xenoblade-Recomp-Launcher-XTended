@@ -303,8 +303,7 @@ struct CmdBufPool {
 };
 CmdBufPool& cmd_buf_pool() {
     // Intentionally leaked: the handle table (nvn_cmd_handles.cpp) is a namespace-scope static, so its CmdLists are destroyed
-    // after function-local statics at exit. Returning their buffers to a destroyed pool corrupted the heap and aborted the
-    // process after the tests had passed. A heap pool outlives every CmdBytes destructor; the OS reclaims it at exit.
+    // after function-local statics at exit. The heap pool outlives every CmdBytes destructor; the OS reclaims it at exit.
     static CmdBufPool* p = new CmdBufPool();
     return *p;
 }
@@ -441,12 +440,17 @@ void nvnCommandBufferBeginRecording(NVNcommandBuffer* c) {
     cb->rec_serial = cb->cmd_serial;
     cb->rec_unbacked = !cb->last_block_addr || cb->cmd_full;
     cb->rec_start_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    abi::g_gprof_rec_split.store(config_get_bool("nvn", "gprof_rec_split", false), std::memory_order_relaxed);
+    abi::t_host_rec_ns = 0;
+    abi::t_host_rec_calls = 0;
+    abi::t_in_recording = true;
     ctl_need(cb, 16);
 }
 
 NVNcommandHandle nvnCommandBufferEndRecording(NVNcommandBuffer* c) {
     CommandBuffer* cb = cb_of(c);
     if (!cb) return 0;
+    abi::t_in_recording = false;
     Ref<CmdList> list;
     int64_t rec_start_ns = 0;
     {

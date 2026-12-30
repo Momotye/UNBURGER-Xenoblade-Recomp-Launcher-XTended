@@ -13,6 +13,8 @@
 //            while held), toggle (each press flips it), doubletap (a second quick press, while held).
 // A binding says "in this context, this input drives this action with this trigger".
 #pragma once
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -168,9 +170,19 @@ struct TimingSettings {
 struct DisplaySettings {
     std::string window_mode = "windowed";   // "windowed" "borderless" "exclusive"
     bool vsync = false;            // false: no forced vsync (immediate / mailbox, VRR friendly) with the frame cap below
+    // True once the F1 Display page changed VSync: its on/off choice then decides [gfx] present_mode, while a file
+    // that never changed it keeps the launcher's present_mode (an older file still has the old default vsync = 0).
+    bool vsync_explicit = false;
     // [display] fps_limit (older name fps_cap): 0 = unlimited (with vsync on: mailbox presents), -1 = auto (the display's refresh rate),
-    // else the cap; with vsync on, a cap only applies when it is below the refresh rate
+    // else the cap; with vsync on, a cap only applies when it is below the refresh rate. For a title with steps_at_frame_limit,
+    // 0 and auto mean 60 fps and any other limit applies only when the title's high-rate hooks are available.
     int fps_cap = -1;
+    // XC3 explicit opt-in: report near-zero GPU load so the game keeps its highest scene quality level. Costs GPU time in heavy scenes.
+    bool pin_scene_quality = false;
+    // XC3 explicit opt-in: host-render the verified fixed scene and its half/quarter targets at the selected render-quality size,
+    // larger or smaller than the start-up guest scene on a live preset switch. Changes the rendered size and costs GPU time at
+    // higher sizes; active only with verified hooks/build, toggle restart-required.
+    bool render_above_1080p = false;
     int width = 0, height = 0;        // windowed client size: 0 = follow display (capped at 1440p), otherwise explicit
     bool keep_aspect = true;       // letterbox instead of stretching
     // ---- S10 display options (play_display.h). The first four only apply at the next start: the game builds its render targets once.
@@ -257,7 +269,7 @@ bool can_apply_resolution_live(const std::string& out_res, int res_preset, const
 void resolve_preview_output_size(const std::string& out_res, const std::string& ultrawide, int* out_w, int* out_h);
 
 struct Game3dSettings {
-    // Index into kRenderQuality: 0 native (100% / DLAA) .. 4 Ultra Performance, 5 console. Saved as [upscale] render_quality; restart.
+    // Index into kRenderQuality: 0 native (100% / DLAA) .. 4 Ultra Performance, 5 console. Saved as [upscale] render_quality.
     int res_preset = 0;
     std::string upscaler = "taau";      // "dlss" | "fsr3" | "taau" | "bilinear"
     std::string fsr_version = "3.1";    // "3.1" | "4.1" | "2.3"
@@ -267,6 +279,9 @@ struct Game3dSettings {
     std::string ultrawide = "auto";        // [xc2] ultrawide: "auto" | "off" (restart)
     std::string capture = "auto";          // [nvn] mirror_capture: "auto" | "on" | "off" (restart)
 };
+
+// Fill the 3D settings page state from the configuration ([am], [xc2], [dlss], [upscale], [nvn]) for play::load().
+Game3dSettings hydrate_game3d_from_config();
 
 // ---- lock-on and camera feel (S32) --------------------------------------------------------------------------------------------
 // [aim] lock_mode: classic is the game's own lock-on (the view turns to the target); free starts the same way (the game centres the target)
@@ -371,6 +386,30 @@ struct GameChoice {
     unsigned option_count = 0;
 };
 
+// Copies live choice rows into a bound destination slice. Metadata and the options pointer are written
+// before option_count, with a release fence between them, so another thread that observes the new count
+// also observes the rest of the row. Copies at most min(dst_count, src_count) rows and returns the count.
+inline size_t publish_live_choice_rows(GameChoice* dst, size_t dst_count, const GameChoice* src, size_t src_count) {
+    if (!dst || !src) return 0;
+    const size_t n = dst_count < src_count ? dst_count : src_count;
+    for (size_t i = 0; i < n; ++i) {
+        const GameChoice& from = src[i];
+        GameChoice& to = dst[i];
+        to.id = from.id;
+        to.section = from.section;
+        to.key = from.key;
+        to.parent_key = from.parent_key;
+        to.label_zh = from.label_zh;
+        to.label_en = from.label_en;
+        to.desc_zh = from.desc_zh;
+        to.desc_en = from.desc_en;
+        to.options = from.options;
+        std::atomic_thread_fence(std::memory_order_release);
+        to.option_count = from.option_count;
+    }
+    return n;
+}
+
 // One row of a title's character appearance section. The title owns the row and its name pointer; both stay valid until the next
 // rows() call. `name` is the game's own text (UTF-8) and must be shown byte for byte. The Avatar row has no data name and sets
 // `avatar`; its label is interface text drawn by the page.
@@ -457,6 +496,8 @@ const char* key_alt_sens();
 //   [timing]   tap_ms hold_ms double_ms pulse_ms
 //   [display]  window_mode vsync fps_limit (number, 0 = unlimited, auto = refresh rate; fps_cap is read too) width height keep_aspect render_scale render_width render_height aspect fov_offset
 //              dynamic_resolution anisotropy lod_bias bloom chromatic_aberration fast_gpu_memory fewer_gpu_waits shader_prewarm astc_quality (fast high uncompressed)
+//              pin_scene_quality (1/0; XC3 keeps its highest scene quality level) render_above_1080p (1/0; XC3 host-renders the verified
+//              fixed scene at the selected render-quality size, up or down on a live switch; toggle takes effect after restart)
 //              monitor (auto or the display's number, 1 = the first)
 //   [hdr]      mode (off auto on) format (auto hdr10 scrgb) peak_nits (0 = auto, else 200..10000) paper_white_nits (0 = auto, else
 //              80..500) highlight_boost (0..2) ui_white_nits (0 = paper white, else 80..500) deband (1/0) style (accurate vivid)

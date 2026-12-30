@@ -78,6 +78,7 @@ cat >"$LIFTER" <<'JSON'
 JSON
 PROV="$INSTALL/work/native/logs/lift-provenance.json"
 FLAGS=(-std=c++20 -O1 -w -ffp-contract=off -mcx16)
+LIFT_FLAGS=()
 DEFS=(-DFOO=1 '-DBAR="x y"')
 INCS=(-I"$RT/include" -I"$RT/recomp/include" -isystem /usr/include/opus)
 EXTRA_FILES=("$RT/title.diff")
@@ -91,7 +92,10 @@ make_ctx() {
         --compiler "$CXX" "--profile=$PROFILE" --lifter-record "$LIFTER" --lifter-kind "$LIFTER_KIND"
         --generated-root "$INSTALL/build/lift" --provenance "$PROV")
     local item
+    local -a lift_flags=("${LIFT_FLAGS[@]}")
+    if [[ ${#lift_flags[@]} -eq 0 ]]; then lift_flags=("${FLAGS[@]}"); fi
     for item in "${FLAGS[@]}"; do args+=("--flag=$item"); done
+    for item in "${lift_flags[@]}"; do args+=("--lift-flag=$item"); done
     for item in "${DEFS[@]}"; do args+=("--define=$item"); done
     for item in "${INCS[@]}"; do args+=("--include=$item"); done
     for item in "${EXTRA_FILES[@]}"; do args+=("--extra-file=$item"); done
@@ -376,6 +380,59 @@ codegen_signature_stale "$SIG" "$BASE_LIFT" && fail "matching primary must reuse
 codegen_signature_stale "$SIG" "$BASE_LIFT" "$BASE_LIFT" || fail "empty primary must rebuild"
 rm -f "$SIG"
 ok "a conflicting primary marker is never overridden by a historical identity"
+
+# CPU variant flags: only the lift action changes; boot keeps the baseline flags.
+BASE_LIFT_CPU="$(field "$WORK/base.json" lift_action.signature)"
+BASE_BOOT_CPU="$(field "$WORK/base.json" compile_actions.boot.signature)"
+LIFT_FLAGS=("${FLAGS[@]}" -mavx -mfma)
+make_ctx "$WORK/fma.json"
+[[ "$(field "$WORK/fma.json" lift_action.signature)" != "$BASE_LIFT_CPU" ]] || fail "FMA lift flags did not change the lift action"
+[[ "$(field "$WORK/fma.json" compile_actions.boot.signature)" == "$BASE_BOOT_CPU" ]] || fail "FMA lift flags changed the boot action"
+[[ "$(field "$WORK/fma.json" compile_actions.lift_scoped.spec.flags)" == *"-mavx"* ]] || fail "FMA lift flags not recorded"
+LIFT_FLAGS=()
+ok "FMA lift flags change only the lifted-object compile action"
+
+python3 -B - "$SHARED" <<'PY' || fail "python CPU variant rules"
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import native_manifest_lib as M
+assert M.CPU_VARIANT == "x86_64+cx16"
+assert M.CPU_VARIANT_FMA == "x86_64+cx16+fma"
+assert M.normalize_cpu_variant(None) == M.CPU_VARIANT
+assert M.normalize_cpu_variant(M.CPU_VARIANT_FMA) == M.CPU_VARIANT_FMA
+assert M.cpu_variant_flags(M.CPU_VARIANT) == []
+assert M.cpu_variant_flags(M.CPU_VARIANT_FMA) == ["-mavx", "-mfma"]
+try:
+    M.normalize_cpu_variant("x86_64+unknown")
+except SystemExit:
+    pass
+else:
+    raise AssertionError("unknown CPU variant was accepted")
+old_host = M.host_supports_avx_fma
+old_compiler = M.compiler_supports_avx_fma
+try:
+    M.host_supports_avx_fma = lambda: False
+    M.compiler_supports_avx_fma = lambda _cxx: True
+    assert M.resolve_cpu_variant(M.CPU_VARIANT_FMA, "fake") == M.CPU_VARIANT
+    M.host_supports_avx_fma = lambda: True
+    M.compiler_supports_avx_fma = lambda _cxx: False
+    assert M.resolve_cpu_variant(M.CPU_VARIANT_FMA, "fake") == M.CPU_VARIANT
+    M.compiler_supports_avx_fma = lambda _cxx: True
+    assert M.resolve_cpu_variant(M.CPU_VARIANT_FMA, "fake") == M.CPU_VARIANT_FMA
+    assert M.resolve_cpu_variant("x86_64+unknown", "fake") == M.CPU_VARIANT
+    assert M.resolve_cpu_variant(M.CPU_VARIANT, "fake") == M.CPU_VARIANT
+finally:
+    M.host_supports_avx_fma = old_host
+    M.compiler_supports_avx_fma = old_compiler
+abi = {"version": 3, "sha256": "aa"}
+lift = {"tool": "t", "modules": {}}
+compiler = {"identity": "c"}
+base = M.link_hash("xc2ns2", abi, "bb", None, lift, compiler, {})
+fma = M.link_hash("xc2ns2", abi, "bb", None, lift, compiler, {}, cpu_variant=M.CPU_VARIANT_FMA)
+assert base != fma
+assert fma == M.link_hash("xc2ns2", abi, "bb", None, lift, compiler, {}, cpu_variant=M.CPU_VARIANT_FMA)
+PY
+ok "Python CPU variant validation, flags and link hash"
 
 # Writer wiring in all four builders.
 for t in xc1de xc2ns2 xc3ns2 xcxns2; do

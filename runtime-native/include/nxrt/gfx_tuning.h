@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace nxrt::gfx {
 
@@ -25,17 +26,22 @@ void prewarm_hwdec_async();
 struct Tuning {
     std::atomic<int> anisotropy{0};        // 0 = what the game's samplers ask for; 2, 4, 8, 16 = at least this much on every filtering sampler
     std::atomic<float> lod_bias{0.0f};     // added to the LOD bias of every sampler (negative = sharper)
+    std::atomic<bool> drop_game_lod_bias{false};  // the game's own negative LOD bias (made for its temporal upscaler) is dropped on material samplers with linear mipmaps
     std::atomic<float> upscale_lod_bias{0.0f};   // automatic negative mip bias from temporal upscaler (material samplers only)
     std::atomic<int> anisotropy_scope{0};   // 0 = every filtering sampler; 1 = samplers whose game state asks for anisotropy (material only)
     std::atomic<float> render_scale{0.0f};  // the NVN back end's resolution scale from the game's play settings ([display] render_scale); 0 = not set
     std::atomic<bool> game_handles_render_quality{false};   // true when the game module implements [upscale] render_quality in-engine; NVN stays 1.0x
-    // The exact 3D scene size a fixed-resolution game renders at, in the guest's own pixels (0 = not published). A game module sets it
+    // The exact 3D scene size a fixed-resolution game builds, in the guest's own pixels (0 = not published). A game module sets it
     // (with GamePlay::fixed_render_resolution) before the first scene texture is used; the live render-quality state reads it at
-    // initialization and on every live change. It takes precedence
-    // over the size derived from [upscale] render_quality, so a title whose own clamp differs from the plain share (XC3's 1920x1080 cap,
-    // 0.5x DLSS floor) still tells the renderer the size it actually builds and NVN does not scale that scene a second time.
+    // initialization and on every live change. It takes precedence over the size derived from [upscale] render_quality, so a title
+    // whose own clamp differs from the plain share (XC3's 1920x1080 cap, 0.5x DLSS floor) tells the renderer the guest size it builds;
+    // the verified host factor below may then render that scene family at the selected size.
     std::atomic<int> fixed_scene_width{0};
     std::atomic<int> fixed_scene_height{0};
+    // True only while the verified fixed-scene title has the explicit opt-in to host-render that scene at the selected
+    // render-quality size, larger or smaller than its own 1920x1080 cap (Xenoblade 3 [display] render_above_1080p). False
+    // keeps the stock fixed-scene rule and every other title unchanged.
+    std::atomic<bool> fixed_scene_host_scale_enabled{false};
     // A game's live scale on some floats of one fragment shader's uniform block (Pokopia: the fog strength on its height-fog pass). When the
     // scale is not 1, that block is bound from a copy in the upload ring with the chosen floats multiplied; the game's memory is left alone.
     std::atomic<uint64_t> ufs_hash{0};     // the fragment shader's hash (its 16 hex digits as a number); 0 = off
@@ -46,16 +52,18 @@ struct Tuning {
 
 Tuning& tuning();                          // process-wide
 
-// Shared temporal-upscaler mip bias: log2(in_w / out_w) plus the reconstruction filter's step (0 for TAAU, -1 for
-// DLSS/FSR3), quantised to 0.25 and clamped to [-3, 0]. Bilinear, disabled and invalid inputs give 0.
+// Shared temporal-upscaler mip bias: log2(in_w / out_w) plus the reconstruction filter's step. TAAU keeps the
+// Nyquist ratio (0 at 1:1, negative only when upscaling); DLSS and FSR3 use -0.5 at native 1:1 (in_w >= out_w)
+// and keep -1 when upscaling. Quantised to 0.25 and clamped to [-3, 0]. Bilinear, disabled and invalid inputs give 0.
 enum class UpscaleBackend : uint8_t { Off = 0, Taau, Fsr3, Dlss, Bilinear };
 
 inline float upscale_mip_bias(int in_w, int in_h, int out_w, int out_h, UpscaleBackend backend, bool auto_mip_bias = true) {
     if (!auto_mip_bias || (backend != UpscaleBackend::Taau && backend != UpscaleBackend::Fsr3 && backend != UpscaleBackend::Dlss))
         return 0.0f;
     if (in_w <= 0 || in_h <= 0 || out_w <= 0 || out_h <= 0) return 0.0f;
-    const float extra = backend == UpscaleBackend::Taau ? 0.0f : -1.0f;
-    const float raw = std::log2(static_cast<float>(in_w) / static_cast<float>(out_w)) + extra;
+    const float ratio_bias = std::log2(static_cast<float>(in_w) / static_cast<float>(out_w));
+    const float extra = backend == UpscaleBackend::Taau ? 0.0f : ((in_w >= out_w) ? -0.5f : -1.0f);
+    const float raw = ratio_bias + extra;
     const float q = std::round(raw * 4.0f) * 0.25f;
     return std::max(-3.0f, std::min(0.0f, q));
 }
@@ -63,6 +71,20 @@ inline float upscale_mip_bias(int in_w, int in_h, int out_w, int out_h, UpscaleB
 inline float clamp_lod_bias(float value, float device_limit) {
     const float limit = std::isfinite(device_limit) ? std::fabs(device_limit) : 0.0f;
     return std::max(-limit, std::min(limit, value));
+}
+
+// Only Xenoblade 3 clears the game's negative material LOD bias while its NVN DLSS upscaler is off.
+inline bool drop_game_lod_bias_for_title(const char* title_id, bool upscaler_off) {
+    return upscaler_off && title_id && std::strcmp(title_id, "xc3ns2") == 0;
+}
+
+inline float tuned_lod_bias(float game_bias, bool material, bool linear_mip, bool drop_game_negative, float auto_bias,
+                            float manual_bias, bool mips) {
+    float b = game_bias;
+    if (drop_game_negative && material && linear_mip && b < 0.0f) b = 0.0f;
+    if (auto_bias != 0.0f && material && linear_mip) b += auto_bias;
+    if (manual_bias != 0.0f && mips) b += manual_bias;
+    return b;
 }
 
 inline float effective_lod_bias(float manual, float auto_bias, float game_bias, float device_limit, bool* clamped = nullptr) {

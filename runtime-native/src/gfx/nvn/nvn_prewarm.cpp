@@ -44,6 +44,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/sched_place.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_keyfile.h"
 #include "nvn_pipeline.h"
@@ -69,6 +70,7 @@ struct Job {
     uint64_t digest = 0;
     uint64_t code_hash = 0;                 // compute records: the compute shader's code hash (the session map's key)
     bool compute = false;                   // a compute pipeline, not a graphics key
+    bool guess = false;                     // built from a stream-out template, not from a record: recorded when a draw takes it
     int state = 0;                          // 0 queued, 1 building, 2 done, 3 taken over by a draw (the worker skips it)
     bool in_queue = false, promoted = false;
     bool taken = false;                     // a draw took the whole pipeline (state 2 with no pipe is then a success, not a failure)
@@ -91,6 +93,23 @@ std::unordered_map<uint64_t, std::shared_ptr<Job>> g_compute_session;   // compu
 std::unordered_set<uint64_t> g_digests;                      // recorded keys
 std::deque<std::shared_ptr<Job>> g_queue;                    // a job can sit in it twice (moved ahead): the second visit skips it
 std::unordered_map<uint64_t, std::vector<std::shared_ptr<Job>>> g_jobs;   // by digest; a job leaves when a draw takes it or takes it over
+// Stream-out pipelines have no parts and are built whole, 200-400 ms each. The ones of a title differ only in the vertex shader: geometry
+// shader, vertex layout and state repeat. A record of each kind seen is kept by geometry shader, and every program with that geometry
+// shader gets its pipeline built when the game sets the shaders. The template and program state is bounded and cleared on shutdown.
+constexpr size_t kMaxXfbTemplateGs = 256;
+constexpr size_t kMaxXfbTemplatesPerGs = 8;
+constexpr size_t kMaxXfbProgramGs = 256;
+constexpr size_t kMaxXfbProgramsPerGs = 64;
+constexpr size_t kMaxXfbProgramPairs = 4096;
+struct XfbProgramInfo {
+    uint64_t input_mask = 0;                // vertex input locations the shader declares (bits below 64)
+    bool input_valid = true;                // false: a location at or above 64, so the template layout cannot be checked
+};
+std::unordered_map<uint64_t, std::vector<Rec>> g_xfb_templates;   // geometry hash -> recorded templates (exact rest bytes)
+std::unordered_map<uint64_t, std::unordered_map<uint64_t, XfbProgramInfo>> g_xfb_programs;   // geometry -> vertex -> input layout
+size_t g_xfb_template_total = 0, g_xfb_program_total = 0, g_xfb_guesses = 0;
+bool g_xfb_guess = true;
+size_t g_xfb_max = 512;
 std::vector<std::thread> g_workers;
 std::thread g_saver;
 PrewarmStats g_stats;
@@ -117,6 +136,139 @@ void erase_compute_locked(const std::shared_ptr<Job>& j) {
     auto it = g_compute_session.find(j->code_hash);
     if (it != g_compute_session.end() && it->second == j) g_compute_session.erase(it);
     erase_job_locked(j);
+}
+
+bool same_xfb_template(const Rec& a, const Rec& b) {
+    return a.h[1] == b.h[1] && a.h[2] == b.h[2] && a.uint_samplers == b.uint_samplers &&
+           std::memcmp(a.rest, b.rest, kRestBytes) == 0;
+}
+
+XfbProgramInfo xfb_program_info(const ShaderInfo* vs) {
+    XfbProgramInfo info;
+    if (!vs) { info.input_valid = false; return info; }
+    for (const ShaderIo& in : vs->refl.inputs) {
+        const uint32_t count = in.array ? in.array : 1;
+        for (uint32_t e = 0; e < count; ++e) {
+            const uint32_t loc = in.location + e;
+            if (loc >= 64) { info.input_valid = false; return info; }
+            info.input_mask |= 1ull << loc;
+        }
+    }
+    return info;
+}
+
+bool xfb_template_accepts_vs(const Rec& tmpl, const XfbProgramInfo& vs) {
+    if (!vs.input_valid) return false;
+    constexpr size_t kAttrCountOff = offsetof(GraphicsKey, attr_count) - keyfile::kStageBytes;
+    constexpr size_t kAttrOff = offsetof(GraphicsKey, attr) - keyfile::kStageBytes;
+    uint32_t attr_count = 0;
+    std::memcpy(&attr_count, tmpl.rest + kAttrCountOff, sizeof attr_count);
+    attr_count = std::min<uint32_t>(attr_count, 16);
+    KeyAttr attrs[16] = {};
+    std::memcpy(attrs, tmpl.rest + kAttrOff, sizeof attrs);
+    uint64_t layout = 0;
+    for (uint32_t i = 0; i < attr_count; ++i)
+        if (attrs[i].location < 64) layout |= 1ull << attrs[i].location;
+    return (vs.input_mask & ~layout) == 0;
+}
+
+// g_mu held. Queues a guessed pipeline from `tmpl` with vertex shader `vs` when it is not recorded, queued or out of bounds.
+bool queue_xfb_guess_locked(const Rec& tmpl, uint64_t vs, const XfbProgramInfo& info) {
+    if (!g_xfb_guess || g_stop || !g_enabled || !vs) return false;
+    if (!xfb_template_accepts_vs(tmpl, info)) {
+        ++g_stats.xfb_skipped;
+        return false;
+    }
+    Rec r = tmpl;
+    r.h[0] = vs;
+    normalise_xfb(r);
+    const uint64_t digest = digest_of(r);
+    if (auto it = g_jobs.find(digest); it != g_jobs.end()) {
+        for (const auto& e : it->second)
+            if (std::memcmp(&e->rec, &r, sizeof r) == 0) {
+                ++g_stats.xfb_skipped;
+                return false;
+            }
+    }
+    for (auto range = g_by_any.equal_range(vs); range.first != range.second; ++range.first) {
+        const size_t idx = range.first->second;
+        if (idx < g_recs.size() && std::memcmp(&g_recs[idx], &r, sizeof r) == 0) {
+            ++g_stats.xfb_skipped;
+            return false;
+        }
+    }
+    if (g_digests.count(digest) || g_xfb_max == 0 || g_xfb_guesses >= g_xfb_max) {
+        ++g_stats.xfb_skipped;
+        return false;
+    }
+    auto j = std::make_shared<Job>();
+    j->rec = r;
+    j->digest = digest;
+    j->guess = j->in_queue = true;
+    g_jobs[digest].push_back(j);
+    g_queue.push_back(j);                     // behind recorded work: a recorded key keeps its priority
+    ++g_xfb_guesses;
+    ++g_stats.queued;
+    ++g_stats.xfb_queued;
+    g_cv.notify_all();
+    NXLOG_I(kTag, "stream-out vs %016llx gs %016llx: pipeline queued from a recorded template", static_cast<unsigned long long>(vs),
+            static_cast<unsigned long long>(r.h[2]));
+    return true;
+}
+
+// g_mu held.
+void learn_xfb_locked(const Rec& r) {
+    if (!g_xfb_guess || g_stop || !g_enabled || !r.rest[keyfile::kXfbOff] || !r.h[0] || !r.h[2]) return;
+    if (r.h[1] || r.uint_samplers) return;   // normalised stream-out records carry neither
+    const uint64_t gs = r.h[2];
+    auto it = g_xfb_templates.find(gs);
+    if (it == g_xfb_templates.end()) {
+        if (g_xfb_templates.size() >= kMaxXfbTemplateGs || g_xfb_template_total >= 512) {
+            ++g_stats.xfb_skipped;
+            return;
+        }
+        it = g_xfb_templates.emplace(gs, std::vector<Rec>{}).first;
+    }
+    std::vector<Rec>& known = it->second;
+    for (const Rec& k : known)
+        if (same_xfb_template(k, r)) return;
+    if (known.size() >= kMaxXfbTemplatesPerGs || g_xfb_template_total >= 512) {
+        ++g_stats.xfb_skipped;
+        return;
+    }
+    known.push_back(r);
+    ++g_xfb_template_total;
+    if (auto pit = g_xfb_programs.find(gs); pit != g_xfb_programs.end())
+        for (const auto& [vs, info] : pit->second) queue_xfb_guess_locked(r, vs, info);
+}
+
+void prewarm_xfb_program(const ShaderInfo* const stages[6]) {
+    if (!stages || !stages[0] || !stages[2] || stages[3] || stages[4] || stages[5]) return;
+    if (stages[0]->stage != ShaderStage::Vertex || stages[2]->stage != ShaderStage::Geometry) return;
+    const uint64_t vs = parse_hash(stages[0]->hash), gs = parse_hash(stages[2]->hash);
+    if (!vs || !gs) return;
+    const XfbProgramInfo info = xfb_program_info(stages[0]);
+    if (!info.input_valid) return;
+    prewarm_init();
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_enabled || g_stop || !g_xfb_guess) return;
+    auto git = g_xfb_programs.find(gs);
+    if (git == g_xfb_programs.end()) {
+        if (g_xfb_programs.size() >= kMaxXfbProgramGs || g_xfb_program_total >= kMaxXfbProgramPairs) {
+            ++g_stats.xfb_skipped;
+            return;
+        }
+        git = g_xfb_programs.emplace(gs, std::unordered_map<uint64_t, XfbProgramInfo>{}).first;
+    }
+    auto& progs = git->second;
+    if (progs.count(vs) || progs.size() >= kMaxXfbProgramsPerGs || g_xfb_program_total >= kMaxXfbProgramPairs) {
+        ++g_stats.xfb_skipped;
+        return;
+    }
+    progs.emplace(vs, info);
+    ++g_xfb_program_total;
+    if (auto tit = g_xfb_templates.find(gs); tit != g_xfb_templates.end())
+        for (const Rec& t : tit->second) queue_xfb_guess_locked(t, vs, info);
 }
 
 void load_file() {
@@ -164,6 +316,7 @@ void load_file() {
         for (uint64_t h : r.h)
             if (h) g_by_any.emplace(h, g_recs.size());
         g_recs.push_back(r);
+        learn_xfb_locked(r);
     }
     g_stats.loaded = g_recs.size();
 }
@@ -185,8 +338,22 @@ void append_record(const Rec& r) {
     f.write(reinterpret_cast<const char*>(&r), sizeof r);
 }
 
+// g_mu held. Records a key once, appends it to the file and teaches any stream-out template it carries.
+bool record_locked(const Rec& in) {
+    Rec r = in;
+    normalise_xfb(r);
+    if (g_recs.size() >= kMaxRecords || !g_digests.insert(digest_of(r)).second) return false;
+    g_recs.push_back(r);
+    g_rec_jobs.push_back(nullptr);                              // built or linked at its draw this session
+    ++g_stats.recorded;
+    append_record(r);
+    learn_xfb_locked(r);
+    return true;
+}
+
 void worker_main() {
     log_set_thread_name("nvn-prewarm");
+    nxrt::kernel::sched_apply_background_affinity();
     set_compile_thread_priority();
     for (;;) {
         std::shared_ptr<Job> j;
@@ -228,6 +395,7 @@ void worker_main() {
                 j->built_ok = true;
                 ++g_stats.built;
                 if (j->compute) ++g_stats.compute_built;
+                if (j->guess) ++g_stats.xfb_built;
                 // A create this fast did not compile anything: the driver already had the blob from its on-disk
                 // VkPipelineCache. A slow one is the shader compile the prewarm exists to move off the frame.
                 if (build_ms < keyfile::kDriverCacheHitMs) ++g_stats.built_warm;
@@ -237,9 +405,11 @@ void worker_main() {
                 // failure. The draw discovers it at first use (and Play appends the record it actually asks for).
                 ++g_stats.missing;
                 if (j->compute) ++g_stats.compute_missing;
+                if (j->guess) ++g_stats.xfb_missing;
             } else {
                 ++g_stats.failed;
                 if (j->compute) ++g_stats.compute_failed;
+                if (j->guess) ++g_stats.xfb_failed;
             }
             if (j->up) {                       // a draw linked it meanwhile: this one replaces the linked one (gpl_take_upgrade)
                 j->up->pipe = p;
@@ -282,6 +452,7 @@ void log_summary_locked() {
 
 void saver_main() {
     log_set_thread_name("nvn-cache-save");
+    nxrt::kernel::sched_apply_background_affinity();
     std::unique_lock<std::mutex> lk(g_mu);
     uint64_t logged = 0;
     auto next_summary = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -335,6 +506,11 @@ void prewarm_init() {
         g_stop = false;
         g_enabled = config_get_bool("nvn", "prewarm", true);
         g_path = config_get_str("nvn", "pipeline_keys", "pipeline_keys.bin");
+        g_xfb_guess = config_get_bool("nvn", "prewarm_xfb_guesses", true);
+        g_xfb_max = static_cast<size_t>(std::clamp<int64_t>(config_get_int("nvn", "prewarm_xfb_max", 512), 0, 4096));
+        g_xfb_templates.clear();
+        g_xfb_programs.clear();
+        g_xfb_template_total = g_xfb_program_total = g_xfb_guesses = 0;
         if (!g_enabled || g_path.empty()) {
             g_enabled = false;
             return;
@@ -380,11 +556,7 @@ void prewarm_record(const GraphicsKey& key) {
     if (!rec_of(key, &r)) return;                               // the record has no room for tessellation stages
     std::lock_guard<std::mutex> lk(g_mu);
     if (!g_enabled) return;
-    if (g_recs.size() >= kMaxRecords || !g_digests.insert(digest_of(r)).second) return;
-    g_recs.push_back(r);
-    g_rec_jobs.push_back(nullptr);                              // built or linked at its draw this session
-    ++g_stats.recorded;
-    append_record(r);
+    record_locked(r);
 }
 
 void prewarm_record_compute(const ShaderInfo* cs) {
@@ -587,6 +759,10 @@ bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<b
             j->pipe = VK_NULL_HANDLE;
             j->taken = true;
             ++g_stats.taken;
+            if (j->guess) {
+                ++g_stats.xfb_taken;
+                if (record_locked(j->rec)) ++g_stats.xfb_recorded;
+            }
             return true;
         }
         if (j->state == 3) return false;
@@ -608,6 +784,7 @@ bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<b
             j->state = 3;
             erase_job_locked(j);
             ++g_stats.claimed;
+            if (j->guess) ++g_stats.xfb_claimed;
             return false;
         }
         const auto t0 = std::chrono::steady_clock::now();        // being built: wait for it
@@ -633,6 +810,8 @@ void prewarm_request_stop() {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_stop = true;
+        for (const auto& j : g_queue)
+            if (j->guess && j->state == 0) ++g_stats.xfb_aborted;
         g_queue.clear();
     }
     g_cv.notify_all();
@@ -645,6 +824,8 @@ void prewarm_shutdown() {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_inited) return;
         g_stop = true;
+        for (const auto& j : g_queue)
+            if (j->guess && j->state == 0) ++g_stats.xfb_aborted;
         workers.swap(g_workers);
         saver = std::move(g_saver);
         g_queue.clear();
@@ -654,14 +835,22 @@ void prewarm_shutdown() {
     if (saver.joinable()) saver.join();
     std::lock_guard<std::mutex> lk(g_mu);
     for (auto& [h, vec] : g_jobs)
-        for (auto& j : vec)
-            if (j->state == 2 && j->pipe) vkDestroyPipeline(vkdev(), j->pipe, nullptr);     // built and never used
+        for (auto& j : vec) {
+            if (j->state == 2 && j->pipe) {     // built and never used
+                if (j->guess) ++g_stats.xfb_unused;
+                vkDestroyPipeline(vkdev(), j->pipe, nullptr);
+            }
+        }
     for (auto& [hash, j] : g_compute_session)
         if (j->state == 2 && j->pipe) vkDestroyPipeline(vkdev(), j->pipe, nullptr);
     g_jobs.clear();
     g_compute_session.clear();
+    g_xfb_templates.clear();
+    g_xfb_programs.clear();
+    g_xfb_template_total = g_xfb_program_total = g_xfb_guesses = 0;
     NXLOG_I(kTag, "prewarm: %llu recorded (%llu compute), %llu loaded, %llu queued, %llu built ahead (%llu warm from the driver cache, %llu compiled, %llu failed, %llu without a translated shader), "
-                  "%llu taken (%llu waited %.1f ms), %llu compute taken (%llu waited %.1f ms), %llu linked from parts while building, %llu taken over by a draw",
+                  "%llu taken (%llu waited %.1f ms), %llu compute taken (%llu waited %.1f ms), %llu linked from parts while building, %llu taken over by a draw; "
+                  "stream-out guesses: %llu queued, %llu built, %llu failed, %llu missing, %llu claimed, %llu taken, %llu recorded, %llu skipped, %llu aborted, %llu unused",
             static_cast<unsigned long long>(g_stats.recorded), static_cast<unsigned long long>(g_stats.compute_recorded),
             static_cast<unsigned long long>(g_stats.loaded), static_cast<unsigned long long>(g_stats.queued),
             static_cast<unsigned long long>(g_stats.built), static_cast<unsigned long long>(g_stats.built_warm),
@@ -669,7 +858,12 @@ void prewarm_shutdown() {
             static_cast<unsigned long long>(g_stats.missing), static_cast<unsigned long long>(g_stats.taken),
             static_cast<unsigned long long>(g_stats.waited), g_stats.wait_ms,
             static_cast<unsigned long long>(g_stats.compute_taken), static_cast<unsigned long long>(g_stats.compute_waited), g_stats.compute_wait_ms,
-            static_cast<unsigned long long>(g_stats.linked_meanwhile), static_cast<unsigned long long>(g_stats.claimed));
+            static_cast<unsigned long long>(g_stats.linked_meanwhile), static_cast<unsigned long long>(g_stats.claimed),
+            static_cast<unsigned long long>(g_stats.xfb_queued), static_cast<unsigned long long>(g_stats.xfb_built),
+            static_cast<unsigned long long>(g_stats.xfb_failed), static_cast<unsigned long long>(g_stats.xfb_missing),
+            static_cast<unsigned long long>(g_stats.xfb_claimed), static_cast<unsigned long long>(g_stats.xfb_taken),
+            static_cast<unsigned long long>(g_stats.xfb_recorded), static_cast<unsigned long long>(g_stats.xfb_skipped),
+            static_cast<unsigned long long>(g_stats.xfb_aborted), static_cast<unsigned long long>(g_stats.xfb_unused));
     g_inited = false;
     g_stats = PrewarmStats{};
     g_recs.clear();
@@ -719,6 +913,7 @@ void prewarm_program_shaders(const ShaderInfo* const stages[6]) {
     // program's shader parts again although its whole pipeline was already ready.
     const bool covered = prewarm_covers_program(stages);
     prewarm_program(stages);
+    prewarm_xfb_program(stages);
     gpl_program(stages, covered);
 }
 

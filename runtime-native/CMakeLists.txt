@@ -172,7 +172,16 @@ if(NXRT_BUILD_TESTS)
         file(GLOB NXRT_GAME_CORE_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/games/${NXRT_TEST_GAME}/tests/core/*.cpp")
         list(APPEND NXRT_TEST_SOURCES ${NXRT_GAME_CORE_TEST_SOURCES})
     endif()
-    add_executable(nxrt_tests ${NXRT_TEST_SOURCES})
+    # The memory test hooks are compiled into this object copy only; the production nxrt objects stay
+    # without counters and injection. The executable links these object files before the static
+    # library, so the library's copies of these two sources are not selected.
+    add_library(nxrt_memory_test_objects OBJECT
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/svc_memory.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/mem/write_watch.cpp")
+    target_include_directories(nxrt_memory_test_objects PRIVATE include)
+    target_link_libraries(nxrt_memory_test_objects PRIVATE nxrt)
+    target_compile_definitions(nxrt_memory_test_objects PRIVATE NXRT_MEMORY_TEST_HOOKS=1)
+    add_executable(nxrt_tests ${NXRT_TEST_SOURCES} $<TARGET_OBJECTS:nxrt_memory_test_objects>)
     target_include_directories(nxrt_tests PRIVATE tests)
     if(NXRT_TEST_GAME STREQUAL "xcxns2")
         # The XBX overlay test reads the title's play table, whose GameDefaults definition lives in src/gfx/play.

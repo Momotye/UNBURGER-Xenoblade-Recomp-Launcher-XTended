@@ -16,6 +16,7 @@
 // the identity + title facts + play-mode scene management.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "nxrt/game.h"
@@ -43,14 +44,17 @@ const play::GamePlay& xc3_game_play();   // xc3ns2_game.cpp (only built with nxr
 
 // The scene size a fixed-quality mode pins at an out_w x out_h output: the share of the output
 // rounded to 4-texel groups, floored at 0.5x for XC3's DLSS network, then capped at 1920x1080
-// (clamp_xc3_scene). {0, 0} for the console mode (share <= 0): no pin.
+// (clamp_xc3_scene). {0, 0} for the console mode (share <= 0): no pin. The GamePlay::scene_size
+// callback returns the rendered size: the scene published at start-up (or that fresh scene when
+// none is published), multiplied by fixed_scene_host_scale_for when the verified [display]
+// render_above_1080p opt-in is active, including a smaller live switch.
 SceneSize scene_size_for(int out_w, int out_h, double share);
 
 // The output the quality is a share of: play::render_output_height() ([am] resolution's height,
 // else 1080) and [am] resolution's width when it parses, else 16:9 of that height.
 SceneSize output_size_for_config();
 
-// Verifies the instruction words at the eight hook sites in guest `main` at `base`
+// Verifies the instruction words at the scene hook sites in guest `main` at `base`
 // (xc3ns2_scene_sites.h). Read-only.
 // Returns the first mismatching site's name, or nullptr when all match.
 const char* verify_guest_sites(uint64_t base);
@@ -63,5 +67,24 @@ bool install_scene_hooks(uint64_t base, SceneSize scene);
 // Removes whatever install_scene_hooks installed, resets the rebuild state and clears the fixed scene
 // size this module published (it never clears one it did not write). Safe when nothing is installed.
 void remove_scene_hooks();
+
+// True while the frame-period, menu/effect and scene-unloading hooks are installed and their
+// build id and instruction words verified. Play mode uses this to allow only the stock 60 fps
+// when the hooks are unavailable.
+bool high_rate_ready();
+
+// Frame-rate policy used by the XC3 hooks and their tests.
+// The effective limit in Hz: an override outside 30..240 or non-finite falls back to 60; with a
+// film playing a rate above 60 becomes 60 (an explicit 30 limit stays 30). The logic step: the
+// limit's period, raised to the recent mean frame time when that is more than 8% above the period
+// (loading samples over 50 ms count as 50 ms). The rate above 60 rounded to an integer, or 0 when
+// the step is not above 60 fps. The release queue is paced at most once per 1/60 s only while the
+// configured effective limit is above 60; its hold check ignores a backwards monotonic clock so
+// calls cannot be starved.
+double frame_limit_hz(double override_hz, bool movie_playing);
+double frame_step_period(double limit_hz, const float* samples_ms, std::size_t count);
+int high_rate_above_60(double step_period);
+bool release_queue_pacing_active(double effective_hz);
+bool release_queue_hold(uint64_t now_ns, uint64_t last_ns);
 
 }  // namespace nxrt::games::xc3ns2

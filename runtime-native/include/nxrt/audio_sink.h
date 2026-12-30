@@ -47,11 +47,18 @@ public:
     virtual uint32_t write(const int16_t* pcm, uint32_t frames) = 0;
     // Frames queued but not yet played.
     virtual uint32_t queued_frames() = 0;
+    // Frames the device holds queued, including any internal reserve that queued_frames() hides from the guest. The periodic
+    // stats logger samples this value; sinks without a hidden reserve return queued_frames().
+    virtual uint32_t buffered_frames() { return queued_frames(); }
     // True when queued_frames() follows a real (or simulated) device clock that drains at the sample rate. The audio renderer then
     // paces itself by the queue level (it keeps about 40 ms queued) instead of by the host clock, so a device that runs a little fast
     // or slow never overflows or starves the queue. The null sink simulates the drain (see NullSink) but does not advertise a clock;
     // the paced sink does.
     virtual bool has_device_clock() const { return false; }
+    // True only when the opened output currently has a verified 5.1 layout with an LFE channel. Unknown, stereo,
+    // headphone, downmix, null and simulated outputs return false, so bass management stays off and never moves bass
+    // into a channel that is not played. Live sinks recheck their current layout when the bass layer polls.
+    virtual bool has_subwoofer() const { return false; }
     virtual const char* name() const = 0;
     // The counters above. The base class has no write path of its own, so by default it reports zeros.
     virtual SinkStats stats() { return {}; }
@@ -116,6 +123,10 @@ std::shared_ptr<AudioSink> make_paced_sink(double skew_ppm = 0.0);
 // named <stem>.1<ext>, <stem>.2<ext>, and so on. The WAV header is patched about once per second of audio and at close().
 // src/services/audio_wav.cpp.
 std::shared_ptr<AudioSink> make_wav_tee(std::shared_ptr<AudioSink> inner, const std::string& path);
+
+// Applies [audio] bass_management to 6-channel 5.1 output on its way to `inner`; stereo output and an output without
+// a verified 5.1 layout with an LFE channel pass through unchanged (src/services/audio_bass.cpp).
+std::shared_ptr<AudioSink> make_bass_sink(std::shared_ptr<AudioSink> inner);
 
 // Writes 16-bit PCM WAV files. Stereo is WAVE_FORMAT_PCM; 6 channels is WAVE_FORMAT_EXTENSIBLE with channel mask 0x3F.
 // The header sizes are kept valid while the file is open, so a process that dies without close() still leaves a readable file.

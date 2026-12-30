@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "nxrt/audio_output_layout.h"
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/log.h"
@@ -89,6 +90,7 @@ public:
     uint32_t write(const int16_t* pcm, uint32_t frames) override;
     uint32_t queued_frames() override;
     bool has_device_clock() const override { return true; }   // SamplesPlayed is the device's own clock
+    bool has_subwoofer() const override { return has_subwoofer_.load(std::memory_order_relaxed); }
     const char* name() const override { return "xaudio2"; }
     SinkStats stats() override;
 
@@ -128,6 +130,8 @@ private:
 
     IXAudio2* engine_ = nullptr;
     IXAudio2MasteringVoice* master_ = nullptr;
+    DWORD speakers_ = 0;   // the output device's channel mask from the mastering voice
+    std::atomic<bool> has_subwoofer_{false};
     IXAudio2SourceVoice* source_ = nullptr;
     Callback callback_;
     bool com_owned_ = false;          // this sink called CoInitializeEx successfully and must balance it
@@ -157,6 +161,8 @@ private:
 
 bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
     close();
+    has_subwoofer_.store(false, std::memory_order_relaxed);
+    speakers_ = 0;
     if (channels != 2 && channels != 6) {
         NXLOG_W("audio", "xaudio2: %u channels not supported (2 or 6)", channels);
         return false;
@@ -201,6 +207,11 @@ bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
         teardown();
         return false;
     }
+
+    speakers_ = 0;
+    const HRESULT mask_hr = master_->GetChannelMask(&speakers_);
+    const bool mask_ok = SUCCEEDED(mask_hr);
+    if (!mask_ok) speakers_ = 0;
 
     // Stereo is plain PCM; 5.1 needs WAVEFORMATEXTENSIBLE with the channel mask.
     WAVEFORMATEXTENSIBLE wfx{};
@@ -248,11 +259,16 @@ bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
     }
     channels_ = channels;
     rate_ = sample_rate;
-    NXLOG_I("audio", "xaudio2: opened %u Hz, %u channels, volume %.2f", sample_rate, channels, applied_volume_);
+    const bool lfe = xaudio2_output_is_51_with_lfe(channels, true, mask_ok, speakers_);
+    has_subwoofer_.store(lfe, std::memory_order_relaxed);
+    NXLOG_I("audio", "xaudio2: opened %u Hz, %u channels, volume %.2f; device channel mask 0x%lx%s, LFE: %s", sample_rate, channels,
+            applied_volume_, static_cast<unsigned long>(speakers_), mask_ok ? "" : " (query failed)", lfe ? "yes" : "no");
     return true;
 }
 
 void XAudio2Sink::close() {
+    has_subwoofer_.store(false, std::memory_order_relaxed);
+    speakers_ = 0;
     if (!engine_ && !com_owned_) return;
     if (source_) {
         NXLOG_I("audio", "%s", format_stats(name(), stats()).c_str());
@@ -285,6 +301,8 @@ void XAudio2Sink::teardown() {
         com_owned_ = false;
         if (GetCurrentThreadId() == com_thread_) CoUninitialize();
     }
+    speakers_ = 0;
+    has_subwoofer_.store(false, std::memory_order_relaxed);
     channels_ = 0;
 }
 

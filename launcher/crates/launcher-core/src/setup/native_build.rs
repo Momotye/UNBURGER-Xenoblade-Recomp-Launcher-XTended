@@ -39,8 +39,441 @@ use super::CancelToken;
 pub const NATIVE_EXECUTABLE: &str = "xc2_boot";
 /// The isolated native manifest.
 pub const NATIVE_MANIFEST_REL: &str = "build/native/install-manifest.json";
-/// CPU variant the native build uses (`-mcx16`, no `-march=native`, no `+fma`).
+/// The portable CPU baseline for generated native code (`-mcx16`, no `-march=native`).
 pub const NATIVE_CPU_VARIANT: &str = "x86_64+cx16";
+/// The generated-code variant for processors that run AVX and FMA3.
+pub const NATIVE_CPU_VARIANT_FMA: &str = "x86_64+cx16+fma";
+/// Environment variable that opts a Linux build into the FMA generated-code variant.
+pub const NATIVE_CPU_VARIANT_ENV: &str = "NXRT_NATIVE_CPU_VARIANT";
+/// Every known native generated-code CPU variant.
+pub const NATIVE_CPU_VARIANTS: [&str; 2] = [NATIVE_CPU_VARIANT, NATIVE_CPU_VARIANT_FMA];
+
+/// True for a known generated-code CPU variant token.
+pub fn native_cpu_variant_known(value: &str) -> bool {
+    NATIVE_CPU_VARIANTS.contains(&value)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn host_cpu_features() -> (bool, bool) {
+    (
+        std::arch::is_x86_feature_detected!("avx"),
+        std::arch::is_x86_feature_detected!("fma"),
+    )
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn host_cpu_features() -> (bool, bool) {
+    (false, false)
+}
+
+/// Whether the selected compiler accepts the AVX/FMA generated-code flags. The probe runs
+/// through the managed process boundary with a hard timeout so a hung compiler cannot stall
+/// Setup or leave its process tree behind.
+fn compiler_supports_avx_fma(cxx: &str) -> bool {
+    use crate::platform::process::{ProcessHost, ProcessSpec, SystemProcessHost};
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut spec = ProcessSpec::new(cxx, cwd).env("LC_ALL", "C");
+    for arg in ["-mavx", "-mfma", "-x", "c++", "-fsyntax-only", "-"] {
+        spec = spec.arg(arg);
+    }
+    let mut child = match SystemProcessHost.spawn(&spec) {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    match child.wait_timeout(PROBE_TIMEOUT) {
+        Ok(Some(status)) => status.success,
+        _ => {
+            let _ = child.terminate_tree(std::time::Duration::from_secs(1));
+            false
+        }
+    }
+}
+
+/// Resolve the generated-code variant from explicit feature facts, for deterministic tests.
+pub fn resolve_native_cpu_variant(
+    requested: Option<&str>,
+    host_avx: bool,
+    host_fma: bool,
+    compiler_supports: bool,
+) -> &'static str {
+    if requested == Some(NATIVE_CPU_VARIANT_FMA) && host_avx && host_fma && compiler_supports {
+        NATIVE_CPU_VARIANT_FMA
+    } else {
+        NATIVE_CPU_VARIANT
+    }
+}
+
+/// Resolve a requested variant against the host and compiler. An unrecognised or unsupported
+/// request falls back to the portable baseline.
+pub fn native_cpu_variant_for_request(requested: Option<&str>) -> &'static str {
+    let requested = requested.filter(|value| !value.is_empty());
+    if requested != Some(NATIVE_CPU_VARIANT_FMA) {
+        return NATIVE_CPU_VARIANT;
+    }
+    let (avx, fma) = host_cpu_features();
+    if !(avx && fma) {
+        return NATIVE_CPU_VARIANT;
+    }
+    let cxx = std::env::var("CXX")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "clang++".to_string());
+    resolve_native_cpu_variant(requested, avx, fma, compiler_supports_avx_fma(&cxx))
+}
+
+/// The CPU variant the Linux native build selects for generated guest C++.
+pub fn native_cpu_variant() -> &'static str {
+    let requested = std::env::var(NATIVE_CPU_VARIANT_ENV).ok();
+    native_cpu_variant_for_request(requested.as_deref())
+}
+
+/// Whether a recorded CPU variant can run with the given AVX and FMA facts.
+pub fn native_cpu_variant_runs_with(recorded: &str, host_avx: bool, host_fma: bool) -> bool {
+    match recorded {
+        NATIVE_CPU_VARIANT => true,
+        NATIVE_CPU_VARIANT_FMA => host_avx && host_fma,
+        _ => false,
+    }
+}
+
+/// Whether a recorded CPU variant can run on this host. Unknown tokens never run.
+pub fn native_cpu_variant_runs_here(recorded: &str) -> bool {
+    let (avx, fma) = host_cpu_features();
+    native_cpu_variant_runs_with(recorded, avx, fma)
+}
+
+fn native_manifest_cpu_value(install_root: &Path, manifest_rel: &str) -> Option<String> {
+    let bytes = fs::read(install_root.join(manifest_rel)).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    match value.get("cpu") {
+        None => Some(NATIVE_CPU_VARIANT.to_string()),
+        Some(Value::String(cpu)) if !cpu.trim().is_empty() => Some(cpu.clone()),
+        _ => None,
+    }
+}
+
+/// True when the native manifest records a known CPU variant that the given feature facts run.
+pub fn native_manifest_cpu_runs_with(
+    install_root: &Path,
+    manifest_rel: &str,
+    host_avx: bool,
+    host_fma: bool,
+) -> bool {
+    native_manifest_cpu_value(install_root, manifest_rel).is_some_and(|cpu| {
+        native_cpu_variant_known(&cpu) && native_cpu_variant_runs_with(&cpu, host_avx, host_fma)
+    })
+}
+
+/// True when the native manifest records a known CPU variant this host can run.
+pub fn native_manifest_cpu_runs_here(install_root: &Path, manifest_rel: &str) -> bool {
+    let (avx, fma) = host_cpu_features();
+    native_manifest_cpu_runs_with(install_root, manifest_rel, avx, fma)
+}
+
+/// True when the native manifest's CPU variant is known, runnable here and equal to `expected`.
+pub fn native_manifest_cpu_matches(
+    install_root: &Path,
+    manifest_rel: &str,
+    expected: &str,
+) -> bool {
+    native_cpu_variant_known(expected)
+        && native_cpu_variant_runs_here(expected)
+        && native_manifest_cpu_value(install_root, manifest_rel)
+            .is_some_and(|recorded| recorded == expected)
+}
+
+/// True when the native manifest's CPU variant matches the current Setup selection.
+pub fn native_manifest_cpu_matches_current(install_root: &Path, manifest_rel: &str) -> bool {
+    native_manifest_cpu_matches(install_root, manifest_rel, native_cpu_variant())
+}
+
+fn cpu_variant_static(value: &str) -> Option<&'static str> {
+    match value {
+        NATIVE_CPU_VARIANT => Some(NATIVE_CPU_VARIANT),
+        NATIVE_CPU_VARIANT_FMA => Some(NATIVE_CPU_VARIANT_FMA),
+        _ => None,
+    }
+}
+
+/// Read the recorded CPU variant. A missing `cpu` entry is a legacy baseline manifest; an
+/// explicit non-string or empty value is malformed and rejected.
+fn native_manifest_recorded_cpu(existing: &Value) -> Result<&str, String> {
+    match existing.get("cpu") {
+        None => Ok(NATIVE_CPU_VARIANT),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value.as_str()),
+        Some(Value::String(_)) => Err(
+            "CPU variant changed after the build script's link (the manifest `cpu` entry is empty); rerun Setup so the generated code is compiled for the current processor."
+                .to_string(),
+        ),
+        Some(_) => Err(
+            "CPU variant changed after the build script's link (the manifest `cpu` entry is not a string); rerun Setup so the generated code is compiled for the current processor."
+                .to_string(),
+        ),
+    }
+}
+
+fn cpu_variant_mismatch_error(recorded: &str, expected: &str) -> String {
+    format!(
+        "CPU variant changed after the build script's link (recorded {recorded}, current is {expected}); rerun Setup so the generated code is compiled for the current processor."
+    )
+}
+
+/// Select the CPU variant the Rust writer should record for this executable. The build script
+/// writes its manifest immediately after the link. If the script fell back to the portable
+/// baseline while the launcher selected FMA, keep the baseline it actually built instead of
+/// relabelling the executable or failing Setup. An FMA manifest is never relabelled as baseline.
+pub(crate) fn effective_native_manifest_cpu(
+    existing: Option<&Value>,
+    same_executable: bool,
+    selected: &str,
+) -> Result<&'static str, String> {
+    let selected_variant = cpu_variant_static(selected)
+        .ok_or_else(|| cpu_variant_mismatch_error(selected, selected))?;
+    if !same_executable {
+        return Ok(selected_variant);
+    }
+    let Some(existing) = existing else {
+        return Ok(selected_variant);
+    };
+    let recorded = native_manifest_recorded_cpu(existing)?;
+    let recorded_variant = cpu_variant_static(recorded)
+        .ok_or_else(|| cpu_variant_mismatch_error(recorded, selected))?;
+    if recorded_variant == selected_variant {
+        return Ok(recorded_variant);
+    }
+    let explicit_baseline = matches!(
+        existing.get("cpu"),
+        Some(Value::String(value)) if value == NATIVE_CPU_VARIANT
+    );
+    if explicit_baseline && selected_variant == NATIVE_CPU_VARIANT_FMA {
+        return Ok(NATIVE_CPU_VARIANT);
+    }
+    Err(cpu_variant_mismatch_error(recorded, selected))
+}
+
+/// Verify that an existing manifest beside the same executable records the CPU variant that was
+/// just compiled, so the writer cannot describe a build produced with different code generation.
+pub fn verify_native_manifest_cpu_after_link(
+    existing: &Value,
+    expected: &str,
+) -> Result<(), String> {
+    if !native_cpu_variant_known(expected) {
+        return Err(cpu_variant_mismatch_error(expected, expected));
+    }
+    let recorded = native_manifest_recorded_cpu(existing)?;
+    if !native_cpu_variant_known(recorded) {
+        return Err(cpu_variant_mismatch_error(recorded, expected));
+    }
+    if recorded == expected {
+        return Ok(());
+    }
+    // The script may have fallen back to the portable baseline when its probe failed. Accept the
+    // explicit baseline it reported instead of failing Setup or relabelling the build as FMA.
+    let explicit_baseline = matches!(
+        existing.get("cpu"),
+        Some(Value::String(value)) if value == NATIVE_CPU_VARIANT
+    );
+    if explicit_baseline && expected == NATIVE_CPU_VARIANT_FMA {
+        return Ok(());
+    }
+    Err(cpu_variant_mismatch_error(recorded, expected))
+}
+
+/// Whether a manifest write is a standalone creation or validates the script's post-link output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManifestWriteMode {
+    Standalone,
+    AfterBuild,
+}
+
+pub(crate) fn script_manifest_error(path: &Path, detail: &str) -> String {
+    format!(
+        "Native link verification failed: {} {detail}; rerun Setup so the executable and its manifest are produced together.",
+        path.display()
+    )
+}
+
+/// Read the native manifest left by the build script, or leave the standalone path's optional
+/// existing manifest behavior unchanged.
+pub(crate) fn load_existing_manifest(
+    install_root: &Path,
+    manifest_rel: &str,
+    mode: ManifestWriteMode,
+) -> Result<(Option<Vec<u8>>, Option<Value>), String> {
+    let path = install_root.join(manifest_rel);
+    match mode {
+        ManifestWriteMode::AfterBuild => {
+            let bytes = fs::read(&path).map_err(|error| {
+                script_manifest_error(
+                    &path,
+                    &format!("was not written by the build script: {error}"),
+                )
+            })?;
+            let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+                script_manifest_error(&path, &format!("is not valid JSON: {error}"))
+            })?;
+            if !value.is_object() {
+                return Err(script_manifest_error(&path, "is not a JSON object"));
+            }
+            if value.get("version").and_then(Value::as_u64) != Some(1) {
+                return Err(script_manifest_error(
+                    &path,
+                    "does not record manifest version 1",
+                ));
+            }
+            Ok((Some(bytes), Some(value)))
+        }
+        ManifestWriteMode::Standalone => {
+            let bytes = fs::read(&path).ok();
+            let value = bytes
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+            Ok((bytes, value))
+        }
+    }
+}
+
+/// Require the build script manifest's artifact block to name the actual ELF bytes.
+pub(crate) fn verify_script_manifest_artifact(
+    manifest: &Value,
+    path: &Path,
+    artifact: &Value,
+) -> Result<(), String> {
+    let actual_size = artifact
+        .get("size")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "the executable artifact has no size".to_string())?;
+    let actual_sha = artifact
+        .get("sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the executable artifact has no sha256".to_string())?;
+    let recorded = manifest
+        .get("artifact")
+        .ok_or_else(|| script_manifest_error(path, "has no artifact identity"))?;
+    let recorded = recorded
+        .as_object()
+        .ok_or_else(|| script_manifest_error(path, "artifact identity is not an object"))?;
+    let size = recorded
+        .get("size")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| script_manifest_error(path, "artifact size is missing or malformed"))?;
+    let sha = recorded
+        .get("sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| script_manifest_error(path, "artifact sha256 is missing or malformed"))?;
+    if size != actual_size || !sha.eq_ignore_ascii_case(actual_sha) {
+        return Err(script_manifest_error(
+            path,
+            &format!(
+                "artifact identity does not match the executable (manifest size {size} sha256 {sha}; executable size {actual_size} sha256 {actual_sha})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Require an explicit CPU variant from the current build script and resolve the effective value.
+pub(crate) fn verify_script_manifest_cpu(
+    manifest: &Value,
+    path: &Path,
+    selected: &str,
+) -> Result<&'static str, String> {
+    let selected_variant = cpu_variant_static(selected)
+        .ok_or_else(|| script_manifest_error(path, "selected CPU variant is unknown"))?;
+    let recorded = match manifest.get("cpu") {
+        Some(Value::String(value)) if !value.trim().is_empty() => value.as_str(),
+        Some(Value::String(_)) => {
+            return Err(script_manifest_error(path, "has an empty `cpu` entry"))
+        }
+        Some(_) => return Err(script_manifest_error(path, "has a non-string `cpu` entry")),
+        None => return Err(script_manifest_error(path, "has no explicit `cpu` entry")),
+    };
+    let recorded_variant = cpu_variant_static(recorded).ok_or_else(|| {
+        script_manifest_error(path, &format!("records unknown CPU variant {recorded}"))
+    })?;
+    if !native_cpu_variant_runs_here(recorded_variant) {
+        return Err(script_manifest_error(
+            path,
+            &format!("records CPU variant {recorded}, which cannot run on this host"),
+        ));
+    }
+    if recorded_variant == selected_variant {
+        return Ok(recorded_variant);
+    }
+    if recorded_variant == NATIVE_CPU_VARIANT && selected_variant == NATIVE_CPU_VARIANT_FMA {
+        return Ok(NATIVE_CPU_VARIANT);
+    }
+    Err(script_manifest_error(
+        path,
+        &format!("records CPU variant {recorded}, current selection is {selected}"),
+    ))
+}
+
+/// Require the script manifest's lift, ABI, stub, closure, compiler and link fields to describe
+/// the current link inputs before the launcher certifies the executable.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_script_manifest_build_fields(
+    path: &Path,
+    manifest: &Value,
+    lift: &Value,
+    abi: &Value,
+    stub: &str,
+    nav_patch: Option<&Value>,
+    closure: &str,
+    compiler_identity: &str,
+    link: &str,
+) -> Result<(), String> {
+    let mismatch = |field: &str| {
+        script_manifest_error(
+            path,
+            &format!("`{field}` is missing or does not match the current link inputs"),
+        )
+    };
+    if manifest.get("lift") != Some(lift) {
+        return Err(mismatch("lift"));
+    }
+    if manifest.get("abi") != Some(abi) {
+        return Err(mismatch("abi"));
+    }
+    if manifest.get("stub").and_then(Value::as_str) != Some(stub) {
+        return Err(mismatch("stub"));
+    }
+    if let Some(expected) = nav_patch {
+        if manifest.get("nav_patch") != Some(expected) {
+            return Err(mismatch("nav_patch"));
+        }
+    }
+    if manifest.get("closure").and_then(Value::as_str) != Some(closure) {
+        return Err(mismatch("closure"));
+    }
+    let recorded_compiler = manifest
+        .get("compiler")
+        .and_then(Value::as_object)
+        .and_then(|compiler| compiler.get("identity"))
+        .and_then(Value::as_str);
+    if recorded_compiler != Some(compiler_identity) {
+        return Err(mismatch("compiler.identity"));
+    }
+    if manifest.get("link").and_then(Value::as_str) != Some(link) {
+        return Err(mismatch("link"));
+    }
+    Ok(())
+}
+
+/// Verify the executable bytes read for the artifact are still the bytes on disk before writing.
+pub(crate) fn verify_executable_bytes_unchanged(exe: &Path, expected: &[u8]) -> Result<(), String> {
+    let current =
+        fs::read(exe).map_err(|error| format!("could not re-read {}: {error}", exe.display()))?;
+    if current != expected {
+        return Err(format!(
+            "Native link verification failed: {} changed while its build script manifest was being verified; rerun Setup so the executable and manifest match.",
+            exe.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Relative path of the executed build script inside the launcher source tree.
 pub const NATIVE_BUILD_SCRIPT_REL: &str =
     "runtime-native/targets/xc2ns2/native/build_native_boot.sh";
@@ -153,49 +586,145 @@ impl NativeBuildCapability {
     }
 }
 
-/// Resolve the build script from an explicit path, the repository root, the launcher's working
-/// directory or the source closure a packaged launcher carries beside its executable
-/// (`usr/share/xenoblade-launcher/runtime-native`). `None` means the native build cannot be
-/// started; no Windows fallback is attempted.
-pub fn resolve_build_script(explicit: Option<&Path>, repo_root: Option<&Path>) -> Option<PathBuf> {
+/// Resolve a native Linux title build script.
+///
+/// Resolution order:
+///
+/// 1. a valid explicit path; an invalid explicit path is refused without a fallback;
+/// 2. a supplied repository root and its ancestors;
+/// 3. a recognized packaged launcher layout: the running executable under `usr/bin`, or a sibling
+///    `usr/share/xenoblade-launcher` or legacy `usr/share/xc2-launcher`. Only the exact
+///    `<share>/<script_rel>` path is accepted, and a recognized package with a missing script is
+///    refused without a checkout fallback;
+/// 4. the current working directory and its ancestors;
+/// 5. the running executable's directory and its ancestors in a development layout.
+///
+/// `Ok(None)` means no script was found outside a recognized package layout. `Err` means an
+/// explicit path or a recognized package is broken and must not fall back.
+pub(crate) fn resolve_native_build_script(
+    script_rel: &str,
+    explicit: Option<&Path>,
+    repo_root: Option<&Path>,
+    exe: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
     if let Some(path) = explicit {
-        return path.is_file().then(|| path.to_path_buf());
+        if path.is_file() {
+            return Ok(Some(path.to_path_buf()));
+        }
+        return Err(format!(
+            "native build script {} does not exist",
+            path.display()
+        ));
     }
-    let mut roots = Vec::new();
     if let Some(root) = repo_root {
-        roots.push(root.to_path_buf());
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            roots.extend(packaged_runtime_roots(parent));
-            roots.push(parent.to_path_buf());
+        if let Some(found) = find_script_in_ancestors(root, script_rel) {
+            return Ok(Some(found));
         }
     }
-    for root in roots {
-        for ancestor in root.ancestors() {
-            let candidate = ancestor.join(NATIVE_BUILD_SCRIPT_REL);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    let exe = exe.map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+    if let Some(exe) = exe.as_deref() {
+        if let Some(resolution) = packaged_build_script(exe, script_rel) {
+            return resolution.map(Some);
         }
     }
-    None
+    if let Some(root) = cwd {
+        if let Some(found) = find_script_in_ancestors(root, script_rel) {
+            return Ok(Some(found));
+        }
+    }
+    if let Some(parent) = exe.as_deref().and_then(Path::parent) {
+        if let Some(found) = find_script_in_ancestors(parent, script_rel) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+fn find_script_in_ancestors(root: &Path, script_rel: &str) -> Option<PathBuf> {
+    root.ancestors()
+        .map(|ancestor| ancestor.join(script_rel))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Source-closure roots a packaged launcher carries next to its executable. An AppImage mounts
 /// the launcher at `<root>/usr/bin/xenoblade-launcher` and the runtime sources at
 /// `<root>/usr/share/xenoblade-launcher/runtime-native`; the legacy directory name is accepted
-/// for an older install. The returned paths are only candidates; the caller checks the script.
+/// for an older install. The returned paths are exact existing roots, not their ancestors.
 pub(crate) fn packaged_runtime_roots(exe_dir: &Path) -> Vec<PathBuf> {
-    let share = exe_dir.join("..").join("share");
+    let Some(usr) = exe_dir.parent() else {
+        return Vec::new();
+    };
+    let share = usr.join("share");
     ["xenoblade-launcher", "xc2-launcher"]
         .iter()
         .map(|name| share.join(name))
         .filter(|path| path.is_dir())
         .collect()
+}
+
+/// Resolve the packaged script when the running executable belongs to a packaged launcher layout.
+/// `None` means this is not a recognized package layout and source discovery may proceed.
+fn packaged_build_script(exe: &Path, script_rel: &str) -> Option<Result<PathBuf, String>> {
+    let exe_dir = exe.parent()?;
+    let usr = exe_dir.parent()?;
+    let roots = packaged_runtime_roots(exe_dir);
+    let usr_bin = exe_dir.file_name().and_then(|name| name.to_str()) == Some("bin")
+        && usr.file_name().and_then(|name| name.to_str()) == Some("usr");
+    if !usr_bin && roots.is_empty() {
+        return None;
+    }
+    let Some(root) = roots.first() else {
+        return Some(Err(format!(
+            "the packaged launcher at {} has no sibling share/xenoblade-launcher or share/xc2-launcher runtime sources; refusing to use a checkout runtime-native",
+            usr.display()
+        )));
+    };
+    let candidate = root.join(script_rel);
+    if candidate.is_file() {
+        Some(Ok(candidate))
+    } else {
+        Some(Err(format!(
+            "the packaged launcher at {} is missing {}; refusing to use a checkout runtime-native",
+            usr.display(),
+            candidate.display()
+        )))
+    }
+}
+
+/// Resolve the current process's native Linux build script through the shared resolver.
+pub(crate) fn resolve_build_script_for_current_process(
+    script_rel: &str,
+    explicit: Option<&Path>,
+    repo_root: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    resolve_native_build_script(
+        script_rel,
+        explicit,
+        repo_root,
+        exe.as_deref(),
+        cwd.as_deref(),
+    )
+}
+
+/// Resolve the XC2 build script from an explicit path, the repository root, a recognized packaged
+/// launcher source closure, the launcher's working directory or executable ancestry. `None` means
+/// the native build cannot be started; no Windows fallback is attempted.
+pub fn resolve_build_script(explicit: Option<&Path>, repo_root: Option<&Path>) -> Option<PathBuf> {
+    resolve_build_script_state(explicit, repo_root)
+        .ok()
+        .flatten()
+}
+
+/// Resolver result used by Setup to keep an invalid explicit path or a broken packaged script
+/// distinct from a development launcher with no script available.
+pub(crate) fn resolve_build_script_state(
+    explicit: Option<&Path>,
+    repo_root: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    resolve_build_script_for_current_process(NATIVE_BUILD_SCRIPT_REL, explicit, repo_root)
 }
 
 /// Derive the `runtime-native` source root from the build script location the same way Setup
@@ -209,9 +738,10 @@ pub fn runtime_native_root_for_script(script: &Path) -> Option<PathBuf> {
 }
 
 /// Resolve the `runtime-native` source root used for the last native build. The resolution order
-/// matches Setup: `XC2_NATIVE_BUILD_SCRIPT` when set, else the repository, working directory or
-/// packaged launcher source closure. The runtime reads `XC2_RUNTIME_NATIVE_DIR` to find
-/// `tools/pbr` when no launcher environment is inherited from the AppImage mount.
+/// matches Setup: `XC2_NATIVE_BUILD_SCRIPT` when set, else a recognized packaged launcher source
+/// closure, the working directory or executable ancestry. The runtime reads
+/// `XC2_RUNTIME_NATIVE_DIR` to find `tools/pbr` when no launcher environment is inherited from the
+/// AppImage mount.
 pub fn resolve_runtime_native_root() -> Option<PathBuf> {
     let explicit = std::env::var_os("XC2_NATIVE_BUILD_SCRIPT").map(PathBuf::from);
     let script = resolve_build_script(explicit.as_deref(), None)?;
@@ -270,10 +800,7 @@ pub(crate) fn append_native_python_env(env: &mut Vec<(String, String)>, key: &st
     }
 }
 
-/// The explicit build command. `XC2_INSTALL` is the install root, `XC2_EXEFS` names the exact
-/// ExeFS tree the lift consumed, so the script cannot fall back to a stale staging copy, and
-/// `XC2_PYTHON` names the resolved launcher interpreter. The script derives its runtime/upstream
-/// paths from its own location. No shell string is constructed.
+/// Export the selected job count to the native build scripts when it is non-zero.
 pub(crate) fn append_native_job_env(env: &mut Vec<(String, String)>, jobs: u32) {
     if jobs > 0 {
         let count = jobs.max(1).to_string();
@@ -282,6 +809,19 @@ pub(crate) fn append_native_job_env(env: &mut Vec<(String, String)>, jobs: u32) 
     }
 }
 
+/// Pass the validated effective CPU variant to the build script. The script probes the compiler
+/// and host again before it uses the FMA flags.
+pub(crate) fn append_native_cpu_env(env: &mut Vec<(String, String)>) {
+    env.push((
+        NATIVE_CPU_VARIANT_ENV.to_string(),
+        native_cpu_variant().to_string(),
+    ));
+}
+
+/// The explicit build command. `XC2_INSTALL` is the install root, `XC2_EXEFS` names the exact
+/// ExeFS tree the lift consumed, so the script cannot fall back to a stale staging copy, and
+/// `XC2_PYTHON` names the resolved launcher interpreter. The script derives its runtime/upstream
+/// paths from its own location. No shell string is constructed.
 pub fn native_build_command(
     script: &Path,
     install_root: &Path,
@@ -301,6 +841,7 @@ pub fn native_build_command(
     ];
     append_native_python_env(&mut env, "XC2_PYTHON", python);
     append_native_job_env(&mut env, jobs);
+    append_native_cpu_env(&mut env);
     if let Some(pair) = crate::setup::native_runtime::runtime_build_env() {
         env.push(pair);
     }
@@ -399,9 +940,11 @@ pub fn native_lift_current(install_root: &Path) -> bool {
     native_lift_current_in(install_root, &install_root.join("app"))
 }
 
-/// The modules whose lift output no longer matches the recorded lift entry. An empty result means
-/// every module is reusable; a non-empty result names only the affected modules, so a caller can
-/// re-lift those and keep the rest. A changed lifter invalidates every module.
+/// The modules whose lift output no longer matches the recorded lift entry. A non-empty result
+/// names only the affected modules, so a caller can re-lift those and keep the rest. An empty
+/// result means no stale module could be identified, including when the recorded manifest or
+/// current lift cannot be read; callers that need reuse must check [`native_lift_current`]. A
+/// changed lifter invalidates every module.
 pub fn native_lift_stale_modules_in(install_root: &Path, payload_root: &Path) -> Vec<String> {
     let Ok(recorded) = windows_lift(install_root) else {
         return Vec::new();
@@ -789,7 +1332,10 @@ fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 pub fn native_compiler_identity_from_env() -> Value {
-    let cxx = std::env::var("CXX").unwrap_or_else(|_| "clang++".to_string());
+    let cxx = std::env::var("CXX")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "clang++".to_string());
     native_compiler_identity(&cxx)
 }
 
@@ -798,16 +1344,22 @@ pub fn native_compiler_identity_from_env() -> Value {
 /// The XC2 payload is `{abi, cpu, stub, lift, nav_patch, compiler}`; `nav_patch` is what makes a
 /// change to the maintained nav-overlay patch change the fingerprint (the patch is compiled into
 /// the ELF), and the compiler identity forces a relink after a toolchain change.
-pub fn native_link_hash(
+pub fn native_link_hash_for_cpu(
+    cpu: &str,
     abi: &Value,
     stub: &str,
     lift: &LiftInputs,
     nav_patch: &Value,
     compiler: &Value,
 ) -> String {
+    let cpu = if native_cpu_variant_known(cpu) {
+        cpu
+    } else {
+        NATIVE_CPU_VARIANT
+    };
     let payload = json!({
         "abi": abi,
-        "cpu": NATIVE_CPU_VARIANT,
+        "cpu": cpu,
         "stub": stub,
         "lift": serde_json::to_value(lift).expect("lift serializes"),
         "nav_patch": nav_patch,
@@ -817,18 +1369,34 @@ pub fn native_link_hash(
     hex_bytes(text.as_bytes())
 }
 
+pub fn native_link_hash(
+    abi: &Value,
+    stub: &str,
+    lift: &LiftInputs,
+    nav_patch: &Value,
+    compiler: &Value,
+) -> String {
+    native_link_hash_for_cpu(native_cpu_variant(), abi, stub, lift, nav_patch, compiler)
+}
+
 /// The link hash for native targets with a runtime closure (XB3, XB1 DE and XBX): the shared
 /// `{abi, cpu, stub, closure, lift, compiler}` payload serialized like the Python writer.
-pub fn native_link_hash_with_closure(
+pub fn native_link_hash_with_closure_for_cpu(
+    cpu: &str,
     abi: &Value,
     stub: &str,
     closure: &str,
     lift: &LiftInputs,
     compiler: &Value,
 ) -> String {
+    let cpu = if native_cpu_variant_known(cpu) {
+        cpu
+    } else {
+        NATIVE_CPU_VARIANT
+    };
     let payload = json!({
         "abi": abi,
-        "cpu": NATIVE_CPU_VARIANT,
+        "cpu": cpu,
         "stub": stub,
         "closure": closure,
         "lift": serde_json::to_value(lift).expect("lift serializes"),
@@ -836,6 +1404,16 @@ pub fn native_link_hash_with_closure(
     });
     let text = python_json_sorted(&payload);
     hex_bytes(text.as_bytes())
+}
+
+pub fn native_link_hash_with_closure(
+    abi: &Value,
+    stub: &str,
+    closure: &str,
+    lift: &LiftInputs,
+    compiler: &Value,
+) -> String {
+    native_link_hash_with_closure_for_cpu(native_cpu_variant(), abi, stub, closure, lift, compiler)
 }
 
 /// The directory the shared runtime archives are linked from: `$NXRT_GFX_BUILD` when set,
@@ -1159,7 +1737,8 @@ pub fn native_link_reusable_with(
     }
     match current {
         LinkIdentityState::Current(identity) => {
-            native_stub_current(install_root, &identity.stub)
+            native_manifest_cpu_matches_current(install_root, NATIVE_MANIFEST_REL)
+                && native_stub_current(install_root, &identity.stub)
                 && native_closure_current(install_root, &identity.closure)
                 && native_compiler_current(install_root, &identity.compiler)
         }
@@ -1186,6 +1765,16 @@ pub fn elf_identity(exe: &Path) -> Result<Value, String> {
 pub fn elf_identity_named(exe: &Path, path_label: &str) -> Result<Value, String> {
     let bytes =
         fs::read(exe).map_err(|error| format!("could not read {}: {error}", exe.display()))?;
+    elf_identity_named_bytes(&bytes, exe, path_label)
+}
+
+/// Read an ELF identity from bytes already read by the caller, so the artifact identity and the
+/// manifest checks describe the same bytes.
+pub(crate) fn elf_identity_named_bytes(
+    bytes: &[u8],
+    exe: &Path,
+    path_label: &str,
+) -> Result<Value, String> {
     if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" {
         return Err(format!("{} is not an ELF file", exe.display()));
     }
@@ -1249,7 +1838,7 @@ pub fn elf_identity_named(exe: &Path, path_label: &str) -> Result<Value, String>
     }
     let build_id = build_id.ok_or_else(|| format!("{} has no GNU build-id note", exe.display()))?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    hasher.update(bytes);
     Ok(json!({
         "path": path_label,
         "format": "ELF 64-bit LSB executable, x86-64",
@@ -1261,8 +1850,7 @@ pub fn elf_identity_named(exe: &Path, path_label: &str) -> Result<Value, String>
     }))
 }
 
-/// Write `<install>/build/native/install-manifest.json` after verifying the lift matches the
-/// shared legacy `build/install-manifest.json` entry and the artifact is an ELF.
+/// Write `<install>/build/native/install-manifest.json` for a standalone manifest creation.
 ///
 /// Write to a unique temporary file and replace the destination atomically, retrying on Windows
 /// if a reader holds the file open. The
@@ -1280,13 +1868,59 @@ pub fn write_native_manifest(
     )
 }
 
-/// [`write_native_manifest`] with an explicit archive directory. The production path uses the
-/// managed cache; tests pass their fixture tree.
+/// [`write_native_manifest`] with an explicit archive directory. Production Setup uses
+/// [`write_native_manifest_after_build`] so the manifest left by the build script is verified.
 pub fn write_native_manifest_in(
     install_root: &Path,
     runtime_native: &Path,
     upstream: &Path,
     runtime_build: Option<&Path>,
+) -> Result<NativeManifestOutcome, String> {
+    write_native_manifest_inner(
+        install_root,
+        runtime_native,
+        upstream,
+        runtime_build,
+        ManifestWriteMode::Standalone,
+    )
+}
+
+/// Verify the build script's native manifest and publish the launcher's canonical manifest.
+pub fn write_native_manifest_after_build(
+    install_root: &Path,
+    runtime_native: &Path,
+    upstream: &Path,
+) -> Result<NativeManifestOutcome, String> {
+    write_native_manifest_after_build_in(
+        install_root,
+        runtime_native,
+        upstream,
+        native_runtime_build_dir(runtime_native).as_deref(),
+    )
+}
+
+/// [`write_native_manifest_after_build`] with an explicit archive directory.
+pub fn write_native_manifest_after_build_in(
+    install_root: &Path,
+    runtime_native: &Path,
+    upstream: &Path,
+    runtime_build: Option<&Path>,
+) -> Result<NativeManifestOutcome, String> {
+    write_native_manifest_inner(
+        install_root,
+        runtime_native,
+        upstream,
+        runtime_build,
+        ManifestWriteMode::AfterBuild,
+    )
+}
+
+fn write_native_manifest_inner(
+    install_root: &Path,
+    runtime_native: &Path,
+    upstream: &Path,
+    runtime_build: Option<&Path>,
+    mode: ManifestWriteMode,
 ) -> Result<NativeManifestOutcome, String> {
     let previous = windows_lift(install_root)?;
     let lift = native_lift(install_root)?;
@@ -1315,11 +1949,13 @@ pub fn write_native_manifest_in(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let link = native_link_hash(&abi, &stub, &lift, &nav_patch, &compiler);
+
     let identity = Xb2LinkIdentity::compute_in(runtime_native, upstream, runtime_build);
 
     let exe = install_root.join(NATIVE_EXECUTABLE);
-    let artifact = elf_identity(&exe)?;
+    let exe_bytes =
+        fs::read(&exe).map_err(|error| format!("could not read {}: {error}", exe.display()))?;
+    let artifact = elf_identity_named_bytes(&exe_bytes, &exe, NATIVE_EXECUTABLE)?;
     let build_id = artifact
         .get("build_id")
         .and_then(Value::as_str)
@@ -1336,36 +1972,80 @@ pub fn write_native_manifest_in(
     // manifest for an executable whose linked archives do not match the current closure; the
     // caller relinks instead. A manifest without `closure` is replaced.
     let manifest = install_root.join(NATIVE_MANIFEST_REL);
-    if let Ok(bytes) = fs::read(&manifest) {
-        if let Ok(existing) = serde_json::from_slice::<Value>(&bytes) {
-            let same_executable = existing
-                .get("artifact")
-                .and_then(|value| value.get("sha256"))
-                .and_then(Value::as_str)
-                .zip(artifact.get("sha256").and_then(Value::as_str))
-                .is_some_and(|(recorded, current)| recorded == current);
-            if same_executable {
-                if let Some(recorded) = existing.get("closure").and_then(Value::as_str) {
-                    if recorded != identity.closure {
-                        return Err(format!(
-                            "runtime closure changed after the build script's link (recorded {recorded}, current runtime is {}); a shared runtime archive was rebuilt or replaced during the link. Rerun Setup so the executable is linked against the current archives.",
-                            identity.closure
-                        ));
-                    }
-                }
-                if let Some(recorded) = existing
-                    .get("compiler")
-                    .and_then(|value| value.get("identity"))
-                    .and_then(Value::as_str)
-                {
-                    if recorded != compiler_identity {
-                        return Err(format!(
-                            "compiler identity changed after the build script's link (recorded {recorded}, current is {compiler_identity}); rerun Setup so the executable is linked with the current compiler."
-                        ));
-                    }
+    let manifest_path = manifest.as_path();
+    let (existing_bytes, existing_manifest) =
+        load_existing_manifest(install_root, NATIVE_MANIFEST_REL, mode)?;
+    let selected_cpu = native_cpu_variant();
+    let (cpu, same_executable) = match mode {
+        ManifestWriteMode::AfterBuild => {
+            let Some(existing) = existing_manifest.as_ref() else {
+                return Err(script_manifest_error(manifest_path, "is missing"));
+            };
+            verify_script_manifest_artifact(existing, manifest_path, &artifact)?;
+            let cpu = verify_script_manifest_cpu(existing, manifest_path, selected_cpu)?;
+            (cpu, true)
+        }
+        ManifestWriteMode::Standalone => {
+            let same_executable = existing_manifest
+                .as_ref()
+                .and_then(|existing| {
+                    existing
+                        .get("artifact")
+                        .and_then(|value| value.get("sha256"))
+                        .and_then(Value::as_str)
+                        .zip(artifact.get("sha256").and_then(Value::as_str))
+                        .map(|(recorded, current)| recorded == current)
+                })
+                .unwrap_or(false);
+            let cpu = effective_native_manifest_cpu(
+                existing_manifest.as_ref(),
+                same_executable,
+                selected_cpu,
+            )?;
+            (cpu, same_executable)
+        }
+    };
+    let link = native_link_hash_for_cpu(cpu, &abi, &stub, &lift, &nav_patch, &compiler);
+    if same_executable {
+        if let Some(existing) = existing_manifest.as_ref() {
+            if let Some(recorded) = existing.get("closure").and_then(Value::as_str) {
+                if recorded != identity.closure {
+                    return Err(format!(
+                        "runtime closure changed after the build script's link (recorded {recorded}, current runtime is {}); a shared runtime archive was rebuilt or replaced during the link. Rerun Setup so the executable is linked against the current archives.",
+                        identity.closure
+                    ));
                 }
             }
+            if let Some(recorded) = existing
+                .get("compiler")
+                .and_then(|value| value.get("identity"))
+                .and_then(Value::as_str)
+            {
+                if recorded != compiler_identity {
+                    return Err(format!(
+                        "compiler identity changed after the build script's link (recorded {recorded}, current is {compiler_identity}); rerun Setup so the executable is linked with the current compiler."
+                    ));
+                }
+            }
+            verify_native_manifest_cpu_after_link(existing, cpu)?;
         }
+    }
+    if mode == ManifestWriteMode::AfterBuild {
+        let Some(existing) = existing_manifest.as_ref() else {
+            return Err(script_manifest_error(manifest_path, "is missing"));
+        };
+        verify_script_manifest_build_fields(
+            manifest_path,
+            existing,
+            &computed,
+            &abi,
+            &stub,
+            Some(&nav_patch),
+            &identity.closure,
+            &compiler_identity,
+            &link,
+        )?;
+        verify_executable_bytes_unchanged(&exe, &exe_bytes)?;
     }
 
     let mut document = json!({
@@ -1373,7 +2053,7 @@ pub fn write_native_manifest_in(
         "lift": computed,
         "link": link,
         "abi": abi,
-        "cpu": NATIVE_CPU_VARIANT,
+        "cpu": cpu,
         "stub": stub,
         "closure": identity.closure,
         "nav_patch": nav_patch,
@@ -1384,6 +2064,21 @@ pub fn write_native_manifest_in(
         .as_object_mut()
         .expect("manifest is an object")
         .insert("compiler".into(), compiler);
+    let mut pretty = serde_json::to_string_pretty(&document)
+        .map_err(|error| format!("could not serialize the native manifest: {error}"))?;
+    pretty.push('\n');
+    if mode == ManifestWriteMode::AfterBuild && existing_bytes.as_deref() == Some(pretty.as_bytes())
+    {
+        return Ok(NativeManifestOutcome {
+            manifest,
+            lift,
+            link,
+            abi_signature,
+            abi_version,
+            build_id,
+            artifact_size,
+        });
+    }
     // Unique temporary sibling plus the host's atomic replacement; on Windows the replace
     // retries while a reader holds the manifest open.
     let store = crate::platform::persistence::JsonStore::new(
@@ -1415,6 +2110,7 @@ pub fn native_ready(install_root: &Path) -> bool {
         && super::native_link::is_elf(&exe)
         && crate::setup::manifest::link_present(&install_root.join(NATIVE_MANIFEST_REL))
         && manifest_artifact_matches(install_root, NATIVE_EXECUTABLE, NATIVE_MANIFEST_REL)
+        && native_manifest_cpu_runs_here(install_root, NATIVE_MANIFEST_REL)
 }
 
 /// A small helper used by diagnostics: the lift fingerprint of one module file. Kept public so a
@@ -1606,6 +2302,228 @@ mod tests {
         )
         .unwrap();
         assert_eq!(packaged_runtime_roots(&bin).len(), 2);
+    }
+
+    const TITLE_SCRIPT_RELS: [&str; 4] = [
+        NATIVE_BUILD_SCRIPT_REL,
+        crate::setup::xb1::XB1_NATIVE_BUILD_SCRIPT_REL,
+        crate::setup::xb3::XB3_NATIVE_BUILD_SCRIPT_REL,
+        crate::setup::xcx::XCX_NATIVE_BUILD_SCRIPT_REL,
+    ];
+
+    type BuildScriptResolver = fn(Option<&Path>, Option<&Path>) -> Option<PathBuf>;
+
+    fn write_title_scripts(root: &Path) -> Vec<PathBuf> {
+        TITLE_SCRIPT_RELS
+            .iter()
+            .map(|rel| {
+                let path = root.join(rel);
+                write(&path, b"#!/bin/sh\n");
+                path
+            })
+            .collect()
+    }
+
+    fn packaged_executable(root: &Path, name: &str) -> PathBuf {
+        let exe = root.join("package/usr/bin/xenoblade-launcher");
+        write(&exe, b"#!/bin/sh\n");
+        if name == "legacy" {
+            let legacy = root.join("package/usr/share/xc2-launcher");
+            write_title_scripts(&legacy);
+        } else {
+            let share = root.join("package/usr/share/xenoblade-launcher");
+            write_title_scripts(&share);
+        }
+        exe
+    }
+
+    #[test]
+    fn packaged_resolution_prefers_exact_share_for_all_titles_over_checkout() {
+        let root = TempDir::new("resolver-packaged");
+        let package = root.path().join("package");
+        let exe = packaged_executable(root.path(), "current");
+        let share = package.join("usr/share/xenoblade-launcher");
+        let cwd = root.path().join("checkout");
+        write_title_scripts(&cwd);
+        write_title_scripts(&package);
+        for rel in TITLE_SCRIPT_RELS {
+            let expected = share.join(rel);
+            let got = resolve_native_build_script(rel, None, None, Some(&exe), Some(&cwd)).unwrap();
+            assert_eq!(got.as_deref(), Some(expected.as_path()), "{rel}");
+            assert_eq!(
+                runtime_native_root_for_script(expected.as_path()),
+                Some(share.join("runtime-native")),
+                "{rel}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_apprun_resolves_packaged_runtime_without_checkout() {
+        use std::os::unix::fs::symlink;
+        let root = TempDir::new("resolver-apprun");
+        let _ = packaged_executable(root.path(), "current");
+        let apprun = root.path().join("package/AppRun");
+        symlink("usr/bin/xenoblade-launcher", &apprun).unwrap();
+        let share = root.path().join("package/usr/share/xenoblade-launcher");
+        let cwd = root.path().join("checkout");
+        write_title_scripts(&cwd);
+        for rel in TITLE_SCRIPT_RELS {
+            let expected = share.join(rel);
+            let got =
+                resolve_native_build_script(rel, None, None, Some(&apprun), Some(&cwd)).unwrap();
+            assert_eq!(got.as_deref(), Some(expected.as_path()), "{rel}");
+        }
+    }
+
+    #[test]
+    fn legacy_packaged_share_root_is_supported_for_all_titles() {
+        let root = TempDir::new("resolver-legacy");
+        let exe = packaged_executable(root.path(), "legacy");
+        let legacy = root.path().join("package/usr/share/xc2-launcher");
+        let cwd = root.path().join("checkout");
+        write_title_scripts(&cwd);
+        for rel in TITLE_SCRIPT_RELS {
+            let expected = legacy.join(rel);
+            let got = resolve_native_build_script(rel, None, None, Some(&exe), Some(&cwd)).unwrap();
+            assert_eq!(got.as_deref(), Some(expected.as_path()), "{rel}");
+        }
+    }
+
+    #[test]
+    fn recognized_packaged_layout_with_missing_script_fails_closed() {
+        let root = TempDir::new("resolver-broken-package");
+        let package = root.path().join("package");
+        let exe = package.join("usr/bin/xenoblade-launcher");
+        write(&exe, b"#!/bin/sh\n");
+        let cwd = root.path().join("checkout");
+        write_title_scripts(&cwd);
+        write_title_scripts(&package);
+        for rel in TITLE_SCRIPT_RELS {
+            let error =
+                resolve_native_build_script(rel, None, None, Some(&exe), Some(&cwd)).unwrap_err();
+            assert!(error.contains("packaged launcher"), "{error}");
+            assert!(
+                error.contains("refusing to use a checkout runtime-native"),
+                "{error}"
+            );
+        }
+        let share = package.join("usr/share/xenoblade-launcher");
+        write(&share.join("manifest.json"), b"{}\n");
+        let legacy = package.join("usr/share/xc2-launcher");
+        write_title_scripts(&legacy);
+        for rel in TITLE_SCRIPT_RELS {
+            let error =
+                resolve_native_build_script(rel, None, None, Some(&exe), Some(&cwd)).unwrap_err();
+            assert!(error.contains("packaged launcher"), "{error}");
+            assert!(error.contains("missing"), "{error}");
+        }
+    }
+
+    #[test]
+    fn explicit_build_script_override_wins_and_invalid_override_does_not_fall_back() {
+        let root = TempDir::new("resolver-explicit");
+        let exe = packaged_executable(root.path(), "current");
+        let cwd = root.path().join("checkout");
+        write_title_scripts(&cwd);
+        let explicit = root.path().join("custom-build-script.sh");
+        write(&explicit, b"#!/bin/sh\n");
+        let missing = root.path().join("missing-build-script.sh");
+        for rel in TITLE_SCRIPT_RELS {
+            let got =
+                resolve_native_build_script(rel, Some(&explicit), None, Some(&exe), Some(&cwd))
+                    .unwrap();
+            assert_eq!(got.as_deref(), Some(explicit.as_path()), "{rel}");
+            let error =
+                resolve_native_build_script(rel, Some(&missing), None, Some(&exe), Some(&cwd))
+                    .unwrap_err();
+            assert!(error.contains("native build script"), "{error}");
+            assert!(error.contains("does not exist"), "{error}");
+        }
+    }
+
+    #[test]
+    fn title_resolver_wrappers_keep_explicit_override_and_failure_semantics() {
+        let root = TempDir::new("resolver-wrappers");
+        let explicit = root.path().join("custom-build-script.sh");
+        write(&explicit, b"#!/bin/sh\n");
+        let missing = root.path().join("missing-build-script.sh");
+        let resolvers: [BuildScriptResolver; 4] = [
+            resolve_build_script,
+            crate::setup::xb1::resolve_xb1_build_script,
+            crate::setup::xb3::resolve_xb3_build_script,
+            crate::setup::xcx::resolve_xcx_build_script,
+        ];
+        for resolver in resolvers {
+            assert_eq!(
+                resolver(Some(&explicit), None).as_deref(),
+                Some(explicit.as_path())
+            );
+            assert_eq!(resolver(Some(&missing), None), None);
+        }
+    }
+
+    #[test]
+    fn source_development_resolution_keeps_repo_cwd_and_executable_fallback() {
+        let root = TempDir::new("resolver-source");
+        let repo = root.path().join("repo");
+        let cwd = root.path().join("cwd");
+        let dev = root.path().join("dev");
+        write_title_scripts(&repo);
+        write_title_scripts(&cwd);
+        write_title_scripts(&dev);
+        let exe = dev.join("target/debug/xenoblade-launcher");
+        write(&exe, b"#!/bin/sh\n");
+        for rel in TITLE_SCRIPT_RELS {
+            let from_repo =
+                resolve_native_build_script(rel, None, Some(&repo), Some(&exe), Some(&cwd));
+            assert_eq!(
+                from_repo.unwrap().as_deref(),
+                Some(repo.join(rel).as_path()),
+                "{rel}"
+            );
+            let from_cwd = resolve_native_build_script(rel, None, None, Some(&exe), Some(&cwd));
+            assert_eq!(
+                from_cwd.unwrap().as_deref(),
+                Some(cwd.join(rel).as_path()),
+                "{rel}"
+            );
+            let from_exe = resolve_native_build_script(rel, None, None, Some(&exe), None);
+            assert_eq!(
+                from_exe.unwrap().as_deref(),
+                Some(dev.join(rel).as_path()),
+                "{rel}"
+            );
+        }
+        let empty = TempDir::new("resolver-empty");
+        for rel in TITLE_SCRIPT_RELS {
+            assert_eq!(
+                resolve_native_build_script(rel, None, None, None, Some(empty.path())).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn packaged_resolution_keeps_existing_native_manifest_paths() {
+        let root = Path::new("/g");
+        for game in [
+            crate::game::GameKind::Xc1,
+            crate::game::GameKind::Xc2,
+            crate::game::GameKind::Xc3,
+            crate::game::GameKind::Xcx,
+        ] {
+            assert_eq!(
+                crate::setup::target_manifest_path(
+                    root,
+                    game,
+                    crate::runtime::BuildTarget::LinuxGnu
+                ),
+                root.join("build/native/install-manifest.json"),
+                "{game}"
+            );
+        }
     }
 
     #[test]
@@ -2607,5 +3525,628 @@ mod tests {
             root.path(),
             &LinkIdentityState::Current(current)
         ));
+    }
+
+    #[test]
+    fn native_cpu_variant_resolution_is_conservative() {
+        assert_eq!(
+            resolve_native_cpu_variant(None, true, true, true),
+            NATIVE_CPU_VARIANT
+        );
+        assert_eq!(
+            resolve_native_cpu_variant(Some(NATIVE_CPU_VARIANT), true, true, true),
+            NATIVE_CPU_VARIANT
+        );
+        assert_eq!(
+            resolve_native_cpu_variant(Some("x86_64+unknown"), true, true, true),
+            NATIVE_CPU_VARIANT
+        );
+        assert_eq!(
+            resolve_native_cpu_variant(Some(NATIVE_CPU_VARIANT_FMA), true, true, false),
+            NATIVE_CPU_VARIANT
+        );
+        assert_eq!(
+            resolve_native_cpu_variant(Some(NATIVE_CPU_VARIANT_FMA), true, false, true),
+            NATIVE_CPU_VARIANT
+        );
+        assert_eq!(
+            resolve_native_cpu_variant(Some(NATIVE_CPU_VARIANT_FMA), false, true, true),
+            NATIVE_CPU_VARIANT
+        );
+        assert_eq!(
+            resolve_native_cpu_variant(Some(NATIVE_CPU_VARIANT_FMA), true, true, true),
+            NATIVE_CPU_VARIANT_FMA
+        );
+        assert_eq!(
+            native_cpu_variant_for_request(Some("x86_64+unknown")),
+            NATIVE_CPU_VARIANT
+        );
+        assert!(native_cpu_variant_known(NATIVE_CPU_VARIANT));
+        assert!(native_cpu_variant_known(NATIVE_CPU_VARIANT_FMA));
+        assert!(!native_cpu_variant_known("x86_64+unknown"));
+        assert!(native_cpu_variant_runs_with(
+            NATIVE_CPU_VARIANT,
+            false,
+            false
+        ));
+        assert!(!native_cpu_variant_runs_with(
+            NATIVE_CPU_VARIANT_FMA,
+            true,
+            false
+        ));
+        assert!(!native_cpu_variant_runs_with(
+            NATIVE_CPU_VARIANT_FMA,
+            false,
+            true
+        ));
+        assert!(native_cpu_variant_runs_with(
+            NATIVE_CPU_VARIANT_FMA,
+            true,
+            true
+        ));
+        assert!(!native_cpu_variant_runs_with("x86_64+unknown", true, true));
+        assert!(native_cpu_variant_runs_here(NATIVE_CPU_VARIANT));
+        assert!(!native_cpu_variant_runs_here("x86_64+unknown"));
+        let (host_avx, host_fma) = host_cpu_features();
+        assert_eq!(
+            native_cpu_variant_runs_here(NATIVE_CPU_VARIANT_FMA),
+            host_avx && host_fma
+        );
+    }
+
+    #[test]
+    fn link_hash_tracks_the_cpu_variant_and_unknown_tokens_fall_back_to_baseline() {
+        let abi = json!({"version": 3, "sha256": "aa"});
+        let lift = LiftInputs {
+            tool: "test-tool".to_string(),
+            modules: BTreeMap::new(),
+        };
+        let compiler = json!({"identity": "compiler-test"});
+        let baseline =
+            native_link_hash_for_cpu(NATIVE_CPU_VARIANT, &abi, "bb", &lift, &json!({}), &compiler);
+        let fma = native_link_hash_for_cpu(
+            NATIVE_CPU_VARIANT_FMA,
+            &abi,
+            "bb",
+            &lift,
+            &json!({}),
+            &compiler,
+        );
+        assert_ne!(baseline, fma);
+        assert_eq!(
+            fma,
+            python_sha256_json(&json!({
+                "abi": abi,
+                "cpu": NATIVE_CPU_VARIANT_FMA,
+                "stub": "bb",
+                "lift": lift,
+                "nav_patch": {},
+                "compiler": compiler,
+            }))
+        );
+        assert_eq!(
+            native_link_hash_for_cpu("x86_64+unknown", &abi, "bb", &lift, &json!({}), &compiler),
+            baseline
+        );
+        let closure_baseline = native_link_hash_with_closure_for_cpu(
+            NATIVE_CPU_VARIANT,
+            &abi,
+            "bb",
+            "cc",
+            &lift,
+            &compiler,
+        );
+        let closure_fma = native_link_hash_with_closure_for_cpu(
+            NATIVE_CPU_VARIANT_FMA,
+            &abi,
+            "bb",
+            "cc",
+            &lift,
+            &compiler,
+        );
+        assert_ne!(closure_baseline, closure_fma);
+        assert_eq!(
+            closure_fma,
+            python_sha256_json(&json!({
+                "abi": abi,
+                "cpu": NATIVE_CPU_VARIANT_FMA,
+                "stub": "bb",
+                "closure": "cc",
+                "lift": lift,
+                "compiler": compiler,
+            }))
+        );
+    }
+
+    #[test]
+    fn manifest_cpu_readiness_rejects_unknown_tokens_and_accepts_legacy_baseline() {
+        let root = TempDir::new("cpu-readiness");
+        let (runtime_native, upstream, _) = fixture(root.path());
+        write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+        let manifest_path = root.path().join(NATIVE_MANIFEST_REL);
+        let original: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert!(native_ready(root.path()));
+        assert!(native_manifest_cpu_runs_here(
+            root.path(),
+            NATIVE_MANIFEST_REL
+        ));
+        assert!(native_manifest_cpu_matches_current(
+            root.path(),
+            NATIVE_MANIFEST_REL
+        ));
+        assert!(!native_manifest_cpu_matches(
+            root.path(),
+            NATIVE_MANIFEST_REL,
+            NATIVE_CPU_VARIANT_FMA
+        ));
+
+        let mut unknown = original.clone();
+        unknown["cpu"] = json!("x86_64+unknown");
+        write(
+            &manifest_path,
+            serde_json::to_string_pretty(&unknown).unwrap().as_bytes(),
+        );
+        assert!(!native_ready(root.path()));
+        assert!(!native_manifest_cpu_runs_here(
+            root.path(),
+            NATIVE_MANIFEST_REL
+        ));
+        assert!(!native_manifest_cpu_matches_current(
+            root.path(),
+            NATIVE_MANIFEST_REL
+        ));
+        let mut fma_manifest = original.clone();
+        fma_manifest["cpu"] = json!(NATIVE_CPU_VARIANT_FMA);
+        write(
+            &manifest_path,
+            serde_json::to_string_pretty(&fma_manifest)
+                .unwrap()
+                .as_bytes(),
+        );
+        assert!(!native_manifest_cpu_runs_with(
+            root.path(),
+            NATIVE_MANIFEST_REL,
+            true,
+            false
+        ));
+        assert!(native_manifest_cpu_runs_with(
+            root.path(),
+            NATIVE_MANIFEST_REL,
+            true,
+            true
+        ));
+        let (host_avx, host_fma) = host_cpu_features();
+        assert_eq!(
+            native_manifest_cpu_runs_here(root.path(), NATIVE_MANIFEST_REL),
+            host_avx && host_fma
+        );
+
+        let mut legacy = original.clone();
+        legacy.as_object_mut().unwrap().remove("cpu");
+        write(
+            &manifest_path,
+            serde_json::to_string_pretty(&legacy).unwrap().as_bytes(),
+        );
+        assert!(native_ready(root.path()));
+        assert!(native_manifest_cpu_matches_current(
+            root.path(),
+            NATIVE_MANIFEST_REL
+        ));
+    }
+
+    #[test]
+    fn manifest_writer_refuses_cpu_mismatch_after_link() {
+        let root = TempDir::new("cpu-mismatch");
+        let (runtime_native, upstream, _) = fixture(root.path());
+        write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+        let manifest_path = root.path().join(NATIVE_MANIFEST_REL);
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["cpu"] = json!("x86_64+unknown");
+        write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap().as_bytes(),
+        );
+        let error = write_manifest(root.path(), &runtime_native, &upstream).unwrap_err();
+        assert!(error.contains("CPU variant changed"), "{error}");
+    }
+
+    #[test]
+    fn verify_native_manifest_cpu_rejects_malformed_explicit_values() {
+        assert!(
+            verify_native_manifest_cpu_after_link(&json!({}), NATIVE_CPU_VARIANT).is_ok(),
+            "a missing legacy cpu entry is the portable baseline"
+        );
+        assert!(verify_native_manifest_cpu_after_link(
+            &json!({"cpu": NATIVE_CPU_VARIANT}),
+            NATIVE_CPU_VARIANT
+        )
+        .is_ok());
+        assert!(verify_native_manifest_cpu_after_link(
+            &json!({"cpu": NATIVE_CPU_VARIANT_FMA}),
+            NATIVE_CPU_VARIANT_FMA
+        )
+        .is_ok());
+        for malformed in [
+            json!(7),
+            json!(null),
+            json!(true),
+            json!([]),
+            json!({}),
+            json!(""),
+            json!("   "),
+        ] {
+            let error = verify_native_manifest_cpu_after_link(
+                &json!({"cpu": malformed.clone()}),
+                NATIVE_CPU_VARIANT,
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("CPU variant changed"),
+                "{malformed}: {error}"
+            );
+            let error = effective_native_manifest_cpu(
+                Some(&json!({"cpu": malformed.clone()})),
+                true,
+                NATIVE_CPU_VARIANT,
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("CPU variant changed"),
+                "{malformed}: {error}"
+            );
+        }
+        let error = verify_native_manifest_cpu_after_link(
+            &json!({"cpu": "x86_64+unknown"}),
+            NATIVE_CPU_VARIANT,
+        )
+        .unwrap_err();
+        assert!(error.contains("x86_64+unknown"), "{error}");
+    }
+
+    #[test]
+    fn effective_native_cpu_accepts_a_baseline_fallback_without_relabelling() {
+        let baseline = json!({"cpu": NATIVE_CPU_VARIANT});
+        assert_eq!(
+            effective_native_manifest_cpu(Some(&baseline), true, NATIVE_CPU_VARIANT_FMA).unwrap(),
+            NATIVE_CPU_VARIANT
+        );
+        assert!(
+            effective_native_manifest_cpu(Some(&json!({})), true, NATIVE_CPU_VARIANT_FMA).is_err(),
+            "a legacy manifest without cpu is not an explicit baseline fallback"
+        );
+        assert_eq!(
+            effective_native_manifest_cpu(Some(&json!({})), true, NATIVE_CPU_VARIANT).unwrap(),
+            NATIVE_CPU_VARIANT
+        );
+        assert_eq!(
+            effective_native_manifest_cpu(Some(&baseline), false, NATIVE_CPU_VARIANT_FMA).unwrap(),
+            NATIVE_CPU_VARIANT_FMA
+        );
+        let fma = json!({"cpu": NATIVE_CPU_VARIANT_FMA});
+        assert_eq!(
+            effective_native_manifest_cpu(Some(&fma), true, NATIVE_CPU_VARIANT_FMA).unwrap(),
+            NATIVE_CPU_VARIANT_FMA
+        );
+        assert!(
+            effective_native_manifest_cpu(Some(&fma), true, NATIVE_CPU_VARIANT).is_err(),
+            "an FMA build must never be recorded as the baseline"
+        );
+        assert!(verify_native_manifest_cpu_after_link(&baseline, NATIVE_CPU_VARIANT_FMA).is_ok());
+        assert!(verify_native_manifest_cpu_after_link(&json!({}), NATIVE_CPU_VARIANT_FMA).is_err());
+        assert!(verify_native_manifest_cpu_after_link(&fma, NATIVE_CPU_VARIANT).is_err());
+    }
+
+    #[test]
+    fn after_build_manifest_loader_rejects_missing_corrupt_and_malformed_documents() {
+        let root = TempDir::new("script-manifest-load");
+        let path = root.path().join(NATIVE_MANIFEST_REL);
+        assert!(load_existing_manifest(
+            root.path(),
+            NATIVE_MANIFEST_REL,
+            ManifestWriteMode::AfterBuild
+        )
+        .unwrap_err()
+        .contains("was not written by the build script"));
+        assert_eq!(
+            load_existing_manifest(
+                root.path(),
+                NATIVE_MANIFEST_REL,
+                ManifestWriteMode::Standalone
+            )
+            .unwrap(),
+            (None, None)
+        );
+        for (label, bytes) in [
+            ("corrupt", b"{not valid json".as_slice()),
+            ("array", b"[]".as_slice()),
+            ("null", b"null".as_slice()),
+            ("number", b"1".as_slice()),
+            ("version", br#"{"version":2}"#.as_slice()),
+            ("missing-version", br#"{"lift":{}}"#.as_slice()),
+        ] {
+            write(&path, bytes);
+            let error = load_existing_manifest(
+                root.path(),
+                NATIVE_MANIFEST_REL,
+                ManifestWriteMode::AfterBuild,
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("Native link verification failed"),
+                "{label}: {error}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{label}: input preserved");
+        }
+        let valid = json!({"version": 1, "cpu": NATIVE_CPU_VARIANT});
+        write(&path, serde_json::to_vec(&valid).unwrap().as_slice());
+        let (bytes, value) = load_existing_manifest(
+            root.path(),
+            NATIVE_MANIFEST_REL,
+            ManifestWriteMode::AfterBuild,
+        )
+        .unwrap();
+        assert!(bytes.is_some());
+        assert_eq!(value, Some(valid));
+    }
+
+    #[test]
+    fn script_manifest_artifact_cpu_and_build_field_checks_are_strict() {
+        let manifest_path = Path::new("native-manifest.json");
+        let artifact = json!({"size": 123_u64, "sha256": "abcdef"});
+        let matching = json!({"artifact": {"size": 123_u64, "sha256": "ABCDEF"}});
+        verify_script_manifest_artifact(&matching, manifest_path, &artifact).unwrap();
+        for malformed in [
+            json!({}),
+            json!({"artifact": []}),
+            json!({"artifact": {"sha256": "abcdef"}}),
+            json!({"artifact": {"size": "123", "sha256": "abcdef"}}),
+            json!({"artifact": {"size": 123_u64}}),
+            json!({"artifact": {"size": 124_u64, "sha256": "abcdef"}}),
+            json!({"artifact": {"size": 123_u64, "sha256": "abcdee"}}),
+        ] {
+            let error =
+                verify_script_manifest_artifact(&malformed, manifest_path, &artifact).unwrap_err();
+            assert!(error.contains("Native link verification failed"), "{error}");
+        }
+
+        let baseline = json!({"cpu": NATIVE_CPU_VARIANT});
+        assert_eq!(
+            verify_script_manifest_cpu(&baseline, manifest_path, NATIVE_CPU_VARIANT).unwrap(),
+            NATIVE_CPU_VARIANT
+        );
+        assert_eq!(
+            verify_script_manifest_cpu(&baseline, manifest_path, NATIVE_CPU_VARIANT_FMA).unwrap(),
+            NATIVE_CPU_VARIANT,
+            "an explicit script baseline fallback is accepted without relabelling"
+        );
+        for malformed in [
+            json!({}),
+            json!({"cpu": ""}),
+            json!({"cpu": "   "}),
+            json!({"cpu": 7}),
+            json!({"cpu": null}),
+            json!({"cpu": "x86_64+unknown"}),
+        ] {
+            let error =
+                verify_script_manifest_cpu(&malformed, manifest_path, NATIVE_CPU_VARIANT_FMA)
+                    .unwrap_err();
+            assert!(error.contains("Native link verification failed"), "{error}");
+        }
+        let fma = json!({"cpu": NATIVE_CPU_VARIANT_FMA});
+        assert!(
+            verify_script_manifest_cpu(&fma, manifest_path, NATIVE_CPU_VARIANT).is_err(),
+            "an FMA script manifest is never accepted for the baseline selection"
+        );
+        if native_cpu_variant_runs_here(NATIVE_CPU_VARIANT_FMA) {
+            assert_eq!(
+                verify_script_manifest_cpu(&fma, manifest_path, NATIVE_CPU_VARIANT_FMA).unwrap(),
+                NATIVE_CPU_VARIANT_FMA
+            );
+        }
+        assert!(verify_script_manifest_cpu(&baseline, manifest_path, "x86_64+unknown").is_err());
+
+        let lift = json!({"tool": "t", "modules": {"main": "m"}});
+        let abi = json!({"version": 3_u64, "sha256": "abi"});
+        let nav_patch = json!({"name": "p.diff", "sha256": "patch"});
+        let mut document = json!({
+            "lift": lift,
+            "abi": abi,
+            "stub": "stub",
+            "nav_patch": nav_patch,
+            "closure": "closure",
+            "compiler": {"identity": "compiler"},
+            "link": "link",
+        });
+        verify_script_manifest_build_fields(
+            manifest_path,
+            &document,
+            &lift,
+            &abi,
+            "stub",
+            Some(&nav_patch),
+            "closure",
+            "compiler",
+            "link",
+        )
+        .unwrap();
+        verify_script_manifest_build_fields(
+            manifest_path,
+            &document,
+            &lift,
+            &abi,
+            "stub",
+            None,
+            "closure",
+            "compiler",
+            "link",
+        )
+        .unwrap();
+        for field in ["lift", "abi", "stub", "closure", "link"] {
+            let mut wrong = document.clone();
+            wrong[field] = json!("wrong");
+            let error = verify_script_manifest_build_fields(
+                manifest_path,
+                &wrong,
+                &lift,
+                &abi,
+                "stub",
+                Some(&nav_patch),
+                "closure",
+                "compiler",
+                "link",
+            )
+            .unwrap_err();
+            assert!(error.contains(field), "{field}: {error}");
+        }
+        let mut wrong = document.clone();
+        wrong["compiler"] = json!({"identity": "other"});
+        assert!(verify_script_manifest_build_fields(
+            manifest_path,
+            &wrong,
+            &lift,
+            &abi,
+            "stub",
+            Some(&nav_patch),
+            "closure",
+            "compiler",
+            "link",
+        )
+        .unwrap_err()
+        .contains("compiler.identity"));
+        document["nav_patch"] = json!({"name": "other", "sha256": "patch"});
+        assert!(verify_script_manifest_build_fields(
+            manifest_path,
+            &document,
+            &lift,
+            &abi,
+            "stub",
+            Some(&nav_patch),
+            "closure",
+            "compiler",
+            "link",
+        )
+        .unwrap_err()
+        .contains("nav_patch"));
+    }
+
+    #[test]
+    fn after_build_manifest_writer_rejects_bad_script_output_and_preserves_inputs() {
+        let root = TempDir::new("after-build-manifest");
+        let (runtime_native, upstream, _) = fixture(root.path());
+        let build = root.path().join("runtime-native/build");
+        write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+        let manifest_path = root.path().join(NATIVE_MANIFEST_REL);
+        let valid = fs::read(&manifest_path).unwrap();
+
+        let write_after = || {
+            write_native_manifest_after_build_in(
+                root.path(),
+                &runtime_native,
+                &upstream,
+                Some(&build),
+            )
+        };
+        let accepted = write_after().unwrap();
+        assert_eq!(accepted.manifest, manifest_path);
+        assert_eq!(
+            fs::read(&manifest_path).unwrap(),
+            valid,
+            "valid script output keeps its canonical bytes"
+        );
+
+        let rejected = |label: &str,
+                        expected: Option<&[u8]>,
+                        result: Result<NativeManifestOutcome, String>| {
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("Native link verification failed"),
+                "{label}: {error}"
+            );
+            assert_eq!(
+                fs::read(&manifest_path).ok().as_deref(),
+                expected,
+                "{label}: input preserved"
+            );
+        };
+
+        fs::remove_file(&manifest_path).unwrap();
+        rejected("missing", None, write_after());
+
+        fs::write(&manifest_path, b"{broken").unwrap();
+        rejected("corrupt", Some(&b"{broken"[..]), write_after());
+
+        fs::write(&manifest_path, b"[]").unwrap();
+        rejected("non-object", Some(&b"[]"[..]), write_after());
+
+        let mut document: Value = serde_json::from_slice(&valid).unwrap();
+        document["artifact"]["sha256"] = json!("0".repeat(64));
+        let mutated = serde_json::to_vec(&document).unwrap();
+        fs::write(&manifest_path, &mutated).unwrap();
+        rejected("artifact-sha", Some(mutated.as_slice()), write_after());
+
+        let mut document: Value = serde_json::from_slice(&valid).unwrap();
+        let size = document["artifact"]["size"].as_u64().unwrap();
+        document["artifact"]["size"] = json!(size + 1);
+        let mutated = serde_json::to_vec(&document).unwrap();
+        fs::write(&manifest_path, &mutated).unwrap();
+        rejected("artifact-size", Some(mutated.as_slice()), write_after());
+
+        let mut document: Value = serde_json::from_slice(&valid).unwrap();
+        document.as_object_mut().unwrap().remove("cpu");
+        let mutated = serde_json::to_vec(&document).unwrap();
+        fs::write(&manifest_path, &mutated).unwrap();
+        rejected("missing-cpu", Some(mutated.as_slice()), write_after());
+
+        let mut document: Value = serde_json::from_slice(&valid).unwrap();
+        document["cpu"] = json!("x86_64+unknown");
+        let mutated = serde_json::to_vec(&document).unwrap();
+        fs::write(&manifest_path, &mutated).unwrap();
+        rejected("unknown-cpu", Some(mutated.as_slice()), write_after());
+
+        let mut document: Value = serde_json::from_slice(&valid).unwrap();
+        document["link"] = json!("different-link");
+        let mutated = serde_json::to_vec(&document).unwrap();
+        fs::write(&manifest_path, &mutated).unwrap();
+        rejected("wrong-link", Some(mutated.as_slice()), write_after());
+    }
+
+    #[test]
+    fn verify_executable_bytes_unchanged_rejects_replacement() {
+        let root = TempDir::new("exe-replaced");
+        let exe = root.path().join(NATIVE_EXECUTABLE);
+        let bytes = b"\x7fELForiginal";
+        write(&exe, bytes);
+        verify_executable_bytes_unchanged(&exe, bytes).unwrap();
+        write(&exe, b"\x7fELFreplaced");
+        let error = verify_executable_bytes_unchanged(&exe, bytes).unwrap_err();
+        assert!(error.contains("Native link verification failed"), "{error}");
+        assert!(error.contains("changed"), "{error}");
+    }
+
+    #[test]
+    fn malformed_cpu_values_are_not_ready_and_do_not_compare_equal_to_baseline() {
+        let root = TempDir::new("cpu-malformed");
+        let (runtime_native, upstream, _) = fixture(root.path());
+        write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+        let manifest_path = root.path().join(NATIVE_MANIFEST_REL);
+        let original: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        for malformed in [json!(7), json!(null), json!(""), json!("   ")] {
+            let mut manifest = original.clone();
+            manifest["cpu"] = malformed.clone();
+            write(
+                &manifest_path,
+                serde_json::to_string_pretty(&manifest).unwrap().as_bytes(),
+            );
+            assert!(!native_ready(root.path()), "{malformed}");
+            assert!(
+                !native_manifest_cpu_runs_here(root.path(), NATIVE_MANIFEST_REL),
+                "{malformed}"
+            );
+            assert!(
+                !native_manifest_cpu_matches_current(root.path(), NATIVE_MANIFEST_REL),
+                "{malformed}"
+            );
+        }
     }
 }

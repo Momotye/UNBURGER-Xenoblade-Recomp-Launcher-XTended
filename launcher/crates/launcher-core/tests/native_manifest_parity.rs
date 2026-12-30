@@ -7,12 +7,23 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use launcher_core::setup::native_artifacts::{lift_inputs_hash, MODULES};
-use launcher_core::setup::native_build::write_native_manifest_in;
-use launcher_core::setup::xb1::write_xb1_native_manifest_in;
-use launcher_core::setup::xb3::write_xb3_native_manifest_in;
-use launcher_core::setup::xcx::{write_xcx_native_manifest_in, xcx_lift_inputs};
+use launcher_core::setup::native_build::{
+    native_cpu_variant_for_request, write_native_manifest_after_build_in, write_native_manifest_in,
+    NativeManifestOutcome, NATIVE_CPU_VARIANT_ENV,
+};
+use launcher_core::setup::xb1::{
+    write_xb1_native_manifest_after_build_in, write_xb1_native_manifest_in,
+};
+use launcher_core::setup::xb3::{
+    write_xb3_native_manifest_after_build_in, write_xb3_native_manifest_in,
+};
+use launcher_core::setup::xcx::{
+    write_xcx_native_manifest_after_build_in, write_xcx_native_manifest_in, xcx_lift_inputs,
+};
 
 const MODULES_4: [&str; 4] = ["rtld", "main", "subsdk0", "sdk"];
+
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct TempDir(PathBuf);
 
@@ -210,6 +221,127 @@ fn fixture(title: &str, root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, Pat
     (rt, upstream, install, build, exefs)
 }
 
+fn staged_python_fixture(
+    root: &Path,
+    title: &str,
+) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let (rt, upstream, install, build, exefs) = fixture(title, root);
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let repo_rt = root.join("repo-runtime-native");
+    fs::create_dir_all(repo_rt.join("targets/shared")).unwrap();
+    fs::copy(
+        repo_root.join("runtime-native/targets/shared/native_manifest_lib.py"),
+        repo_rt.join("targets/shared/native_manifest_lib.py"),
+    )
+    .unwrap();
+    let writer_dir = repo_rt.join("targets").join(title).join("native");
+    fs::create_dir_all(&writer_dir).unwrap();
+    fs::copy(
+        repo_root.join(format!(
+            "runtime-native/targets/{title}/native/write_native_manifest.py"
+        )),
+        writer_dir.join("write_native_manifest.py"),
+    )
+    .unwrap();
+    let app = install.join("app");
+    let sites = install
+        .join("app")
+        .join(match title {
+            "xc1de" => "xc1",
+            "xc2ns2" => "xc2",
+            "xc3ns2" => "xc3",
+            _ => "xcx",
+        })
+        .join("sites");
+    let lift = if title == "xcxns2" {
+        xcx_lift_inputs(&app, &exefs, &sites)
+    } else {
+        lift_inputs_hash(&app, &exefs, &sites)
+    };
+    if title == "xc2ns2" || title == "xc3ns2" {
+        let manifest = serde_json::json!({"version": 1, "lift": lift});
+        write(
+            &install.join("build/install-manifest.json"),
+            serde_json::to_string(&manifest).unwrap().as_bytes(),
+        );
+    } else {
+        let records = serde_json::json!({
+            "lifter": "lifter-v1",
+            "modules": lift.modules.iter().map(|(name, input)| {
+                (name.clone(), serde_json::json!({"input": input}))
+            }).collect::<serde_json::Map<_, _>>(),
+        });
+        write(
+            &install.join("work/native/logs/lift-records.json"),
+            serde_json::to_string(&records).unwrap().as_bytes(),
+        );
+    }
+    (rt, upstream, install, build, exefs)
+}
+
+fn write_fake_compiler(fake_cxx: &Path) {
+    write(
+        fake_cxx,
+        b"#!/bin/sh\ncase \"$1\" in\n  --version) printf 'fixture-clang 23.1.7\\n' ;;\n  -dumpmachine) printf 'x86_64-fixture-linux-gnu\\n' ;;\n  -dM) printf '#define __x86_64__ 1\\n#define __LP64__ 1\\n' ;;\n  *) exit 0 ;;\nesac\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(fake_cxx).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(fake_cxx, permissions).unwrap();
+    }
+}
+
+fn after_build_writer(
+    title: &str,
+    install: &Path,
+    rt: &Path,
+    upstream: &Path,
+    build: &Path,
+) -> Result<NativeManifestOutcome, String> {
+    match title {
+        "xc1de" => write_xb1_native_manifest_after_build_in(install, rt, upstream, Some(build)),
+        "xc2ns2" => write_native_manifest_after_build_in(install, rt, upstream, Some(build)),
+        "xc3ns2" => write_xb3_native_manifest_after_build_in(install, rt, upstream, Some(build)),
+        _ => write_xcx_native_manifest_after_build_in(install, rt, upstream, Some(build)),
+    }
+}
+
+fn expect_after_build_rejected(
+    title: &str,
+    label: &str,
+    install: &Path,
+    exe: &Path,
+    expected_manifest: Option<&[u8]>,
+    expected_exe: &[u8],
+    result: Result<NativeManifestOutcome, String>,
+) {
+    let manifest = install.join("build/native/install-manifest.json");
+    let error = match result {
+        Ok(_) => panic!("{title} {label}: after-build accepted an invalid script manifest"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("Native link verification failed"),
+        "{title} {label}: {error}"
+    );
+    assert_eq!(
+        fs::read(manifest).ok().as_deref(),
+        expected_manifest,
+        "{title} {label}: the script manifest input must be preserved"
+    );
+    assert_eq!(
+        fs::read(exe).unwrap(),
+        expected_exe,
+        "{title} {label}: the executable input must be preserved"
+    );
+    assert!(
+        !install.join("build/lift-state.json").exists(),
+        "{title} {label}: a rejected manifest must not write lift state"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn python_writer(
     root: &Path,
@@ -265,84 +397,131 @@ fn python_writer(
 
 #[test]
 fn rust_and_python_manifest_writers_are_byte_identical_for_all_four_titles() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let work = TempDir::new("all");
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    // Stage the public writer and shared library beside the fixture runtime tree.
     let fake_cxx = work.0.join("fake-cxx");
-    write(
-        &fake_cxx,
-        b"#!/bin/sh\ncase \"$1\" in\n  --version) printf 'fixture-clang 23.1.7\\n' ;;\n  -dumpmachine) printf 'x86_64-fixture-linux-gnu\\n' ;;\n  -dM) printf '#define __x86_64__ 1\\n#define __LP64__ 1\\n' ;;\n  *) exit 0 ;;\nesac\n",
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = fs::metadata(&fake_cxx).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&fake_cxx, permissions).unwrap();
-    }
+    write_fake_compiler(&fake_cxx);
     std::env::set_var("CXX", &fake_cxx);
-    for title in ["xc1de", "xc2ns2", "xc3ns2", "xcxns2"] {
-        let root = work.0.join(title);
-        let (rt, upstream, install, build, exefs) = fixture(title, &root);
-        let repo_rt = root.join("repo-runtime-native");
-        fs::create_dir_all(repo_rt.join("targets/shared")).unwrap();
-        fs::copy(
-            repo_root.join("runtime-native/targets/shared/native_manifest_lib.py"),
-            repo_rt.join("targets/shared/native_manifest_lib.py"),
-        )
-        .unwrap();
-        let writer_dir = repo_rt.join("targets").join(title).join("native");
-        fs::create_dir_all(&writer_dir).unwrap();
-        fs::copy(
-            repo_root.join(format!(
-                "runtime-native/targets/{title}/native/write_native_manifest.py"
-            )),
-            writer_dir.join("write_native_manifest.py"),
-        )
-        .unwrap();
-        let app = install.join("app");
-        let sites = install
-            .join("app")
-            .join(match title {
-                "xc1de" => "xc1",
-                "xc2ns2" => "xc2",
-                "xc3ns2" => "xc3",
-                _ => "xcx",
-            })
-            .join("sites");
-        let lift = if title == "xcxns2" {
-            xcx_lift_inputs(&app, &exefs, &sites)
-        } else {
-            lift_inputs_hash(&app, &exefs, &sites)
-        };
-        if title == "xc2ns2" || title == "xc3ns2" {
-            let manifest = serde_json::json!({"version": 1, "lift": lift});
-            write(
-                &install.join("build/install-manifest.json"),
-                serde_json::to_string(&manifest).unwrap().as_bytes(),
-            );
-        } else {
-            let records = serde_json::json!({
-                "lifter": "lifter-v1",
-                "modules": lift.modules.iter().map(|(name, input)| {
-                    (name.clone(), serde_json::json!({"input": input}))
-                }).collect::<serde_json::Map<_, _>>(),
-            });
-            write(
-                &install.join("work/native/logs/lift-records.json"),
-                serde_json::to_string(&records).unwrap().as_bytes(),
-            );
+    for (variant_label, cpu_request) in [("baseline", None), ("fma", Some("x86_64+cx16+fma"))] {
+        match cpu_request {
+            Some(cpu) => std::env::set_var(NATIVE_CPU_VARIANT_ENV, cpu),
+            None => std::env::remove_var(NATIVE_CPU_VARIANT_ENV),
         }
-        let result = match title {
-            "xc1de" => write_xb1_native_manifest_in(&install, &rt, &upstream, Some(&build)),
-            "xc2ns2" => write_native_manifest_in(&install, &rt, &upstream, Some(&build)),
-            "xc3ns2" => write_xb3_native_manifest_in(&install, &rt, &upstream, Some(&build)),
-            _ => write_xcx_native_manifest_in(&install, &rt, &upstream, Some(&build)),
-        };
-        let _ = result.unwrap_or_else(|error| panic!("{title} rust writer failed: {error}"));
-        let rust_bytes = fs::read(install.join("build/native/install-manifest.json")).unwrap();
-        let _ = exefs.as_path();
-        let python_bytes = python_writer(
+        let expected_cpu = native_cpu_variant_for_request(cpu_request).to_string();
+        for title in ["xc1de", "xc2ns2", "xc3ns2", "xcxns2"] {
+            let root = work.0.join(format!("{title}-{variant_label}"));
+            let (rt, upstream, install, build, _exefs) = staged_python_fixture(&root, title);
+            let result = match title {
+                "xc1de" => write_xb1_native_manifest_in(&install, &rt, &upstream, Some(&build)),
+                "xc2ns2" => write_native_manifest_in(&install, &rt, &upstream, Some(&build)),
+                "xc3ns2" => write_xb3_native_manifest_in(&install, &rt, &upstream, Some(&build)),
+                _ => write_xcx_native_manifest_in(&install, &rt, &upstream, Some(&build)),
+            };
+            let _ = result.unwrap_or_else(|error| panic!("{title} rust writer failed: {error}"));
+            let rust_bytes = fs::read(install.join("build/native/install-manifest.json")).unwrap();
+            let rust_document: serde_json::Value = serde_json::from_slice(&rust_bytes).unwrap();
+            assert_eq!(
+                rust_document["cpu"].as_str(),
+                Some(expected_cpu.as_str()),
+                "{title} {variant_label} manifest CPU variant"
+            );
+            let python_bytes = python_writer(
+                &root,
+                title,
+                &install,
+                &install.join("build/exefs-patched"),
+                &rt,
+                &upstream,
+                &build,
+                &fake_cxx,
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&rust_bytes),
+                String::from_utf8_lossy(&python_bytes),
+                "{title} {variant_label} Rust and Python manifests differ"
+            );
+            let accepted = after_build_writer(title, &install, &rt, &upstream, &build);
+            let accepted = accepted.unwrap_or_else(|error| {
+                panic!("{title} {variant_label} after-build failed: {error}")
+            });
+            assert_eq!(
+                accepted.manifest,
+                install.join("build/native/install-manifest.json"),
+                "{title} {variant_label} after-build manifest path"
+            );
+            assert_eq!(
+                fs::read(install.join("build/native/install-manifest.json")).unwrap(),
+                python_bytes,
+                "{title} {variant_label} after-build must keep the script manifest bytes"
+            );
+            if cpu_request.is_none() {
+                // A build script that falls back to the baseline writes a baseline manifest even
+                // when the launcher selected FMA; the Rust writer must accept that actual build
+                // without failing Setup or relabelling it.
+                std::env::set_var(NATIVE_CPU_VARIANT_ENV, "x86_64+cx16+fma");
+                let fallback_after = after_build_writer(title, &install, &rt, &upstream, &build);
+                let _ = fallback_after.unwrap_or_else(|error| {
+                    panic!("{title} after-build baseline fallback failed: {error}")
+                });
+                let fallback_after_bytes =
+                    fs::read(install.join("build/native/install-manifest.json")).unwrap();
+                assert_eq!(
+                    fallback_after_bytes, rust_bytes,
+                    "{title} after-build baseline fallback must keep the baseline manifest"
+                );
+                let fallback = match title {
+                    "xc1de" => write_xb1_native_manifest_in(&install, &rt, &upstream, Some(&build)),
+                    "xc2ns2" => write_native_manifest_in(&install, &rt, &upstream, Some(&build)),
+                    "xc3ns2" => {
+                        write_xb3_native_manifest_in(&install, &rt, &upstream, Some(&build))
+                    }
+                    _ => write_xcx_native_manifest_in(&install, &rt, &upstream, Some(&build)),
+                };
+                let _ = fallback
+                    .unwrap_or_else(|error| panic!("{title} Rust fallback writer failed: {error}"));
+                let fallback_bytes =
+                    fs::read(install.join("build/native/install-manifest.json")).unwrap();
+                assert_eq!(
+                    fallback_bytes, rust_bytes,
+                    "{title} baseline fallback must keep the baseline manifest"
+                );
+                let fallback_document: serde_json::Value =
+                    serde_json::from_slice(&fallback_bytes).unwrap();
+                assert_eq!(
+                    fallback_document["cpu"].as_str(),
+                    Some("x86_64+cx16"),
+                    "{title} baseline fallback cpu"
+                );
+                std::env::remove_var(NATIVE_CPU_VARIANT_ENV);
+            }
+        }
+    }
+    std::env::remove_var(NATIVE_CPU_VARIANT_ENV);
+}
+
+#[test]
+fn after_build_rejects_missing_corrupt_or_stale_script_manifests_for_all_titles() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let work = TempDir::new("after-build-reject");
+    let fake_cxx = work.0.join("fake-cxx");
+    write_fake_compiler(&fake_cxx);
+    std::env::set_var("CXX", &fake_cxx);
+    std::env::remove_var(NATIVE_CPU_VARIANT_ENV);
+    for title in ["xc1de", "xc2ns2", "xc3ns2", "xcxns2"] {
+        let root = work.0.join(format!("{title}-after-build"));
+        let (rt, upstream, install, build, _exefs) = staged_python_fixture(&root, title);
+        let manifest = install.join("build/native/install-manifest.json");
+        let exe = install.join(match title {
+            "xc1de" => "xc1_boot",
+            "xc2ns2" => "xc2_boot",
+            "xc3ns2" => "xc3_boot",
+            _ => "xcx_boot",
+        });
+        let _ = python_writer(
             &root,
             title,
             &install,
@@ -352,10 +531,241 @@ fn rust_and_python_manifest_writers_are_byte_identical_for_all_four_titles() {
             &build,
             &fake_cxx,
         );
+        let valid_manifest = fs::read(&manifest).unwrap();
+        let valid_exe = fs::read(&exe).unwrap();
+        let reset = || {
+            fs::write(&manifest, &valid_manifest).unwrap();
+            fs::write(&exe, &valid_exe).unwrap();
+        };
+        let write_mutated = |update: &dyn Fn(&mut serde_json::Value)| {
+            reset();
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            update(&mut document);
+            let mut bytes = serde_json::to_string_pretty(&document).unwrap();
+            bytes.push('\n');
+            fs::write(&manifest, bytes).unwrap();
+        };
+
+        reset();
+        fs::remove_file(&manifest).unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(title, "missing", &install, &exe, None, &valid_exe, result);
+
+        reset();
+        fs::write(&manifest, b"{broken").unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "corrupt",
+            &install,
+            &exe,
+            Some(&b"{broken"[..]),
+            &valid_exe,
+            result,
+        );
+
+        reset();
+        fs::write(&manifest, b"[]").unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "non-object",
+            &install,
+            &exe,
+            Some(&b"[]"[..]),
+            &valid_exe,
+            result,
+        );
+
+        write_mutated(&|document| {
+            document.as_object_mut().unwrap().remove("version");
+        });
+        let mutated = fs::read(&manifest).unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "missing-version",
+            &install,
+            &exe,
+            Some(mutated.as_slice()),
+            &valid_exe,
+            result,
+        );
+
+        write_mutated(&|document| {
+            document["artifact"] = serde_json::json!([]);
+        });
+        let mutated = fs::read(&manifest).unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "malformed-artifact",
+            &install,
+            &exe,
+            Some(mutated.as_slice()),
+            &valid_exe,
+            result,
+        );
+
+        write_mutated(&|document| {
+            let size = document["artifact"]["size"].as_u64().unwrap();
+            document["artifact"]["size"] = serde_json::json!(size + 1);
+        });
+        let mutated = fs::read(&manifest).unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "wrong-artifact-size",
+            &install,
+            &exe,
+            Some(mutated.as_slice()),
+            &valid_exe,
+            result,
+        );
+
+        write_mutated(&|document| {
+            document["artifact"]["sha256"] = serde_json::json!("0".repeat(64));
+        });
+        let mutated = fs::read(&manifest).unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "wrong-artifact-sha",
+            &install,
+            &exe,
+            Some(mutated.as_slice()),
+            &valid_exe,
+            result,
+        );
+
+        reset();
+        let replaced = elf_with_build_id(b"replaced-build!");
+        fs::write(&exe, &replaced).unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "replaced-elf-sha",
+            &install,
+            &exe,
+            Some(valid_manifest.as_slice()),
+            &replaced,
+            result,
+        );
+
+        reset();
+        let mut extended = valid_exe.clone();
+        extended.push(b'x');
+        fs::write(&exe, &extended).unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "replaced-elf-size",
+            &install,
+            &exe,
+            Some(valid_manifest.as_slice()),
+            &extended,
+            result,
+        );
+
+        write_mutated(&|document| {
+            document.as_object_mut().unwrap().remove("cpu");
+        });
+        let mutated = fs::read(&manifest).unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "missing-cpu",
+            &install,
+            &exe,
+            Some(mutated.as_slice()),
+            &valid_exe,
+            result,
+        );
+
+        write_mutated(&|document| {
+            document["cpu"] = serde_json::json!(7);
+        });
+        let mutated = fs::read(&manifest).unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "malformed-cpu",
+            &install,
+            &exe,
+            Some(mutated.as_slice()),
+            &valid_exe,
+            result,
+        );
+
+        write_mutated(&|document| {
+            document["cpu"] = serde_json::json!("x86_64+unknown");
+        });
+        let mutated = fs::read(&manifest).unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "unknown-cpu",
+            &install,
+            &exe,
+            Some(mutated.as_slice()),
+            &valid_exe,
+            result,
+        );
+
+        write_mutated(&|document| {
+            document["cpu"] = serde_json::json!("x86_64+cx16+fma");
+        });
+        let mutated = fs::read(&manifest).unwrap();
+        let result = after_build_writer(title, &install, &rt, &upstream, &build);
+        expect_after_build_rejected(
+            title,
+            "wrong-cpu-variant",
+            &install,
+            &exe,
+            Some(mutated.as_slice()),
+            &valid_exe,
+            result,
+        );
+
+        // A baseline manifest written by a script that selected portable code is accepted even
+        // when the launcher requested FMA; the writer records the actual baseline.
+        reset();
+        std::env::set_var(NATIVE_CPU_VARIANT_ENV, "x86_64+cx16+fma");
+        let selected = launcher_core::setup::native_build::native_cpu_variant();
+        let fallback = after_build_writer(title, &install, &rt, &upstream, &build);
+        let _ = fallback.unwrap_or_else(|error| {
+            panic!("{title} after-build baseline fallback failed (selected {selected}): {error}")
+        });
         assert_eq!(
-            String::from_utf8_lossy(&rust_bytes),
-            String::from_utf8_lossy(&python_bytes),
-            "{title} Rust and Python manifests differ"
+            fs::read(&manifest).unwrap(),
+            valid_manifest,
+            "{title} after-build baseline fallback must keep the baseline manifest"
+        );
+        let document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            document["cpu"].as_str(),
+            Some("x86_64+cx16"),
+            "{title} after-build baseline fallback cpu"
+        );
+        std::env::remove_var(NATIVE_CPU_VARIANT_ENV);
+
+        reset();
+        let accepted = after_build_writer(title, &install, &rt, &upstream, &build);
+        let accepted = accepted.unwrap_or_else(|error| {
+            panic!("{title} after-build matching manifest failed: {error}")
+        });
+        assert_eq!(
+            accepted.manifest,
+            install.join("build/native/install-manifest.json"),
+            "{title} after-build manifest path"
+        );
+        assert_eq!(
+            fs::read(&manifest).unwrap(),
+            valid_manifest,
+            "{title} after-build matching success must keep the script manifest bytes"
         );
     }
+    std::env::remove_var(NATIVE_CPU_VARIANT_ENV);
 }

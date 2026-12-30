@@ -42,6 +42,14 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 
+// The query counters are compiled only into the test object copy (NXRT_MEMORY_TEST_HOOKS);
+// the production object has neither.
+#if defined(NXRT_MEMORY_TEST_HOOKS) && NXRT_MEMORY_TEST_HOOKS
+#define NXRT_MEMORY_TEST_SEAM 1
+#else
+#define NXRT_MEMORY_TEST_SEAM 0
+#endif
+
 namespace nxrt::mem::ww {
 
 struct Region {
@@ -144,6 +152,12 @@ bool os_write_overlaps(uint64_t lo, uint64_t hi) {
         if (h && o.lo.load(std::memory_order_seq_cst) < hi && lo < h) return true;
     }
     return false;
+}
+
+// [memory] ww_gap_words (default 16 = 4 MiB, clamped 0..256): empty 64-page bitmap words bridged per GetWriteWatch span.
+uint64_t ww_gap_words() {
+    static const uint64_t gap = static_cast<uint64_t>(std::clamp<int64_t>(config_get_int("memory", "ww_gap_words", 16), 0, 256));
+    return gap;
 }
 
 uint64_t bit(uint64_t page) { return uint64_t{1} << (page & 63); }
@@ -443,13 +457,195 @@ struct Gauges {
 Gauges g_gauges;
 
 constexpr uint64_t kGranuleBytes = 64ull << 10;
+constexpr uint64_t kGranulePages = kGranuleBytes / kPage;
+
+// VAMM write-watch host reservation records, maintained by svc_memory.cpp for the block mapping path. GetWriteWatch takes a range
+// inside one reservation on Windows; splitting query spans here also keeps a query from resetting pages of another reservation.
+struct VammReservationTable {
+    std::mutex mu;
+    std::map<uint64_t, uint64_t> end;   // base -> exclusive end
+};
+VammReservationTable& vamm_reservations() {
+    static VammReservationTable t;
+    return t;
+}
+std::atomic<bool> g_vamm_reservations_present{false};
+#if NXRT_MEMORY_TEST_SEAM
+std::atomic<uint64_t> g_query_calls{0}, g_query_max_span{0}, g_query_lost{0};
+#endif
+
+bool ww_span_enabled() {
+    static const bool enabled = nxrt::config_get_bool("memory", "ww_span", true);
+    return enabled;
+}
+
+// First armed page at or after byte address addr and before limit (both page aligned, inside the region); 0 when none.
+uint64_t next_armed_byte(const Region* r, uint64_t addr, uint64_t limit) {
+    if (addr >= limit) return 0;
+    const uint64_t first = (addr - r->base) / kPage;
+    const uint64_t last = std::min<uint64_t>((limit - r->base) / kPage, r->npages);
+    uint64_t p = first;
+    while (p < last) {
+        const uint64_t w = p >> 6;
+        const uint64_t lo = p & 63;
+        uint64_t bits = r->prot[w].load(std::memory_order_acquire);
+        if (lo) bits &= ~((uint64_t{1} << lo) - 1);
+        if (w == ((last - 1) >> 6)) {
+            const uint64_t hi = (last - 1) & 63;
+            if (hi != 63) bits &= (uint64_t{1} << (hi + 1)) - 1;
+        }
+        if (bits) return r->base + (w * 64 + static_cast<uint64_t>(std::countr_zero(bits))) * kPage;
+        p = (w + 1) * 64;
+    }
+    return 0;
+}
+
+// End byte (exclusive) of the last armed page in [first_byte, limit_byte); 0 when none.
+uint64_t last_armed_end_byte(const Region* r, uint64_t first_byte, uint64_t limit_byte) {
+    if (first_byte >= limit_byte) return 0;
+    const uint64_t first = (first_byte - r->base) / kPage;
+    const uint64_t last = std::min<uint64_t>((limit_byte - r->base) / kPage, r->npages);
+    if (last <= first) return 0;
+    const uint64_t last_page = last - 1;
+    const uint64_t w_lo = first >> 6, w_hi = last_page >> 6;
+    for (uint64_t w = w_hi;; --w) {
+        uint64_t bits = r->prot[w].load(std::memory_order_acquire);
+        if (w == w_hi) {
+            const uint64_t hi = last_page & 63;
+            if (hi != 63) bits &= (uint64_t{1} << (hi + 1)) - 1;
+        }
+        if (w == w_lo && (first & 63)) bits &= ~((uint64_t{1} << (first & 63)) - 1);
+        if (bits) return r->base + (w * 64 + (64 - static_cast<uint64_t>(std::countl_zero(bits)))) * kPage;
+        if (w == w_lo) break;
+    }
+    return 0;
+}
+
+// Queries the write-watch record of the armed pages in words [w_first, w_last]. written(addr) receives each written page address
+// returned by GetWriteWatch; lost(p0, p1) receives a page range whose record could not be queried (unmapped or not write-watched).
+// With [memory] ww_span = 1, armed slices up to ww_gap_words apart share one query; when MapPhysicalMemory blocks have registered host
+// reservations, each query is clamped to one reservation and the next armed slice starts the next query. [memory] ww_span = 0 queries
+// each absolute 64 KiB host granule separately. A refused span query falls back to those per-granule queries.
+template <class Written, class Lost>
+uint64_t query_written_pages(Region* r, uint64_t w_first, uint64_t w_last, bool span_enabled, Written&& written, Lost&& lost) {
+    static thread_local std::vector<PVOID> addrs(4096);
+    uint64_t queries = 0;
+    auto note_query = [&](uint64_t bytes) {
+        ++queries;
+#if NXRT_MEMORY_TEST_SEAM
+        g_query_calls.fetch_add(1, std::memory_order_relaxed);
+        uint64_t prev = g_query_max_span.load(std::memory_order_relaxed);
+        while (bytes > prev && !g_query_max_span.compare_exchange_weak(prev, bytes, std::memory_order_relaxed)) {}
+#else
+        (void)bytes;
+#endif
+    };
+    auto query_span = [&](uint64_t span_lo, uint64_t span_hi) -> bool {
+        while (span_lo < span_hi) {
+            ULONG_PTR count = addrs.size();
+            DWORD gran = 0;
+            note_query(span_hi - span_lo);
+            if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(span_lo), static_cast<SIZE_T>(span_hi - span_lo),
+                              addrs.data(), &count, &gran) != 0)
+                return false;
+            for (ULONG_PTR i = 0; i < count; ++i) written(reinterpret_cast<uint64_t>(addrs[i]));
+            if (count < addrs.size()) break;
+            const uint64_t last_addr = reinterpret_cast<uint64_t>(addrs[count - 1]);
+            span_lo = (last_addr >= span_lo && last_addr + kPage <= span_hi) ? (last_addr + kPage) : span_hi;
+        }
+        return true;
+    };
+    auto lost_range = [&](uint64_t p0, uint64_t p1) {
+#if NXRT_MEMORY_TEST_SEAM
+        g_query_lost.fetch_add(1, std::memory_order_relaxed);
+#endif
+        lost(p0, p1);
+    };
+    bool span_ok = false;
+    if (span_enabled) {
+        span_ok = true;
+        const uint64_t max_gap_words = ww_gap_words();
+        const bool split_reservations = vamm_reservations_present();
+        for (uint64_t w0 = w_first; w0 <= w_last && span_ok;) {
+            const uint64_t first_bits = r->prot[w0].load(std::memory_order_acquire);
+            if (!first_bits) { ++w0; continue; }
+            uint64_t w1 = w0;
+            uint64_t last_bits = first_bits;
+            uint64_t gap = 0;
+            for (uint64_t w = w0 + 1; w <= w_last; ++w) {
+                const uint64_t nb = r->prot[w].load(std::memory_order_acquire);
+                if (nb) { w1 = w; last_bits = nb; gap = 0; }
+                else if (++gap > max_gap_words) break;
+            }
+            const uint64_t p_lo = w0 * 64 + static_cast<uint64_t>(std::countr_zero(first_bits));
+            const uint64_t p_hi = std::min<uint64_t>(r->npages, w1 * 64 + (64 - static_cast<uint64_t>(std::countl_zero(last_bits))));
+            const uint64_t span_lo = r->base + p_lo * kPage;
+            const uint64_t span_hi = r->base + p_hi * kPage;
+            if (!split_reservations) {
+                if (!query_span(span_lo, span_hi)) { span_ok = false; break; }
+            } else {
+                uint64_t at = span_lo;
+                while (at < span_hi && span_ok) {
+                    uint64_t rb = 0, rsz = 0;
+                    if (!vamm_reservation_at(at, &rb, &rsz)) {
+                        const uint64_t next = next_armed_byte(r, at, span_hi);
+                        if (!next) break;
+                        if (next != at) { at = next; continue; }
+                        span_ok = false;   // an armed page outside any registered reservation: use the safe per-granule fallback
+                        break;
+                    }
+                    const uint64_t room = std::min(span_hi, rb + rsz);
+                    uint64_t end = room;
+                    if (room < span_hi) {
+                        end = last_armed_end_byte(r, at, room);
+                        if (!end) {
+                            const uint64_t next = next_armed_byte(r, room, span_hi);
+                            if (!next) break;
+                            at = next;
+                            continue;
+                        }
+                    }
+                    if (!query_span(at, end)) { span_ok = false; break; }
+                    at = end;
+                    if (at < span_hi) {
+                        const uint64_t next = next_armed_byte(r, at, span_hi);
+                        if (!next) break;
+                        at = next;
+                    }
+                }
+            }
+            w0 = w1 + 1;
+        }
+    }
+    if (!span_ok) {
+        const uint64_t region_end = r->base + r->npages * kPage;
+        const uint64_t first_byte = r->base + w_first * 64 * kPage;
+        const uint64_t last_byte = std::min(region_end, r->base + (w_last + 1) * 64 * kPage);
+        for (uint64_t g = first_byte & ~(kGranuleBytes - 1); g < last_byte; g += kGranuleBytes) {
+            const uint64_t lo = std::max(g, r->base), hi = std::min(g + kGranuleBytes, region_end);
+            const uint64_t p0 = (lo - r->base) / kPage, p1 = (hi - r->base) / kPage;
+            if (p0 >= p1 || !any_set(r->prot.get(), p0, p1 - p0)) continue;
+            ULONG_PTR count = kGranulePages;
+            DWORD gran = 0;
+            note_query(hi - lo);
+            const bool ok = GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo),
+                                          addrs.data(), &count, &gran) == 0;
+            if (!ok) {
+                lost_range(p0, p1);
+                continue;
+            }
+            for (ULONG_PTR i = 0; i < count; ++i) written(reinterpret_cast<uint64_t>(addrs[i]));
+        }
+    }
+    return queries;
+}
+
 // VAMM regions (r->vamm): the pages the CPU wrote since their arm, from the write-watch record of each 64 KiB reservation that holds an
 // armed page (GetWriteWatch with reset). They lose their armed and valid bits and count as written, like a write fault elsewhere.
 std::atomic<uint64_t> g_ww_polls{0}, g_ww_poll_us{0}, g_ww_poll_hits{0};
 void poll_write_watch(Region* r) {
     NXFT_MIN("ww.poll", 1000000);
     const auto t0 = std::chrono::steady_clock::now();
-    static thread_local std::vector<PVOID> addrs(4096);
     ExclusiveLock lk(r);
     uint64_t local_polls = 0, local_hits = 0;
     auto drop = [&](uint64_t pg) {
@@ -474,70 +670,11 @@ void poll_write_watch(Region* r) {
     r->armed_lo = w_first;
     r->armed_hi = w_last;
 
-    bool span_done = false;
-    // [mem] ww_span = 0 turns the coalesced query off and goes back to one GetWriteWatch per 64 KiB granule. The span
-    // query's RESET also clears the watch bits of the unarmed pages it skips, and a caller that then relies on those
-    // pages being reported can miss writes (2026-11-26: a movie whose frames are written on the host and sampled on the
-    // GPU kept showing an old frame). Kept as a switch so it can be bisected from a player's install.
-    static const bool span_enabled = nxrt::config_get_bool("memory", "ww_span", true);
-    if (span_enabled) {
-        // Coalesce armed words across gaps <= 1 word (256 KiB) so GetWriteWatch skips dead holes between armed slices.
-        constexpr uint64_t kMaxGapWords = 1;
-        bool span_ok = true;
-        for (uint64_t w0 = w_first; w0 <= w_last && span_ok;) {
-            const uint64_t first_bits = r->prot[w0].load(std::memory_order_acquire);
-            if (!first_bits) { ++w0; continue; }
-            uint64_t w1 = w0;
-            uint64_t last_bits = first_bits;
-            uint64_t gap = 0;
-            for (uint64_t w = w0 + 1; w <= w_last; ++w) {
-                const uint64_t nb = r->prot[w].load(std::memory_order_acquire);
-                if (nb) { w1 = w; last_bits = nb; gap = 0; }
-                else if (++gap > kMaxGapWords) break;
-            }
-            const uint64_t p_lo = w0 * 64 + static_cast<uint64_t>(std::countr_zero(first_bits));
-            const uint64_t p_hi = std::min<uint64_t>(r->npages, w1 * 64 + (64 - static_cast<uint64_t>(std::countl_zero(last_bits))));
-            uint64_t span_lo = r->base + p_lo * kPage;
-            const uint64_t span_hi = r->base + p_hi * kPage;
-            while (span_lo < span_hi) {
-                ULONG_PTR count = addrs.size();
-                DWORD gran = 0;
-                ++local_polls;
-                if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(span_lo), static_cast<SIZE_T>(span_hi - span_lo),
-                                  addrs.data(), &count, &gran) != 0) {
-                    span_ok = false;
-                    break;
-                }
-                for (ULONG_PTR i = 0; i < count; ++i) drop((reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage);
-                if (count < addrs.size()) break;
-                const uint64_t last_addr = reinterpret_cast<uint64_t>(addrs[count - 1]);
-                span_lo = (last_addr >= span_lo && last_addr + kPage <= span_hi) ? (last_addr + kPage) : span_hi;
-            }
-            w0 = w1 + 1;
-        }
-        if (span_ok) span_done = true;
-    }
-    if (!span_done) {
-        const uint64_t gpages = kGranuleBytes / kPage;
-        for (uint64_t w = w_first; w <= w_last; ++w) {
-            const uint64_t armed = r->prot[w].load(std::memory_order_acquire);
-            if (!armed) continue;
-            for (uint64_t q = 0; q < 64; q += gpages) {
-                if (!((armed >> q) & ((uint64_t{1} << gpages) - 1))) continue;
-                const uint64_t first = w * 64 + q;
-                const uint64_t addr = r->base + first * kPage;
-                ULONG_PTR count = 16;
-                DWORD gran = 0;
-                ++local_polls;
-                const bool ok = GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(addr), static_cast<SIZE_T>(kGranuleBytes), addrs.data(), &count, &gran) == 0;
-                if (!ok) {   // the reservation is gone (unmapped) or not write-watched: every armed page of it counts as written
-                    for (uint64_t i = 0; i < gpages; ++i) drop(first + i);
-                    continue;
-                }
-                for (ULONG_PTR i = 0; i < count; ++i) drop((reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage);
-            }
-        }
-    }
+    local_polls = query_written_pages(r, w_first, w_last, ww_span_enabled(),
+        [&](uint64_t addr) { drop((addr - r->base) / kPage); },
+        [&](uint64_t p0, uint64_t p1) {
+            for (uint64_t pg = p0; pg < p1; ++pg) drop(pg);   // unmapped or not write-watched: every armed page counts as written
+        });
     if (local_polls) g_ww_polls.fetch_add(local_polls, std::memory_order_relaxed);
     if (local_hits) g_ww_poll_hits.fetch_add(local_hits, std::memory_order_relaxed);
     g_ww_poll_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
@@ -567,6 +704,37 @@ bool in_alias_window(uint64_t start, uint64_t end) {
 
 std::atomic<uint64_t> g_arm_busy{0};   // arms abandoned because a lock stayed busy past [memory] ww_arm_wait_ms
 uint64_t arm_busy_skips() { return g_arm_busy.load(std::memory_order_relaxed); }
+
+void note_vamm_reservation(uint64_t base, uint64_t size) {
+    if (!size) return;
+    VammReservationTable& t = vamm_reservations();
+    std::lock_guard lk(t.mu);
+    t.end[base] = base + size;
+    g_vamm_reservations_present.store(true, std::memory_order_release);
+}
+
+void drop_vamm_reservation(uint64_t base) {
+    VammReservationTable& t = vamm_reservations();
+    std::lock_guard lk(t.mu);
+    t.end.erase(base);
+    g_vamm_reservations_present.store(!t.end.empty(), std::memory_order_release);
+}
+
+bool vamm_reservations_present() {
+    return g_vamm_reservations_present.load(std::memory_order_acquire);
+}
+
+bool vamm_reservation_at(uint64_t addr, uint64_t* base, uint64_t* size) {
+    VammReservationTable& t = vamm_reservations();
+    std::lock_guard lk(t.mu);
+    auto it = t.end.upper_bound(addr);
+    if (it == t.end.begin()) return false;
+    --it;
+    if (addr >= it->second) return false;
+    if (base) *base = it->first;
+    if (size) *size = it->second - it->first;
+    return true;
+}
 
 Region* region_create(uint64_t addr, uint64_t size) {
     if (!size) return nullptr;
@@ -889,12 +1057,11 @@ uint64_t guard_faults() { return g_guard_faults.load(std::memory_order_relaxed);
 std::atomic<bool> g_capture_owns_vamm{false};
 std::atomic<uint64_t> g_cap_forgot{0}, g_cap_pollfail{0};
 void capture_stats(uint64_t* f, uint64_t* p) { *f = g_cap_forgot.exchange(0); *p = g_cap_pollfail.exchange(0); }
-void set_capture_owns_vamm(bool on) { g_capture_owns_vamm.store(on); }
+void set_capture_owns_vamm(bool on) { g_capture_owns_vamm.store(on, std::memory_order_release); }
 bool region_is_vamm(const Region* r) { return r && r->vamm; }
 
 void capture_poll(Region* r, std::vector<uint64_t>& out) {
     if (!r || !r->vamm) return;
-    static thread_local std::vector<PVOID> addrs(4096);
     ExclusiveLock lk(r);
     if (r->armed_lo > r->armed_hi || r->nwords == 0) return;
     uint64_t w_first = r->armed_lo;
@@ -910,71 +1077,12 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
     r->armed_lo = w_first;
     r->armed_hi = w_last;
 
-    // Same switch as poll_write_watch above ([mem] ww_span).
-    static const bool span_enabled = nxrt::config_get_bool("memory", "ww_span", true);
-    if (span_enabled) {
-    // Coalesce armed words across gaps <= 1 word (256 KiB) so GetWriteWatch skips dead holes between armed slices.
-    constexpr uint64_t kMaxGapWords = 1;
-    bool span_ok = true;
-    for (uint64_t w0 = w_first; w0 <= w_last && span_ok;) {
-        const uint64_t first_bits = r->prot[w0].load(std::memory_order_acquire);
-        if (!first_bits) { ++w0; continue; }
-        uint64_t w1 = w0;
-        uint64_t last_bits = first_bits;
-        uint64_t gap = 0;
-        for (uint64_t w = w0 + 1; w <= w_last; ++w) {
-            const uint64_t nb = r->prot[w].load(std::memory_order_acquire);
-            if (nb) { w1 = w; last_bits = nb; gap = 0; }
-            else if (++gap > kMaxGapWords) break;
-        }
-        const uint64_t p_lo = w0 * 64 + static_cast<uint64_t>(std::countr_zero(first_bits));
-        const uint64_t p_hi = std::min<uint64_t>(r->npages, w1 * 64 + (64 - static_cast<uint64_t>(std::countl_zero(last_bits))));
-        uint64_t span_lo = r->base + p_lo * kPage;
-        const uint64_t span_hi = r->base + p_hi * kPage;
-        while (span_lo < span_hi) {
-            ULONG_PTR count = addrs.size();
-            DWORD gran = 0;
-            if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(span_lo), static_cast<SIZE_T>(span_hi - span_lo),
-                              addrs.data(), &count, &gran) != 0) {
-                span_ok = false;
-                break;
-            }
-            for (ULONG_PTR i = 0; i < count; ++i) {
-                const uint64_t pg = (reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage;
-                if (pg < r->npages && test(r->prot.get(), pg)) out.push_back(pg);
-            }
-            if (count < addrs.size()) break;
-            const uint64_t last_addr = reinterpret_cast<uint64_t>(addrs[count - 1]);
-            span_lo = (last_addr >= span_lo && last_addr + kPage <= span_hi) ? (last_addr + kPage) : span_hi;
-        }
-        w0 = w1 + 1;
-    }
-    if (span_ok) return;
-    }   // [mem] ww_span
-    // Fallback: one query per 64 KiB reservation when alias window is not a single reservation (e.g. unit tests)
-    const uint64_t end = r->base + r->npages * kPage;
-    uint64_t g = r->base & ~(kGranuleBytes - 1);
-    while (g < end) {
-        const uint64_t lo = std::max(g, r->base), hi = std::min(g + kGranuleBytes, end);
-        const uint64_t p0 = (lo - r->base) / kPage, p1 = (hi - r->base) / kPage;   // pages [p0, p1) of the region
-        bool armed = false;
-        for (uint64_t w = p0 >> 6; w <= (p1 - 1) >> 6 && !armed; ++w) {
-            uint64_t bits = r->prot[w].load(std::memory_order_acquire);
-            if (w == p0 >> 6) bits &= ~((uint64_t{1} << (p0 & 63)) - 1);
-            if (w == (p1 - 1) >> 6 && ((p1 - 1) & 63) != 63) bits &= (uint64_t{1} << (((p1 - 1) & 63) + 1)) - 1;
-            armed = bits != 0;
-        }
-        if (!armed) {   // skip ahead to the granule of the next armed page
-            uint64_t q = p1;
-            while (q < r->npages && !r->prot[q >> 6].load(std::memory_order_relaxed)) q = (q | 63) + 1;
-            if (q >= r->npages) break;
-            g = std::max(g + kGranuleBytes, (r->base + q * kPage) & ~(kGranuleBytes - 1));
-            continue;
-        }
-        ULONG_PTR count = 16;
-        DWORD gran = 0;
-        const bool ok = GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo), addrs.data(), &count, &gran) == 0;
-        if (!ok) {   // the reservation is gone: every armed page of it counts as written, the old way
+    query_written_pages(r, w_first, w_last, ww_span_enabled(),
+        [&](uint64_t addr) {
+            const uint64_t pg = (addr - r->base) / kPage;
+            if (pg < r->npages && test(r->prot.get(), pg)) out.push_back(pg);
+        },
+        [&](uint64_t p0, uint64_t p1) {   // the reservation is gone: every armed page of it counts as written, the old way
             g_cap_pollfail.fetch_add(1, std::memory_order_relaxed);
             for (uint64_t pg = p0; pg < p1; ++pg) {
                 if (!test(r->prot.get(), pg)) continue;
@@ -983,14 +1091,7 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
                 r->valid[pg >> 6].fetch_and(~b, std::memory_order_acq_rel);
                 r->written[pg >> 6].fetch_or(b, std::memory_order_acq_rel);
             }
-        } else {
-            for (ULONG_PTR i = 0; i < count; ++i) {
-                const uint64_t pg = (reinterpret_cast<uint64_t>(addrs[i]) - r->base) / kPage;
-                if (pg < r->npages && test(r->prot.get(), pg)) out.push_back(pg);
-            }
-        }
-        g += kGranuleBytes;
-    }
+        });
 }
 
 void release_written(Region* r, uint64_t pg) {
@@ -1004,7 +1105,7 @@ void release_written(Region* r, uint64_t pg) {
 
 void take_written(Region* r, std::vector<uint64_t>& out) {
     if (!r) return;
-    if (r->vamm && !g_capture_owns_vamm.load(std::memory_order_relaxed)) poll_write_watch(r);
+    if (r->vamm && !g_capture_owns_vamm.load(std::memory_order_acquire)) poll_write_watch(r);
     for (uint64_t w = 0; w < r->nwords; ++w) {
         if (!r->written[w].load(std::memory_order_relaxed)) continue;
         uint64_t v = r->written[w].exchange(0, std::memory_order_acq_rel);
@@ -1112,6 +1213,19 @@ void ban_section(uint64_t offset, uint64_t size) { forget(kHeapBase + offset, si
 
 uint64_t faults() { return g_faults.load(std::memory_order_relaxed); }
 uint64_t fault_waits() { return g_waits.load(std::memory_order_relaxed); }
+
+#if NXRT_MEMORY_TEST_SEAM
+void test_reset_query_stats() {
+    g_query_calls.store(0, std::memory_order_relaxed);
+    g_query_max_span.store(0, std::memory_order_relaxed);
+    g_query_lost.store(0, std::memory_order_relaxed);
+}
+void test_query_stats(uint64_t* calls, uint64_t* max_span, uint64_t* lost) {
+    if (calls) *calls = g_query_calls.load(std::memory_order_relaxed);
+    if (max_span) *max_span = g_query_max_span.load(std::memory_order_relaxed);
+    if (lost) *lost = g_query_lost.load(std::memory_order_relaxed);
+}
+#endif
 
 }  // namespace nxrt::mem::ww
 

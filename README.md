@@ -154,6 +154,8 @@ The native backend is selected by default. On Linux, you can optionally select P
 
 The first Setup can take a while, depending on your hardware and the amount of shader and pipeline preparation required. Compilation is parallel and subsequent Setup runs reuse unchanged objects and compatible caches. Subsequent launches reuse the prepared executable and caches. Some pipelines can only be discovered during gameplay and prepared on a later Setup or launch. Run Setup again when a patch or runtime update requires it, or after replacing the Windows package with a newer release. There is normally no need to remove your existing installation or clear its caches.
 
+On Linux, **Play** uses the installed executable. After updating the launcher, select **Start / resume** in Setup to rebuild it if needed.
+
 ## How static recompilation works
 
 The game originally runs ARM64 machine code. Static recompilation translates that code ahead of time into code that can run on an x86-64 processor. The launcher uses the recompilation tools from the upstream project. On Linux, Setup builds a native ELF executable by default; for Xenoblade 2 it can also build a Windows-target executable for the optional Proton/UMU backend. On Windows, Setup builds a native PE executable and links it against the title's runtime DLL. The shared runtime implements the services the game expects from the console, with Vulkan handling the graphics.

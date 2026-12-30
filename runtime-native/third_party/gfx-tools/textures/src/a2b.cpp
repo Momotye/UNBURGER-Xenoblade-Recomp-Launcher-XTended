@@ -14,7 +14,7 @@
 #include <windows.h>
 #include <intrin.h>
 #else
-// R12 Linux build: the A2B_ASTC_STATIC path links astcenc directly and never loads a DLL, so only the
+// Linux build: the A2B_ASTC_STATIC path links astcenc directly and never loads a DLL, so only the
 // handle type of the (unused) DLL dispatch struct is needed here.
 using HMODULE = void*;
 #endif
@@ -22,6 +22,7 @@ using HMODULE = void*;
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -30,6 +31,9 @@ using HMODULE = void*;
 #include <vector>
 
 #include "astcenc.h"
+#ifdef A2B_ASTC_HAVE_AVX2
+#include "astcenc_avx2.h"
+#endif
 #ifdef A2B_BC7E_CPP
 #include "bc7e_cpp.h"
 namespace ispc = bc7e_cpp;
@@ -58,9 +62,51 @@ std::once_flag g_bc7e_once;
 #ifndef A2B_ASTC_STATIC_ISA
 #define A2B_ASTC_STATIC_ISA "static"
 #endif
+#ifdef A2B_ASTC_HAVE_AVX2
+#if defined(_WIN32)
+bool cpu_has_astc_avx2() {
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return false;
+    __cpuid(r, 1);
+    const bool sse41 = (r[2] >> 19) & 1, popcnt = (r[2] >> 23) & 1, osxsave = (r[2] >> 27) & 1, avx = (r[2] >> 28) & 1, f16c = (r[2] >> 29) & 1;
+    if (!(sse41 && popcnt && osxsave && avx && f16c)) return false;
+    if ((_xgetbv(0) & 6) != 6) return false;   // the OS saves the YMM state
+    __cpuidex(r, 7, 0);
+    return (r[1] >> 5) & 1;                    // AVX2
+}
+#else
+unsigned long long astc_xgetbv0() {
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    return (static_cast<unsigned long long>(hi) << 32) | lo;
+}
+bool cpu_has_astc_avx2() {
+    if (!__builtin_cpu_supports("sse4.1") || !__builtin_cpu_supports("popcnt") || !__builtin_cpu_supports("avx") ||
+        !__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("f16c"))
+        return false;
+    return (astc_xgetbv0() & 6) == 6;   // the OS saves the YMM state
+}
+#endif
+#endif
 a2b_status ensure_astc(const char*) {
     std::lock_guard<std::mutex> lock(g_astc_mutex);
     if (!g_astc.decompress) {
+#ifdef A2B_ASTC_HAVE_AVX2
+        static const bool use_avx2 = [] {
+            const char* e = std::getenv("A2B_ASTC_SSE2");   // forces the baseline SSE2 decoder for an A/B check
+            return !(e && *e && *e != '0') && cpu_has_astc_avx2();
+        }();
+        if (use_avx2) {
+            g_astc.isa = "avx2";
+            g_astc.config_init = &nxrt_astcenc_avx2_config_init;
+            g_astc.context_alloc = &nxrt_astcenc_avx2_context_alloc;
+            g_astc.decompress = &nxrt_astcenc_avx2_decompress_image;
+            g_astc.context_free = &nxrt_astcenc_avx2_context_free;
+            g_astc.error_string = &nxrt_astcenc_avx2_get_error_string;
+            return A2B_OK;
+        }
+#endif
         g_astc.isa = A2B_ASTC_STATIC_ISA;
         g_astc.config_init = &astcenc_config_init;
         g_astc.context_alloc = &astcenc_context_alloc;

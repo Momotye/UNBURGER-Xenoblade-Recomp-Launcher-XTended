@@ -12,6 +12,7 @@
 #include <string>
 
 #include <pthread.h>
+#include <sched.h>
 #include <ucontext.h>
 
 namespace wc {
@@ -84,6 +85,64 @@ DWORD wait_all(const HANDLE* hs, DWORD n, DWORD ms);
 bool process_signaled_locked(void* hproc);
 
 // ---- threads registry -------------------------------------------------------------------------------------------------
+// SetThreadPriority promotes a Linux thread to SCHED_FIFO 1 for THREAD_PRIORITY_TIME_CRITICAL.
+// SchedState records the policy and priority before the first promotion; a later non-time-critical
+// request restores them. SchedOps carries the pthread and setpriority calls, with emulated
+// operations in tests that do not need real-time privileges.
+struct SchedState {
+    bool saved = false;
+    int saved_policy = SCHED_OTHER;
+    int saved_priority = 0;
+};
+
+struct SchedOps {
+    void* ctx = nullptr;
+    int (*get)(void*, pthread_t, int*, sched_param*) = nullptr;
+    int (*set)(void*, pthread_t, int, const sched_param*) = nullptr;
+    int (*nice)(void*, uint32_t, int) = nullptr;
+};
+
+inline int win_to_nice(int win) {
+    if (win >= THREAD_PRIORITY_TIME_CRITICAL) return -14;
+    if (win >= THREAD_PRIORITY_HIGHEST)       return -6;
+    if (win >= THREAD_PRIORITY_ABOVE_NORMAL)  return -2;
+    if (win >= THREAD_PRIORITY_NORMAL)        return 0;
+    if (win >= THREAD_PRIORITY_BELOW_NORMAL)  return 2;    // also THREAD_PRIORITY_ERROR_RETURN (-1)
+    if (win >= THREAD_PRIORITY_LOWEST)        return 5;
+    return 15;                                             // IDLE (-15) and below
+}
+
+inline void sched_apply_priority(SchedState& state, const SchedOps& ops, pthread_t pt, uint32_t tid, bool exited, int prio) {
+    if (exited) return;
+    bool applied = false;
+    if (prio >= THREAD_PRIORITY_TIME_CRITICAL) {
+        if (state.saved) {
+            sched_param sp {};
+            sp.sched_priority = 1;
+            applied = ops.set && ops.set(ops.ctx, pt, SCHED_FIFO, &sp) == 0;
+        } else {
+            int current_policy = SCHED_OTHER;
+            sched_param current {};
+            if (ops.get && ops.get(ops.ctx, pt, &current_policy, &current) == 0) {
+                sched_param sp {};
+                sp.sched_priority = 1;
+                if (ops.set && ops.set(ops.ctx, pt, SCHED_FIFO, &sp) == 0) {
+                    state.saved_policy = current_policy;
+                    state.saved_priority = current.sched_priority;
+                    state.saved = true;
+                    applied = true;
+                }
+            }
+        }
+    } else if (state.saved) {
+        sched_param sp {};
+        sp.sched_priority = state.saved_priority;
+        // A failed restore keeps saved set so a later request retries it.
+        if (ops.set && ops.set(ops.ctx, pt, state.saved_policy, &sp) == 0) state.saved = false;
+    }
+    if (!applied && ops.nice) ops.nice(ops.ctx, tid, win_to_nice(prio));
+}
+
 struct ThreadObj {
     pthread_t pt{};
     bool has_pt = false;
@@ -94,6 +153,8 @@ struct ThreadObj {
     HANDLE resume_ev = nullptr;  // ResumeThread releases a suspended-born child
     uint32_t ideal_proc = 0xFFFFFFFFu;   // SetThreadIdealProcessorEx value (processor number); INVALID = unset
     int win_priority = 0;                // last SetThreadPriority value (Windows scale); GetThreadPriority reports it back
+    SchedState sched_state;              // saved policy while a time-critical promotion is active
+    std::mutex sched_mtx;                // serialises priority/policy state against concurrent setters and ExitThread
     std::atomic<bool> exited{false};     // ExitThread ran: the thread handle turns signaled, like a Windows one
     DWORD exit_code = 0;
     // Cross-thread sampling (SuspendThread / GetThreadContext / ResumeThread): a dedicated real-time signal parks

@@ -21,17 +21,20 @@
 
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "nxrt/audio_bass_opts.h"
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "extras/hdr_pattern.h"
 #include "extras/temporal.h"
 #include "nxrt/frame_limiter.h"
+#include "nxrt/game.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/input_source.h"
 #include "nxrt/lowlat.h"
 #include "nxrt/nvn_backend.h"
 #include "nvn/nvn_mirror_cap.h"
+#include "nvn/nvn_xb3_shaders.h"
 #include "nxrt/overlay.h"
 #include "nxrt/play.h"
 #include "nxrt/screenshot.h"
@@ -155,7 +158,7 @@ constexpr const char* kGame3dUpZh[] = {
     "FSR 4.1.2 (ML 高画质)",
     "FSR 2.3.4 (经典版)",
     "TAAU (内置时序)",
-    "关闭 (不使用 DLSS / FSR)",
+    "关闭 (无 TAA、无超分)",
 };
 constexpr const char* kGame3dUpEn[] = {
     "DLSS (NVIDIA)",
@@ -163,7 +166,7 @@ constexpr const char* kGame3dUpEn[] = {
     "FSR 4.1.2 (ML High)",
     "FSR 2.3.4 (Classic)",
     "TAAU (Built-in)",
-    "Off (no DLSS / FSR)",
+    "Off (no TAA, no upscaler)",
 };
 constexpr int kGame3dUpCount = static_cast<int>(sizeof kGame3dUpZh / sizeof kGame3dUpZh[0]);
 
@@ -823,10 +826,10 @@ int draw_card_raw(const char* id, const char* label, const char* value, const ch
 }
 
 bool card_toggle(const char* id, const char* lzh, const char* len, const char* dzh, const char* den,
-                 bool* val, bool restart = false, bool live = false) {
+                 bool* val, bool restart = false, bool live = false, bool disabled = false) {
     const char* vtext = *val ? tr("开启", "On") : tr("关闭", "Off");
-    const int s = draw_card_raw(id, tr(lzh, len), vtext, tr(dzh, den), true, restart, live, *val, false);
-    if (s != 0) {
+    const int s = draw_card_raw(id, tr(lzh, len), vtext, tr(dzh, den), true, restart, live, *val, disabled);
+    if (!disabled && s != 0) {
         *val = !(*val);
         return true;
     }
@@ -934,6 +937,8 @@ bool card_button(const char* id, const char* lzh, const char* len, const char* d
 void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
     DisplaySettings& d = p.edit.display;
     extras::LatencySettings& l = p.edit.extras.latency;
+    const GamePlay* const own = game_play();
+    const bool own_limit = own && own->steps_at_frame_limit;
 
     pane_begin("tab_display", bottom_h);
 
@@ -978,7 +983,7 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
         }
     }
 
-    {
+    if (const game::Info* title = game::current(); title && title->id && std::strncmp(title->id, "xc2", 3) == 0) {   // [xc2] ultrawide
         static constexpr const char* kUwZh[] = {"自动 (超宽 / 16:10 自适应)", "关闭 (锁定 16:9)"};
         static constexpr const char* kUwEn[] = {"Auto (Ultrawide / 16:10 adaptive)", "Off (Lock 16:9)"};
         int uwi = (p.edit.game3d.ultrawide == "off") ? 1 : 0;
@@ -1056,33 +1061,67 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
     }
 
     {
-        int fidx = 0;
-        for (int i = 0; i < kFpsChoiceCount; ++i)
-            if (kFpsChoices[i] == d.fps_cap) fidx = i;
+        std::vector<int> choices;
         std::vector<std::string> flabels;
-        flabels.reserve(kFpsChoiceCount);
-        for (int i = 0; i < kFpsChoiceCount; ++i) {
+        for (int fps : kFpsChoices) {
+            if (own_limit && (fps <= 0 || fps > 240)) continue;
+            choices.push_back(fps);
+        }
+        int current = d.fps_cap;
+        if (own_limit && !(current >= 30 && current <= 240)) current = 60;
+        if (own_limit && std::find(choices.begin(), choices.end(), current) == choices.end()) {
+            choices.push_back(current);
+            std::sort(choices.begin(), choices.end());
+        }
+        int fidx = 0;
+        flabels.reserve(choices.size());
+        for (size_t i = 0; i < choices.size(); ++i) {
+            if (choices[i] == current) fidx = static_cast<int>(i);
             char b[48];
-            fps_label_text(kFpsChoices[i], b, sizeof b);
+            fps_label_text(choices[i], b, sizeof b);
             flabels.emplace_back(b);
         }
-        if (card_choice_vec("fps_cap", "帧率上限", "Frame limit",
-                            "限制游戏运行帧率。注：在 60Hz 启动下最高封顶 60 fps（保证游戏速度正常），向下限帧（如 30 fps）实时生效。",
-                            "Caps frame rate. Note: capped at launch rate (60 fps) to preserve real-time game speed; lower caps apply live.",
-                            &fidx, flabels)) {
-            d.fps_cap = kFpsChoices[fidx];
+        const char* desc_zh = own_limit
+            ? "游戏运行的帧率，点「应用」后实时生效。默认 60 fps；除 60 外的档位需要 XC3 的高帧率钩子通过站点校验，游戏速度不变；高于 60 时影片保持 60，30 fps 上限同样作用于影片；超出 30-240 的设置回退到 60。"
+            : "限制游戏运行帧率。注：在 60Hz 启动下最高封顶 60 fps（保证游戏速度正常），向下限帧（如 30 fps）实时生效。";
+        const char* desc_en = own_limit
+            ? "The frame rate the game runs at; applies live. Default 60 fps. Every setting other than 60 fps needs XC3's verified high-rate hooks: game speed stays the same. At limits above 60, films stay at 60 fps; a 30 fps limit applies to films too. Values outside 30-240 fall back to 60."
+            : "Caps frame rate. Note: capped at launch rate (60 fps) to preserve real-time game speed; lower caps apply live.";
+        if (card_choice_vec("fps_cap", "帧率上限", "Frame limit", desc_zh, desc_en, &fidx, flabels, false, own_limit)) {
+            d.fps_cap = choices[static_cast<size_t>(fidx)];
             mark(p);
         }
     }
 
-    if (live.refresh_hz > 0.0f) {
+    if (const int cap = vrr_cap_choice(live.refresh_hz, own_limit); cap > 0) {
         char vrr[48];
-        const int cap = static_cast<int>(std::floor(nxrt::suggest_vrr_cap(live.refresh_hz)));
         std::snprintf(vrr, sizeof vrr, "%d fps", cap);
-        if (card_button("vrr_cap", "一键设为 VRR 最佳上限", "Set VRR-friendly cap",
-                        "根据当前显示器刷新率自动设为略低于刷新率的帧数上限，配合 FreeSync / G-Sync 减少输入延迟。",
-                        "Automatically sets the cap slightly below display refresh rate for FreeSync / G-Sync.", vrr)) {
+        const char* desc_zh = own_limit
+            ? "根据当前显示器刷新率自动设为略低于刷新率的帧数上限，配合 FreeSync / G-Sync 减少输入延迟。在 XC3 上结果限制在 30–240 fps；除 60 fps 外的档位会选择显式帧率，需要 XC3 的高帧率钩子通过站点校验，否则回退到 60 fps。"
+            : "根据当前显示器刷新率自动设为略低于刷新率的帧数上限，配合 FreeSync / G-Sync 减少输入延迟。";
+        const char* desc_en = own_limit
+            ? "Automatically sets the cap slightly below the display refresh rate for FreeSync / G-Sync. On Xenoblade 3 the result is clamped to 30-240 fps; every limit other than 60 fps selects an explicit frame rate that needs the verified high-rate hooks and otherwise falls back to 60 fps."
+            : "Automatically sets the cap slightly below display refresh rate for FreeSync / G-Sync.";
+        if (card_button("vrr_cap", "一键设为 VRR 最佳上限", "Set VRR-friendly cap", desc_zh, desc_en, vrr)) {
             d.fps_cap = cap;
+            mark(p);
+        }
+    }
+
+    if (own_limit && own && own->scene_quality_pin) {
+        if (card_toggle("pin_scene_quality", "固定场景最高画质", "Pin scene quality",
+                        "让游戏保持最高的场景画质档位（包括阴影细节），而不是在负载高时自动降低画质。不会改变分辨率。场景较重时帧率可能下降。默认关闭；游戏构建或钩子校验未通过时无效。",
+                        "Keeps the game at its highest scene quality level, including shadow detail, instead of lowering quality under load. It does not change resolution. Heavy scenes can cost FPS. Off by default; inactive when the game build or hook check fails.",
+                        &d.pin_scene_quality, false, true)) {
+            mark(p);
+        }
+    }
+
+    if (own_limit && own && own->render_above_1080p) {
+        if (card_toggle("render_above_1080p", "渲染高于 1080p", "Render above 1080p",
+                        "在「显示」页的「输出分辨率」选择 1440p 或 4K。开启本项，点「应用并保存」并重启游戏。之后在「画质」页的「渲染分辨率」选择固定尺寸。「主机原版」模式保持自己的分辨率，不使用本开关。关闭时保持 1080p 上限；构建校验或场景钩子校验失败时无效。",
+                        "Choose 1440p or 4K under Output resolution. Turn this on, select Apply & Save and restart the game. Then choose a fixed size in Graphics > Render resolution. Console mode keeps its own resolution and does not use this switch. Off keeps the 1080p cap; inactive when the build check or scene hooks fail.",
+                        &d.render_above_1080p, true, false)) {
             mark(p);
         }
     }
@@ -1117,14 +1156,17 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     extras::UpscaleSettings& up = p.edit.extras.upscale;
 
     pane_begin("tab_graphics", bottom_h);
+    static bool advanced = false;   // this run only
+    const game::Info* title = game::current();
+    const bool xc2 = title && title->id && std::strncmp(title->id, "xc2", 3) == 0;
 
     card_group("超分与抗锯齿", "Upscaling & Anti-Aliasing");
     {
         int gidx = game3d_up_index(g3d);
         if (card_choice("dlss_up", "超分器", "Upscaler",
-                        "3D 画面使用的超分 / 抗锯齿技术，点「应用并保存」后实时切换并写入 nxrt.ini。「关闭」不使用 DLSS 或 FSR。",
+                        "3D 画面使用的超分 / 抗锯齿技术，点「应用并保存」后实时切换并写入 nxrt.ini。「关闭」不使用 TAA 与任何超分。",
                         "The upscaling / anti-aliasing the 3D picture uses. Switches live when applied and is saved to nxrt.ini. Off uses "
-                        "neither DLSS nor FSR.",
+                        "no temporal anti-aliasing and no upscaler.",
                         &gidx, kGame3dUpZh, kGame3dUpEn, kGame3dUpCount, false, true)) {
             set_game3d_up_index(g3d, gidx);
             mark(p);
@@ -1137,7 +1179,28 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         const bool rq_live = cur_share > 0.0 && (has_live_resolution_callback()
                                                      ? can_apply_resolution_live(g3d.out_res, g3d.res_preset, g3d.ultrawide)
                                                      : nvn::render_quality_live_supported());
-        if (card_choice("game_res", is_dlss ? "DLSS 模式" : is_off ? "渲染分辨率" : "超分模式",
+        // A title that builds its own scene: one entry per size it can really build
+        const GamePlay* gp = game_play();
+        std::vector<SceneSizeChoice> size_choices;
+        if (gp && gp->scene_size) {
+            int ow = 1920, oh = 1080;
+            resolve_preview_output_size(g3d.out_res, g3d.ultrawide, &ow, &oh);
+            int cur = 0;
+            const bool host_active = nxrt::gfx::tuning().fixed_scene_host_scale_enabled.load(std::memory_order_acquire);
+            size_choices = scene_size_choices(gp, ow, oh, g3d.res_preset, &cur, host_active);
+            std::vector<std::string> size_label;
+            size_label.reserve(size_choices.size());
+            for (const SceneSizeChoice& c : size_choices) size_label.push_back(c.label);
+            if (card_choice_vec("game_res", "渲染分辨率", "Render resolution",
+                                "3D 场景实际渲染的尺寸，再放大到输出分辨率（见「显示」页）。只列出该游戏实际能渲染的尺寸；宿主缩放需在「显示」页显式开启，开启后固定场景的尺寸随渲染档位实时放大或缩小。",
+                                "The size the 3D scene is really drawn at before it is brought up to the output resolution (Display page). "
+                                "Only sizes this game can render are listed; host scaling is an explicit option on the Display page, and once "
+                                "active the fixed scene resizes live with the render-quality preset.",
+                                &cur, size_label, !rq_live, rq_live)) {
+                g3d.res_preset = size_choices[static_cast<size_t>(cur)].preset;
+                mark(p);
+            }
+        } else if (card_choice("game_res", is_dlss ? "DLSS 模式" : is_off ? "渲染分辨率" : "超分模式",
                         is_dlss ? "DLSS mode" : is_off ? "Render resolution" : "Upscaler mode",
                         "3D 场景按输出分辨率的百分比渲染，再放大到输出；百分比越低越快、越模糊。分辨率固定，不会动态下降。有固定场景的游戏可能在所选比例之下封顶；下方一行显示它实际构建的场景尺寸。各固定档位点「应用并保存」后实时生效；「主机原版」= 游戏自己的动态 720p（需重启生效）。",
                         "The 3D scene renders at this share of the output and is brought up to it: lower is faster and softer. The resolution "
@@ -1148,13 +1211,12 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         }
         int prev_out_w = 1920, prev_out_h = 1080;
         resolve_preview_output_size(g3d.out_res, g3d.ultrawide, &prev_out_w, &prev_out_h);
-        {   // the size this mode renders at, so the percentages mean something
+        if (!gp || !gp->scene_size) {   // the size this mode renders at, so the percentages mean something
             const double share = cur_share;
             char line[256];
             if (share > 0.0) {
-                // A title that sizes its own scene publishes the exact size it builds. That size
-                // can be below the selected share (XC3 tops out at 1920x1080), and the preview
-                // must show the scene that is actually rendered, not the nominal share.
+                // A title without the scene_size callback may still publish its fixed scene size;
+                // show the published size when present rather than the nominal share.
                 const int fixed_w = nxrt::gfx::tuning().fixed_scene_width.load(std::memory_order_relaxed);
                 const int fixed_h = nxrt::gfx::tuning().fixed_scene_height.load(std::memory_order_relaxed);
                 const int want_w = static_cast<int>(std::llround(prev_out_w * share / 2.0) * 2);
@@ -1206,7 +1268,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                 mark(p);
             }
         }
-        if (g3d.upscaler != "dlss" && card_slider_f("dlss_sharp", "3D 超分锐度 (FSR RCAS)", "3D Upscaler sharpness",
+        if (g3d.upscaler == "fsr3" && card_slider_f("dlss_sharp", "3D 超分锐度 (FSR RCAS)", "3D Upscaler sharpness",
                           "控制 FSR 3.1.6 / 4.1.2 / 2.3.4 内置锐化强度（0.00 关闭，1.00 最强，推荐 0.40 ~ 0.60），点应用后实时生效且不卡顿。",
                           "FSR RCAS sharpening strength (0.00 off, 1.00 max, 0.40-0.60 recommended). Applies live.",
                           &g3d.sharpness, 0.0, 1.0, 0.05, "%.2f", false, true)) {
@@ -1291,7 +1353,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         static const char* const kScopeZh[] = {"全部过滤采样器", "仅游戏启用各向异性的材质"};
         static const char* const kScopeEn[] = {"All filtering samplers", "Material samplers only"};
         int scope = d.anisotropy_scope == "material" ? 1 : 0;
-        if (card_choice("aniso_scope", "各向异性作用范围", "Anisotropic scope",
+        if (advanced && card_choice("aniso_scope", "各向异性作用范围", "Anisotropic scope",
                         "「全部」保留现有行为，覆盖所有过滤采样器；「仅材质」只覆盖游戏本身要求各向异性的采样器，避免改变反射与模糊链采样。",
                         "All keeps the existing behavior across every filtering sampler. Material applies the override only where the game's "
                         "sampler already asks for anisotropy, leaving reflection and blur chains unchanged.",
@@ -1303,14 +1365,14 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     int astc = 1;
     for (int i = 0; i < kAstcCount; ++i)
         if (d.astc_quality == kAstcValues[i]) astc = i;
-    if (card_choice("astc", "ASTC 贴图转码质量", "ASTC texture quality",
+    if (advanced && card_choice("astc", "ASTC 贴图转码质量", "ASTC texture quality",
                     "PC 显卡不支持主机 ASTC 压缩，需转码为 BC7。「高质量」会在后台精编并缓存到磁盘，画质与显存最均衡。",
                     "Converts Switch ASTC textures to BC7. High re-encodes cleanly in background and caches to disk.",
                     &astc, kAstcZh, kAstcEn, kAstcCount, true)) {
         d.astc_quality = kAstcValues[astc];
         mark(p);
     }
-    if (card_toggle("prewarm", "后台着色器预热", "Shader pipeline prewarm",
+    if (advanced && card_toggle("prewarm", "后台着色器预热", "Shader pipeline prewarm",
                     "启动时在后台提前编译历史记录的渲染管线，大幅减少跑图进新区域时的首次编译卡顿。",
                     "Precompiles previously seen pipelines on background threads to reduce area-load stutter.",
                     &d.shader_prewarm, true)) {
@@ -1322,7 +1384,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         static const char* const kPrepEn[] = {"Balanced (default)", "Smooth (prioritize upcoming draws)"};
         const std::string live_mode = nvn::prep_mode_live();
         int idx = live_mode == "smooth" ? 1 : 0;
-        if (card_choice("prep_mode", "后台管线准备", "Background pipeline preparation",
+        if (advanced && card_choice("prep_mode", "后台管线准备", "Background pipeline preparation",
                         "「平衡」使用标准准备顺序。「流畅」优先处理即将进行的绘制所需的管线部分，推迟猜测性准备。更改立即生效并保存到 nxrt.ini。",
                         "Balanced uses the standard preparation order. Smooth gives priority to pipeline parts needed by upcoming draws, postponing speculative preparation. Changes take effect immediately and are saved to nxrt.ini.",
                         &idx, kPrepZh, kPrepEn, 2, false, true)) {
@@ -1337,21 +1399,45 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             }
         }
     }
-    if (card_toggle("fast_vram", "显存镜像加速", "Faster GPU memory",
+    if (advanced && card_toggle("fast_vram", "显存镜像加速", "Faster GPU memory",
                     "在独立显存保留常用缓冲副本（需额外最多 2 GiB 显存）。nxrt.ini 中的 [nvn] 设置优先于此项。",
                     "Keeps device-local copies of frequently read buffers. [nvn] in nxrt.ini takes priority.",
                     &d.fast_gpu_memory, true)) {
         mark(p);
     }
-    if (card_toggle("barriers", "精简管线屏障", "Fewer GPU waits",
+    if (advanced && card_toggle("barriers", "精简管线屏障", "Fewer GPU waits",
                     "减少冗余渲染屏障以略微提升性能；如遇老驱动花屏可关闭（使用完整屏障）。",
                     "Reduces redundant barriers for slightly higher speed; turn off if driver artifacts appear.",
                     &d.fewer_gpu_waits, true)) {
         mark(p);
     }
 
-    card_group("后处理窗口缩放锐化 (可选)", "Post-Present Spatial Upscale (Optional)");
-    {
+    if (nxrt::nvn::be::xb3_shader_fix_title_supported()) {
+        card_group("着色器修复", "Shader fixes");
+        const auto draw_fix = [&](const char* id, bool shadow, const char* lzh, const char* len) {
+            const ShaderFixUiInfo info = shader_fix_ui_info(shadow);
+            bool saved = info.saved;
+            const std::string desc_zh = shader_fix_description(info, shadow, true);
+            const std::string desc_en = shader_fix_description(info, shadow, false);
+            if (card_toggle(id, lzh, len, desc_zh.c_str(), desc_en.c_str(), &saved, true, false, info.env_locked)) {
+                std::string err;
+                if (!nxrt::nvn::be::xb3_shader_fix_save(shadow, saved, &err)) {
+                    set_notice(p, std::string(tr("无法保存着色器修复设置：", "Could not save the shader fix setting: ")) + err, true);
+                } else {
+                    set_notice(p, std::string(tr(lzh, len)) +
+                                      tr(" 已保存，重启游戏后生效（本次游戏不变）",
+                                         " saved; applies after restarting the game (this session stays unchanged)"),
+                               false);
+                }
+            }
+        };
+        draw_fix("xb3_ao_grid_fix", false, "修复环境光遮蔽网格", "Fix ambient occlusion grid");
+        draw_fix("xb3_shadow_edge_fix", true, "修复阴影边缘锯齿", "Fix jagged shadow edges");
+    }
+
+    const bool show_window_up = advanced || up.mode != extras::UpscaleMode::Off;   // in use: always reachable
+    if (show_window_up) {
+        card_group("后处理窗口缩放锐化 (可选)", "Post-Present Spatial Upscale (Optional)");
         int sidx = 0;
         for (int i = 0; i < kSpatialUpCount; ++i)
             if (kSpatialUpModes[i] == up.mode) sidx = i;
@@ -1387,8 +1473,9 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         hdr.mode = static_cast<extras::HdrMode>(hmode);
         mark(p);
     }
+    const bool hdr_on = hdr.mode != extras::HdrMode::Off;   // off: the mode is the only choice that does anything
     int hstyle = static_cast<int>(hdr.style);
-    if (card_choice("hdr_style", "HDR 风格", "HDR style",
+    if (hdr_on && card_choice("hdr_style", "HDR 风格", "HDR style",
                     "「准确」保留游戏原本的画面，只加上游戏里真实存在的高光亮度。「鲜艳」把画面拉伸得更亮、更有冲击力。\n\n想看到美术设计的原貌就选「准确」；想要更亮的画面就选「鲜艳」，再用「HDR 高光增强」调整。",
                     "Accurate keeps the game's own picture and adds only the brightness its highlights really have. Vivid stretches the picture for a brighter, punchier look.\n\n"
                     "Choose Accurate to see the game as its artists made it. Choose Vivid for a brighter look, then adjust it with HDR highlight boost.",
@@ -1397,7 +1484,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         mark(p);
     }
     int hfmt = static_cast<int>(hdr.format);
-    if (card_choice("hdr_fmt", "HDR 信号格式", "HDR format",
+    if (hdr_on && advanced && card_choice("hdr_fmt", "HDR 信号格式", "HDR format",
                     "发送给显示器的信号格式：HDR10 或 scRGB，自动会优先选用显示器原生支持的 HDR10。\n\n保持「自动」。只有显示器或录制软件需要 scRGB 时才修改。",
                     "Signal format sent to display (HDR10 or scRGB).\n\n"
                     "Leave this on Auto. Only change it if your display or recording software needs scRGB.",
@@ -1407,7 +1494,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     int peak = static_cast<int>(std::lround(hdr.peak_nits));
     const SliderHint h_peak = hint_peak(peak);
-    if (card_slider_i("hdr_peak", "HDR 峰值亮度", "HDR peak brightness",
+    if (hdr_on && card_slider_i("hdr_peak", "HDR 峰值亮度", "HDR peak brightness",
                       "高光能达到的最大亮度（尼特），设为自动则直接读取显示器上报的峰值亮度。\n\n把 HDR 测试图设为「峰值亮度」，然后调高此项，直到小方块消失。拿不准时，使用显示器规格中的最高亮度。",
                       "Maximum highlight brightness in nits (Auto reads display capability).\n\n"
                       "Set HDR test pattern to Peak brightness, then raise this until the small squares disappear. If you can't tell, use the maximum brightness from your display's specs.",
@@ -1417,7 +1504,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     int paper = static_cast<int>(std::lround(hdr.paper_white_nits));
     const SliderHint h_paper = hint_paper_white(paper);
-    if (card_slider_i("hdr_paper", "HDR 纸白亮度", "HDR paper white",
+    if (hdr_on && card_slider_i("hdr_paper", "HDR 纸白亮度", "HDR paper white",
                       "普通白色的亮度（尼特），自动会跟随 Windows SDR 内容亮度设置。「HDR 界面亮度」为自动时，界面也使用此亮度。\n\n调整此项，直到云和雪等白色的东西明亮干净，看起来又不累眼。",
                       "Standard white luminance in nits. The UI uses it too while HDR UI brightness is on Auto.\n\n"
                       "Adjust this until white things like clouds and snow look bright and clean, but comfortable to look at.",
@@ -1426,7 +1513,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         mark(p);
     }
     const SliderHint h_boost = hint_boost(hdr.highlight_boost);
-    if (hdr.style == extras::HdrStyle::Vivid && card_slider_f("hdr_boost", "HDR 高光增强", "HDR highlight boost",
+    if (hdr_on && hdr.style == extras::HdrStyle::Vivid && card_slider_f("hdr_boost", "HDR 高光增强", "HDR highlight boost",
                       "控制高光向峰值亮度扩展的幅度，0.00 接近 SDR，1.00 标准 HDR。\n\n调高直到太阳和反光闪耀；如果明亮的天空变成一片白，就调低。",
                       "Expands highlights toward peak brightness.\n\n"
                       "Raise it until the sun and reflections sparkle. Lower it if bright skies turn into plain white.",
@@ -1435,7 +1522,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     int ui_white = static_cast<int>(std::lround(hdr.ui_white_nits));
     const SliderHint h_ui = hint_ui_white(ui_white, hdr.paper_white_nits);
-    if (card_slider_i("hdr_ui", "HDR 界面亮度", "HDR UI brightness",
+    if (hdr_on && card_slider_i("hdr_ui", "HDR 界面亮度", "HDR UI brightness",
                       "游戏菜单、HUD 与字幕的亮度（尼特），与画面其余部分分开调整。「自动」与纸白相同。\n\n调整此项，直到菜单和字幕清晰易读又不刺眼。",
                       "Brightness of the game's menus, HUD and subtitles in nits, separate from the rest of the picture. Auto matches paper white.\n\n"
                       "Adjust this until menus and subtitles are easy to read without glaring.",
@@ -1443,19 +1530,29 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         hdr.ui_white_nits = ui_white;
         mark(p);
     }
-    if (card_toggle("hdr_deband", "HDR 去色带", "HDR debanding",
+    if (hdr_on && advanced && card_toggle("hdr_deband", "HDR 去色带", "HDR debanding",
                     "用细微的噪点消除 HDR 拉伸后天空、雾气和光晕中出现的色带。\n\n保持开启。只有在画面中看到颗粒感时才关闭。",
                     "Hides the colour banding HDR can show in skies, fog and glows, using a very fine noise.\n\n"
                     "Leave this on. Turn it off only if you notice grain in the picture.", &hdr.deband, false, true)) {
         mark(p);
     }
-    card_choice("hdr_pattern", "HDR 测试图", "HDR test pattern",
+    if (hdr_on) card_choice("hdr_pattern", "HDR 测试图", "HDR test pattern",
                 "选择一张测试图，然后：\n- 峰值亮度：调高「HDR 峰值亮度」，直到小方块消失。\n- 亮度阶梯：把「HDR 峰值亮度」设为最后一格仍比左边更亮的那一格的亮度（从左到右 300 至 1000 尼特）。\n- 黑位：调整「黑位」，直到最暗的方块刚好勉强可见。",
                 "Pick a test pattern, then:\n- Peak brightness: raise HDR peak brightness until the small squares disappear.\n- Brightness staircase: set HDR peak brightness to the last bar that is still brighter than the one to its left (bars go 300 to 1000 nits, left to right).\n- Black level: adjust Black level until the darkest squares are only just visible.",
                 &g_hdr_pattern, kHdrPatternZh, kHdrPatternEn, 4, false, true);
     if (chosen_pattern() != extras::HdrPattern::None) extras::set_hdr_pattern(chosen_pattern(), static_cast<float>(hdr.peak_nits));
 
     // ---- Experimental: options of this PC version, not of the game, each with what it costs ----
+    card_group("高级", "Advanced");
+    card_toggle("show_advanced", "显示高级选项", "Show advanced options",
+                "显示用于排查问题的技术选项：着色器准备、显存、屏障、视频解码与窗口锐化。默认值适合大多数系统。",
+                "Lists the technical options meant for troubleshooting: shader preparation, video memory, barriers, video decoding and the "
+                "window sharpener. The defaults suit most systems.",
+                &advanced, false, true);
+    if (!advanced && !xc2) {
+        pane_end(live);
+        return;
+    }
     card_group("实验性功能", "Experimental");
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));   // a plain note, not a warning
     ImGui::TextWrapped("%s", tr("实验性功能：并非在所有系统上效果都一样。",
@@ -1468,7 +1565,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         int ci = 0;
         for (int i = 0; i < 3; ++i)
             if (g3d.capture == kCapKeys[i]) ci = i;
-        if (card_choice("mirror_cap", "帧流水线 (Mirror Capture)", "Frame pipelining (mirror capture)",
+        if (advanced && card_choice("mirror_cap", "帧流水线 (Mirror Capture)", "Frame pipelining (mirror capture)",
                         "让游戏在当前画面还在绘制时就准备好下一帧，画面更流畅，也能消除部分显卡上的闪烁。代价：多占用约 2–3.5 GB 显存。重启后生效。",
                         "Lets the game get the next frame ready while the current one is still being drawn, for smoother play. It also "
                         "removes flicker on some graphics cards. The cost: about 2-3.5 GB of extra video memory. Takes effect after a restart.",
@@ -1477,7 +1574,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             mark(p);
         }
     }
-    {
+    if (xc2) {   // the passes are written against Xenoblade 2's renderer; no other title has them
         // Two experimental masters, persisted in nxrt.ini. The title layer calls extras::pbr_sync_toggles() once per frame,
         // which applies a change to the live state; the Graphics Tuner (End) still tunes everything in detail and keeps its presets.
         bool pbr_light = config_get_bool("pbr", "lighting", false);
@@ -1598,7 +1695,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         if (b == "vulkan") cur = 1;
         else if (b == "cuda" || b == "nvdec") cur = 2;
         else if (b == "d3d11va" || b == "d3d11") cur = 3;
-        if (card_choice("hwdec_backend", "过场视频硬解后端", "Cutscene hwdec backend",
+        if (advanced && card_choice("hwdec_backend", "过场视频硬解后端", "Cutscene hwdec backend",
                         "控制播片与回忆过场（VP8/VP9/AV1）的 GPU 硬解接口。自动按显卡阶梯回退（N 卡为 Vulkan -> CUDA -> D3D11VA）。"
                         "若 N 卡在回忆/过场中出现花屏或色块（#206），请切为 CUDA / NVDEC 并重启游戏。写入 [media] hwdec_backend。",
                         "Selects the GPU hardware decode API for cutscenes and flashbacks (VP8/VP9/AV1). Auto walks the per-GPU ladder "
@@ -1664,6 +1761,50 @@ void tab_audio(const LiveStatus& live, Page& p, float bottom_h) {
                         "Rescans available Windows audio output devices.", cnt)) {
             load_audio_devices(p);
             set_notice(p, tr("音频设备列表已刷新", "Audio device list refreshed"), false);
+        }
+    }
+
+    card_group("扬声器与低音管理", "Speakers & Bass");
+    {
+        const auto save = [&p](const char* key, const std::string& value) {
+            std::string err;
+            if (!config_write("audio", key, value, &err))
+                set_notice(p, std::string(tr("无法保存音频设置：", "Could not save the audio setting: ")) + err, true);
+        };
+        static const char* const kLayoutZh[] = {"立体声", "5.1 环绕声"};
+        static const char* const kLayoutEn[] = {"Stereo", "5.1 surround"};
+        int layout = config_get_int("audio", "channels", 2) == 6 ? 1 : 0;
+        if (card_choice("layout", "扬声器布局", "Speaker layout",
+                        "游戏输出的声道数。5.1 需要输出设备配置为 5.1 环绕声；在 Windows 声音设置中把输出设备设为 5.1，在 Linux 上使用实际的 5.1 输出。重启游戏生效。",
+                        "The channels the game mixes for. 5.1 needs a 5.1 output device: set the output device to 5.1 in Windows sound settings, or use an actual 5.1 output on Linux. "
+                        "Takes effect on next launch.",
+                        &layout, kLayoutZh, kLayoutEn, 2, true)) {
+            save("channels", layout ? "6" : "2");
+        }
+        if (layout) {
+            bool bass = config_get_bool("audio", "bass_management", false);
+            if (card_toggle("bass", "低音送往低音炮", "Send bass to the subwoofer",
+                            "Xenoblade 3 游戏本身的混音不向低音炮声道输出声音。开启后，其他扬声器的低音改由低音炮播放；仅在当前输出为经过确认的 5.1 布局且带 LFE 声道时生效，输出切换到立体声或耳机时低音保留在主声道。如果功放已做低音管理，请保持关闭。",
+                            "Xenoblade 3's own mix sends nothing to the subwoofer channel. On: the subwoofer plays the bass of the other speakers only while the current output is a verified 5.1 layout with an LFE channel; when the output changes to stereo or headphones, bass stays in the main channels. "
+                            "Leave it off when your receiver already does this.",
+                            &bass, false, true)) {
+                save("bass_management", bass ? "1" : "0");
+            }
+            if (bass) {
+                int hz = audio::bass_crossover_hz_step(config_get_double("audio", "bass_crossover_hz", audio::kBassCrossoverDefaultHz));
+                if (card_slider_i("bass_hz", "分频点", "Crossover",
+                                  "低于此频率的声音由低音炮播放。", "Sound below this frequency goes to the subwoofer.",
+                                  &hz, 40, 250, 10, "%d Hz", false, true)) {
+                    save("bass_crossover_hz", std::to_string(audio::bass_crossover_hz_step(hz)));
+                }
+                int db = audio::bass_level_db_step(config_get_double("audio", "bass_level_db", audio::kBassLevelDefaultDb));
+                if (card_slider_i("bass_db", "低音炮电平", "Subwoofer level",
+                                  "送往低音炮的低音电平。多数功放会将该声道提升 10 dB，-10 dB 与之匹配。",
+                                  "Level of the bass sent to the subwoofer. Most receivers play that channel 10 dB louder, which -10 dB matches.",
+                                  &db, -20, 6, 1, "%+d dB", false, true)) {
+                    save("bass_level_db", std::to_string(audio::bass_level_db_step(db)));
+                }
+            }
         }
     }
 
@@ -2333,6 +2474,108 @@ void draw_category_tabs(Page& p) {
 }
 
 }  // namespace
+
+int vrr_cap_choice(double refresh_hz, bool title_frame_limit) {
+    if (!std::isfinite(refresh_hz) || refresh_hz <= 0.0) return 0;
+    const int cap = static_cast<int>(std::floor(nxrt::suggest_vrr_cap(refresh_hz)));
+    return title_frame_limit ? std::clamp(cap, 30, 240) : std::max(1, cap);
+}
+
+std::vector<SceneSizeChoice> scene_size_choices(const GamePlay* game, int out_w, int out_h, int selected_preset,
+                                                int* selected_index, bool render_above_1080p) {
+    std::vector<SceneSizeChoice> choices;
+    if (selected_index) *selected_index = 0;
+    if (!game || !game->scene_size) return choices;
+    for (int i = 0; i < kRenderQualityCount; ++i) {
+        int w = 0, h = 0;
+        std::string label = tr("主机原版 (动态 720p)", "Console (dynamic 720p)");
+        if (kRenderQuality[i].share > 0.0 &&
+            game->scene_size(out_w, out_h, kRenderQuality[i].share, render_above_1080p, &w, &h))
+            label = std::to_string(w) + "x" + std::to_string(h);
+        const auto same = std::find_if(choices.begin(), choices.end(), [&](const SceneSizeChoice& c) { return c.label == label; });
+        if (same != choices.end()) {
+            if (i == selected_preset && selected_index) *selected_index = static_cast<int>(same - choices.begin());
+            continue;
+        }
+        if (i == selected_preset && selected_index) *selected_index = static_cast<int>(choices.size());
+        choices.push_back({i, label});
+    }
+    return choices;
+}
+
+ShaderFixUiInfo shader_fix_ui_info(bool shadow) {
+    ShaderFixUiInfo info;
+    info.visible = nxrt::nvn::be::xb3_shader_fix_title_supported();
+    info.saved = nxrt::nvn::be::xb3_shader_fix_saved_enabled(shadow);
+    info.env_locked = nxrt::nvn::be::xb3_shader_fix_saved_from_env(shadow);
+    const nxrt::nvn::be::Xb3ShaderFixSession s = nxrt::nvn::be::xb3_shader_fix_session();
+    info.session_active = s.active;
+    info.session = s.active ? (shadow ? s.shadow_enabled : s.ao_enabled) : info.saved;
+    info.restart_pending = s.active && info.saved != info.session;
+    const bool applied = s.active && (shadow ? s.shadow_applied : s.ao_applied);
+    const bool declined = s.active && (shadow ? s.shadow_declined : s.ao_declined);
+    switch (nxrt::nvn::be::xb3_shader_fix_outcome(info.session, applied, declined)) {
+        case nxrt::nvn::be::Xb3ShaderFixOutcome::Off: info.outcome = ShaderFixOutcome::Off; break;
+        case nxrt::nvn::be::Xb3ShaderFixOutcome::Waiting: info.outcome = ShaderFixOutcome::Waiting; break;
+        case nxrt::nvn::be::Xb3ShaderFixOutcome::Patched: info.outcome = ShaderFixOutcome::Patched; break;
+        case nxrt::nvn::be::Xb3ShaderFixOutcome::Declined: info.outcome = ShaderFixOutcome::Declined; break;
+        case nxrt::nvn::be::Xb3ShaderFixOutcome::PatchedAndDeclined:
+            info.outcome = ShaderFixOutcome::PatchedAndDeclined;
+            break;
+    }
+    return info;
+}
+
+std::string shader_fix_status_text(const ShaderFixUiInfo& info, bool shadow, bool zh) {
+    const char* env = shadow ? "NXRT_NVN_XB3_SHADOW_EDGE_FIX" : "NXRT_NVN_XB3_AO_GRID_FIX";
+    std::string out;
+    const auto line = [&](const std::string& text) {
+        if (!out.empty()) out += "\n";
+        out += text;
+    };
+    switch (info.outcome) {
+        case ShaderFixOutcome::Off:
+            line(zh ? "关闭" : "Off");
+            break;
+        case ShaderFixOutcome::Waiting:
+            line(zh ? "正在等待匹配的着色器" : "Waiting for a matching shader");
+            break;
+        case ShaderFixOutcome::Patched:
+            line(zh ? "已应用于匹配的着色器" : "Applied to matching shaders");
+            break;
+        case ShaderFixOutcome::Declined:
+            line(zh ? "没有匹配的着色器可修补" : "No matching shader could be patched");
+            break;
+        case ShaderFixOutcome::PatchedAndDeclined:
+            line(zh ? "已应用于部分着色器；其他被跳过" : "Applied to some shaders; others were skipped");
+            break;
+    }
+    if (info.env_locked) {
+        if (zh)
+            line(std::string("由环境变量 ") + env + " 设为" + (info.saved ? "开启" : "关闭") + "，开关已锁定。");
+        else
+            line(std::string("Set by ") + env + ": " + (info.saved ? "On" : "Off") + ". Switch locked.");
+    }
+    if (info.session_active && info.restart_pending) {
+        if (zh)
+            line(std::string("已保存：") + (info.saved ? "开启" : "关闭") + "。重启游戏后生效。");
+        else
+            line(std::string("Saved: ") + (info.saved ? "On" : "Off") + ". Restart the game to apply.");
+    }
+    return out;
+}
+
+const char* shader_fix_tooltip(bool shadow, bool zh) {
+    if (shadow)
+        return zh ? "减少阴影边缘的杂散像素。不会改变阴影距离。"
+                  : "Reduces stray pixels along shadow edges. It does not change shadow distance.";
+    return zh ? "消除缩放后平坦表面可能出现的网格图案。留意角落以及物体与地面接触的位置。"
+              : "Removes a grid pattern that can appear on flat surfaces after scaling. Look near corners and where objects meet the ground.";
+}
+
+std::string shader_fix_description(const ShaderFixUiInfo& info, bool shadow, bool zh) {
+    return shader_fix_status_text(info, shadow, zh) + "\n\n" + shader_fix_tooltip(shadow, zh);
+}
 
 int settings_page_tab() { return g_settings_page.active_tab; }
 

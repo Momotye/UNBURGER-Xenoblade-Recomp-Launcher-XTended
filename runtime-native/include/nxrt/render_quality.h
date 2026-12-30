@@ -48,6 +48,27 @@ inline bool clamp_xc3_scene(int& w, int& h) {
     return true;
 }
 
+// What the host multiplies a fixed scene's targets by when the title built it at another size than the mode asks for: smaller
+// (XC3 stops at 1920x1080) or larger (a live switch to a lower mode). 1.0 (nothing to change) for a disabled opt-in, invalid
+// input, or a scene already at the requested size; bounded to [0.25, 4.0] so an extreme output cannot overflow or collapse a
+// target. The option is published only for a verified fixed scene.
+inline float fixed_scene_host_scale_for(bool enabled, int out_h, double share, int fixed_h) {
+    if (!enabled || out_h <= 0 || !std::isfinite(share) || share <= 0.0 || fixed_h <= 0) return 1.0f;
+    const double s = static_cast<double>(out_h) * share / static_cast<double>(fixed_h);
+    if (!std::isfinite(s) || std::fabs(s - 1.0) <= 0.01) return 1.0f;
+    return static_cast<float>(std::clamp(s, 0.25, 4.0));
+}
+
+inline float fixed_scene_host_scale(int out_h, double share, int fixed_h) {
+    return fixed_scene_host_scale_for(true, out_h, share, fixed_h);
+}
+
+// The extent a fixed scene is drawn at when its targets are multiplied by `host`.
+inline void fixed_scene_render_extent(int fixed_w, int fixed_h, float host, int* w, int* h) {
+    if (w) *w = static_cast<int>(std::lround(static_cast<double>(fixed_w) * static_cast<double>(host)));
+    if (h) *h = static_cast<int>(std::lround(static_cast<double>(fixed_h) * static_cast<double>(host)));
+}
+
 // The scales a mode implies at output height out_h. False for the console mode (no scaling, no lock).
 inline bool render_quality_scales(const RenderQualityMode& m, int out_h, double* scene, double* out) {
     if (m.share <= 0.0 || out_h <= 0) return false;

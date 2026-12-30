@@ -24,10 +24,27 @@
 #include "extras/hdr_math.h"
 #include "extras/win_display.h"
 #include "vk_gauges.h"
+#if defined(NXRT_GFX_TEST_HOOKS) && NXRT_GFX_TEST_HOOKS
+#include "gfx/vk_renderer_test.h"
+#endif
 
 namespace nxrt::gfx {
 namespace {
 constexpr const char* kTag = "gfx";
+
+#if defined(NXRT_GFX_TEST_HOOKS) && NXRT_GFX_TEST_HOOKS
+std::atomic<const Renderer*> g_test_fail_present_renderer{nullptr};
+#endif
+
+// Where a presented frame waits to hand its work to the driver: the queue mutex wait, the fence
+// reset and submit under it, and the present call. The hitch log reports each one's growth in a
+// slow frame.
+std::atomic<uint64_t> g_queue_lock_ns{0}, g_queue_submit_ns{0}, g_queue_present_ns{0};
+const bool g_queue_hitch = (
+    nxrt::hitch_add_counter("queue_lock_ms", []() -> uint64_t { return g_queue_lock_ns.load(std::memory_order_relaxed) / 1000000ull; }),
+    nxrt::hitch_add_counter("queue_submit_ms", []() -> uint64_t { return g_queue_submit_ns.load(std::memory_order_relaxed) / 1000000ull; }),
+    nxrt::hitch_add_counter("queue_present_ms", []() -> uint64_t { return g_queue_present_ns.load(std::memory_order_relaxed) / 1000000ull; }),
+    true);
 
 struct ImageState {   // a barrier helper description
     VkImageLayout layout;
@@ -416,6 +433,7 @@ struct Renderer::Impl {
     }
 
     bool recreate(uint32_t want_w, uint32_t want_h) {
+        dirty = true;   // an interrupted recreation leaves the swapchain dirty so the next frame retries it
         dev->wait_idle();
         built_kind = live_kind();
         const extras::OutputKind wanted = built_kind;
@@ -1005,15 +1023,23 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             }
         }
         if (!skip_submit) {
+            const auto lock_t0 = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> lk(s.dev->queue_mutex());
+            const auto submit_t0 = std::chrono::steady_clock::now();
+            g_queue_lock_ns.fetch_add(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(submit_t0 - lock_t0).count()), std::memory_order_relaxed);
             // Reset the fence only now: everything the frame needs is prepared and the submit
-            // is the very next operation.
+            // is the very next operation. The submit time covers the fence reset and the submit
+            // call under the queue lock.
             const VkResult reset_fence = vkResetFences(s.vk(), 1, &slot.fence);
             if (reset_fence != VK_SUCCESS) {
                 submit_r = reset_fence;
             } else {
                 submit_r = vkQueueSubmit2(s.dev->queue(), 1, &si, slot.fence);
             }
+            g_queue_submit_ns.fetch_add(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - submit_t0).count()),
+                std::memory_order_relaxed);
         }
         if (submit_r != VK_SUCCESS) {
             s.dev->note_device_lost(submit_r, "Renderer::end_frame(vkQueueSubmit2)");
@@ -1039,7 +1065,11 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
                 pid.pPresentIds = &present_id;
                 pi.pNext = &pid;
             }
+            const auto present_t0 = std::chrono::steady_clock::now();
             const VkResult pr = vkQueuePresentKHR(s.dev->queue(), &pi);
+            g_queue_present_ns.fetch_add(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - present_t0).count()),
+                std::memory_order_relaxed);
             s.st.presents++;
             if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
                 s.dirty = true;
@@ -1161,15 +1191,37 @@ void Renderer::set_scene_camera(const float vp[16]) {
 
 bool Renderer::set_present_mode(PresentMode m) {
     Impl& s = *impl_;
+    // Same request is a no-op unless a previous recreation was interrupted; the active mode may be a surface fallback.
+    if (s.requested == m && !s.dirty) return true;
     s.requested = m;
+    if (s.headless) {                    // offscreen targets do not depend on the present mode
+        s.active = m;
+        return true;
+    }
     int pw = static_cast<int>(s.headless_w), ph = static_cast<int>(s.headless_h);
-    if (!s.headless) platform::pixel_size(&pw, &ph);
-    if (!s.headless && (pw == 0 || ph == 0)) {   // minimised: applied when the window is back
+    platform::pixel_size(&pw, &ph);
+    if (pw == 0 || ph == 0) {   // minimised: applied when the window is back
         s.dirty = true;
         return true;
     }
-    return s.recreate(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph));
+#if defined(NXRT_GFX_TEST_HOOKS) && NXRT_GFX_TEST_HOOKS
+    if (g_test_fail_present_renderer.exchange(nullptr, std::memory_order_acq_rel) == this) {
+        s.dirty = true;
+        return false;
+    }
+#endif
+    if (!s.recreate(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph))) {
+        s.dirty = true;
+        return false;
+    }
+    return true;
 }
+
+#if defined(NXRT_GFX_TEST_HOOKS) && NXRT_GFX_TEST_HOOKS
+void test_fail_next_present_mode_recreate(Renderer& renderer) {
+    g_test_fail_present_renderer.store(&renderer, std::memory_order_release);
+}
+#endif
 
 PresentMode Renderer::requested_present_mode() const { return impl_->requested; }
 PresentMode Renderer::present_mode() const { return impl_->active; }

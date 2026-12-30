@@ -29,9 +29,9 @@ use launcher_core::setup::native_link::{
     AdapterCommand, CommandOutput, CommandRunner, NativeLinuxSetup,
 };
 use launcher_core::setup::native_windows::{
-    lift_complete, link_current, shaders_complete, title_game_dir, title_prefix, LinkHashInput,
-    LinkObjectIdentity, NativeWindowsSetup, ObjectMarker, WindowsSetupPaths, COMPILE_TARGET,
-    WINDOWS_APP_REL, WINDOWS_CPU_VARIANT, WINDOWS_LINK_RECORD_REL,
+    lift_complete, link_current, shaders_complete, title_game_dir, title_prefix,
+    windows_cpu_variant, LinkHashInput, LinkObjectIdentity, NativeWindowsSetup, ObjectMarker,
+    WindowsSetupPaths, COMPILE_TARGET, WINDOWS_APP_REL, WINDOWS_LINK_RECORD_REL,
 };
 use launcher_core::setup::{
     run_manifest_update, CancelToken, GameInput, SetupMode, SetupOrchestrator, SetupRequest,
@@ -1520,7 +1520,7 @@ fn downgrade_to_previous_launcher_state(fixture: &Fixture) -> String {
         schema: "native-windows-link-v2".into(),
         game: native["game"].as_str().unwrap().to_string(),
         target: COMPILE_TARGET.into(),
-        cpu: WINDOWS_CPU_VARIANT.into(),
+        cpu: windows_cpu_variant().into(),
         compiler: first_marker.compiler.clone(),
         flags: first_marker.flags.clone(),
         defines: first_marker.defines.clone(),

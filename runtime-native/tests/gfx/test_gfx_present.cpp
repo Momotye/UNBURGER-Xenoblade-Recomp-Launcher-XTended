@@ -4,6 +4,7 @@
 #include <SDL3/SDL.h>
 
 #include "gfx_test_util.h"
+#include "vk_renderer_test.h"
 NXTEST_GROUP(gfx_present)
 
 using namespace gfxtest;
@@ -102,6 +103,101 @@ NXTEST(headless_resize_and_present_mode_calls) {
     REQUIRE(r.ok);
     CHECK_EQ(r.validation.errors, 0ull);
     CHECK(r.renderer.swapchain_creates > 10);
+    CHECK_EQ(r.memory_end.allocations, 0ull);
+}
+
+NXTEST(same_present_mode_request_does_not_recreate_targets) {
+    // A redundant set_present_mode (the same requested mode as the renderer already has) creates no swapchain or
+    // offscreen target set. Headless mode changes update requested/active without recreating the offscreen targets.
+    SceneRunDesc d = base_desc();
+    d.headless = true;
+    d.frames = 10;
+    d.width = 64;
+    d.height = 48;
+    uint64_t creates_before = 0;
+    bool updated = false;
+    d.per_frame = [&](uint64_t frame, Renderer& r) {
+        if (frame == 2) {
+            creates_before = r.stats().swapchain_creates;
+            r.set_present_mode(r.requested_present_mode());
+        }
+        if (frame == 4) {
+            r.set_present_mode(PresentMode::Immediate);
+            r.set_present_mode(PresentMode::Immediate);
+        }
+        if (frame == 6) {
+            updated = r.present_mode() == PresentMode::Immediate && r.requested_present_mode() == PresentMode::Immediate;
+            r.set_present_mode(r.requested_present_mode());
+        }
+    };
+    const SceneRunResult r = run_scene(d);
+    print_result("same mode", r);
+    REQUIRE(r.ok);
+    CHECK(updated);
+    CHECK_EQ(r.renderer.swapchain_creates, creates_before);
+    CHECK_EQ(r.validation.errors, 0ull);
+    CHECK_EQ(r.memory_end.allocations, 0ull);
+}
+
+NXTEST(failed_present_mode_recreate_is_retriable) {
+    // A failed set_present_mode keeps the requested mode pending: the same request retries immediately, and without
+    // another caller begin_frame retries the dirty swapchain on the next frame.
+    SceneRunDesc d = base_desc();
+    d.headless = false;
+    d.width = 640;
+    d.height = 360;
+    d.frames = 16;
+    uint64_t creates_before = 0, creates_after_same = 0;
+    PresentMode target = PresentMode::Fifo;
+    bool first_failed = false, same_retry_ok = false, frame_retry_ok = false;
+    d.per_frame = [&](uint64_t frame, Renderer& r) {
+        if (frame == 2) {
+            target = r.present_mode_supported(PresentMode::Immediate) ? PresentMode::Immediate
+                   : r.present_mode_supported(PresentMode::Mailbox) ? PresentMode::Mailbox
+                   : r.present_mode_supported(PresentMode::FifoRelaxed) ? PresentMode::FifoRelaxed
+                   : PresentMode::Fifo;
+            if (target == PresentMode::Fifo) {
+                nxtest::skip("surface offers no present mode other than FIFO");
+                return;
+            }
+            creates_before = r.stats().swapchain_creates;
+            CHECK(r.requested_present_mode() == PresentMode::Fifo);
+            test_fail_next_present_mode_recreate(r);
+            const bool first = r.set_present_mode(target);
+            first_failed = !first;
+            CHECK(first_failed);
+            CHECK(r.requested_present_mode() == target);
+            CHECK(r.present_mode() == PresentMode::Fifo);
+            CHECK_EQ(r.stats().swapchain_creates, creates_before);
+            same_retry_ok = r.set_present_mode(target);
+            CHECK(same_retry_ok);
+            CHECK(r.present_mode() == target);
+            creates_after_same = r.stats().swapchain_creates;
+            CHECK(creates_after_same > creates_before);
+        }
+        if (frame == 4 && target != PresentMode::Fifo) {
+            test_fail_next_present_mode_recreate(r);
+            const bool failed = r.set_present_mode(PresentMode::Fifo);
+            CHECK(!failed);
+            CHECK(r.requested_present_mode() == PresentMode::Fifo);
+            CHECK(r.present_mode() == target);
+            CHECK_EQ(r.stats().swapchain_creates, creates_after_same);
+        }
+        if (frame == 5 && target != PresentMode::Fifo) {
+            frame_retry_ok = r.requested_present_mode() == PresentMode::Fifo &&
+                             r.present_mode() == PresentMode::Fifo &&
+                             r.stats().swapchain_creates > creates_after_same;
+        }
+    };
+    const SceneRunResult r = run_scene(d);
+    print_result("present retry", r);
+    REQUIRE(r.ok);
+    if (target != PresentMode::Fifo) {
+        CHECK(first_failed);
+        CHECK(same_retry_ok);
+        CHECK(frame_retry_ok);
+    }
+    CHECK_EQ(r.validation.errors, 0ull);
     CHECK_EQ(r.memory_end.allocations, 0ull);
 }
 

@@ -2,6 +2,7 @@
 // Temporal upscaling: the camera from the G-buffer uniform block, the input pass (motion vectors, depth and colour copies) and the
 // backend call (temporal.h).
 #include "extras/temporal.h"
+#include "nvn/nvn_cmdq.h"
 
 #include <algorithm>
 #include <atomic>
@@ -756,6 +757,10 @@ VkImageView temporal_evaluate_as(UpscaleMode mode, void* gfx_device, VkCommandBu
         NXLOG_I(kTag, "%s: render %ux%u -> %ux%u, depth %s, near %.3f far %.1f, vertical fov %.1f deg, motion vectors from depth + camera (camera motion only)",
                 be->name(), render.width, render.height, out.width, out.height, inverted ? "reversed" : "forward", static_cast<double>(f.near_z),
                 static_cast<double>(f.far_z), static_cast<double>(f.fov_y) * 57.29578);
+    if (!nvn::be::gpu::cmdq::sync()) {   // the SDK records on its own
+        NXLOG_E(kTag, "temporal: the recording queue failed before the SDK evaluation");
+        return VK_NULL_HANDLE;
+    }
     if (!be->evaluate(cb, f)) {
         if (!s.logged_backend_fail) {
             s.logged_backend_fail = true;

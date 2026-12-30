@@ -67,9 +67,9 @@ use crate::services::UnburgerSetupHook;
 use crate::message::Message;
 use crate::model::{
     backend_view, diagnostics_view_with_sources, existing_install_view, native_link_view,
-    nup_import_plan, setup_checklist, BackendView, CompatibilityFacts, ConfigView,
-    DiagnosticsSources, DiagnosticsView, ExistingInstallView, GameKind, GameLibraryEntry,
-    ImportAvailability, InstallState, InstallationReadiness, LauncherReleasePage,
+    nup_import_plan, setup_checklist, xb3_graphics_save_rejection, BackendView, CompatibilityFacts,
+    ConfigView, DiagnosticsSources, DiagnosticsView, ExistingInstallView, GameKind,
+    GameLibraryEntry, ImportAvailability, InstallState, InstallationReadiness, LauncherReleasePage,
     LauncherUpdateSummary, ModsPage, NativeLinkView, NupImportDecision, NupImportPlan,
     OperationError, OverviewView, PlayAvailability, ProtonDownloadAvailability, ProtonManagerView,
     ReadinessCheck, SchedView, SettingsPage, SetupAvailability, SetupDispatch, SetupEvidence,
@@ -3910,6 +3910,18 @@ fn save_settings(app: &mut App) {
         app.status = Some(StatusMessage::info("No setting changed."));
         return;
     }
+    let process_controls = launcher_core::config::model::process_play_controls_override();
+    if let Some(message) = xb3_graphics_save_rejection(
+        app.selected_game,
+        &app.settings,
+        &app.request.launch_env,
+        process_controls.as_deref(),
+        &edits,
+    ) {
+        app.settings.error = Some(message.clone());
+        app.status = Some(StatusMessage::error(message));
+        return;
+    }
     let paths = SettingsPaths::from_install_root(&app.install_root);
     let rebuild_required = edits
         .iter()
@@ -4012,17 +4024,22 @@ fn accept_import(app: &mut App) {
         return;
     }
     app.import_accepted = true;
-    let steps = if app.existing_install.verified_steps.is_empty() {
-        "no step is reusable yet; Start will run the normal pipeline".to_string()
+    let message = if app.existing_install.native_runtime_unchecked {
+        "Existing installation accepted. No file was moved or rewritten by the import.".to_string()
     } else {
+        let steps = if app.existing_install.verified_steps.is_empty() {
+            "no step is reusable yet; Start will run the normal pipeline".to_string()
+        } else {
+            format!(
+                "verified steps will be reused: {}",
+                app.existing_install.verified_steps.join(", ")
+            )
+        };
         format!(
-            "verified steps will be reused: {}",
-            app.existing_install.verified_steps.join(", ")
+            "Existing installation accepted; {steps}. No file was moved or rewritten by the import."
         )
     };
-    app.status = Some(StatusMessage::info(format!(
-        "Existing installation accepted; {steps}. No file was moved or rewritten by the import."
-    )));
+    app.status = Some(StatusMessage::info(message));
 }
 
 fn setup_is_running(app: &App) -> bool {
@@ -4428,7 +4445,21 @@ fn poll_play(app: &mut App) {
 
 /// Read-only summary of an existing installation for the import flow. It only reads the
 /// executable and `build/install-manifest.json`; accepting the import is a separate consent step.
-fn import_summary(root: &Path) -> String {
+/// The native target uses the target-aware preview and does not show Windows import conclusions.
+fn import_summary(root: &Path, native_existing: Option<&ExistingInstallView>) -> String {
+    if let Some(view) = native_existing {
+        return if view.available {
+            format!(
+                "Existing installation found at {}. Setup will check whether the installed runtime needs rebuilding.",
+                root.display()
+            )
+        } else {
+            format!(
+                "No existing installation was found in {}. Setup can still build from a dump or package.",
+                root.display()
+            )
+        };
+    }
     let existing = detect_existing_install(root);
     let plan = plan_import(&existing, false);
     if existing.payload_root.is_none() && existing.executable.is_none() {
@@ -5261,7 +5292,6 @@ fn build_validated_app(
     import: bool,
     probe_now: bool,
 ) -> PreparedApp {
-    let summary = import.then(|| import_summary(&root));
     let mut services = GuiServices::for_game_root_with_config(
         root.clone(),
         context.selected_game,
@@ -5282,6 +5312,11 @@ fn build_validated_app(
         rebuilt.nup_sources.entry(id).or_insert(path);
     }
     rebuilt.apply_stored_game_backend();
+    let native_target = rebuilt.host_is_linux && rebuilt.selected_backend == BackendId::NativeLinux;
+    let summary = import.then(|| {
+        let native_existing = native_target.then_some(&rebuilt.existing_install);
+        import_summary(&root, native_existing)
+    });
     rebuilt.install_state = InstallState::Ready(root.clone());
     rebuilt.install_root_explicit = true;
     rebuilt.onboarding_notice = Some(InstallState::Ready(root.clone()).description());

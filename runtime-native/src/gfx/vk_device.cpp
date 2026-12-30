@@ -31,11 +31,15 @@
 #include "nxrt/gfx.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
+#include "nxrt/memory.h"
 #include "nxrt/platform.h"
 #include "vk_gauges.h"
+#include "gpu_trace.h"
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
+#include "nvn/nvn_cmdq.h"
+#include "nvn/nvn_pool_policy.h"
 #include "nvn/nvn_transaction.h"
 
 #include <vk_mem_alloc.h>
@@ -104,6 +108,99 @@ uint64_t device_thread_cpu_ns() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 #endif
 }
+
+#ifndef _WIN32
+// Result of probing one host pointer. Refused means the driver rejected the handle itself; Inconclusive covers
+// device errors, allocation failures and alignment the probe cannot satisfy, none of which justify switching heaps.
+enum class HostImportProbe { Accepted, Refused, Inconclusive };
+
+HostImportProbe host_pointer_importable(VkDevice device, VkPhysicalDevice physical, void* ptr, size_t size, uint64_t min_alignment) {
+    if (!vkGetMemoryHostPointerPropertiesEXT) return HostImportProbe::Inconclusive;
+    // Same host-visible coherent memory type selection as the NVN pool import.
+    if (!nxrt::nvn::be::gpu::host_import_pointer_aligned(reinterpret_cast<uintptr_t>(ptr), size, min_alignment)) return HostImportProbe::Inconclusive;
+    VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    VkResult r = vkGetMemoryHostPointerPropertiesEXT(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &hp);
+    if (r == VK_ERROR_INVALID_EXTERNAL_HANDLE) return HostImportProbe::Refused;
+    if (r != VK_SUCCESS) return HostImportProbe::Inconclusive;
+    if (!hp.memoryTypeBits) return HostImportProbe::Refused;
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(physical, &mp);
+    uint32_t flags[32] = {};
+    for (uint32_t t = 0; t < mp.memoryTypeCount && t < 32; ++t) flags[t] = mp.memoryTypes[t].propertyFlags;
+    uint32_t ty = 0;
+    bool visible_noncoherent = false;
+    if (!nxrt::nvn::be::gpu::select_coherent_host_import_type(hp.memoryTypeBits, flags, std::min<uint32_t>(mp.memoryTypeCount, 32),
+                                                              &ty, &visible_noncoherent))
+        return HostImportProbe::Refused;
+    VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    imp.pHostPointer = ptr;
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
+    mai.allocationSize = size;
+    mai.memoryTypeIndex = ty;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    r = vkAllocateMemory(device, &mai, nullptr, &mem);
+    if (r == VK_SUCCESS) {
+        vkFreeMemory(device, mem, nullptr);
+        return HostImportProbe::Accepted;
+    }
+    if (r == VK_ERROR_INVALID_EXTERNAL_HANDLE) return HostImportProbe::Refused;
+    return HostImportProbe::Inconclusive;
+}
+
+struct HostImportProbeResult {
+    bool shared_accepted = false;
+    bool shared_refused = false;
+    bool private_accepted = false;
+    bool inconclusive = false;
+};
+
+// Probes a tiny SEC_RESERVE shared section committed and viewed the way the heap imports pools, and a private anonymous
+// allocation when the shared view is refused. Any inconclusive step leaves the decision to heap_create's own fallback.
+HostImportProbeResult probe_shared_section_import(VkDevice device, VkPhysicalDevice physical, uint64_t min_alignment) {
+    HostImportProbeResult out;
+    constexpr size_t kProbeBytes = 64 * 1024;
+    HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE, 0,
+                                    static_cast<DWORD>(kProbeBytes), nullptr);
+    if (!sec) {
+        out.inconclusive = true;   // mapping creation itself failed: let heap_create's own fallback handle it
+        return out;
+    }
+    void* primary = MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, kProbeBytes);
+    void* view = nullptr;
+    if (primary) {
+        if (VirtualAlloc(primary, kProbeBytes, MEM_COMMIT, PAGE_READWRITE)) {
+            view = MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, kProbeBytes);
+            if (view) {
+                const HostImportProbe p = host_pointer_importable(device, physical, view, kProbeBytes, min_alignment);
+                if (p == HostImportProbe::Accepted) out.shared_accepted = true;
+                else if (p == HostImportProbe::Refused) out.shared_refused = true;
+                else out.inconclusive = true;
+            } else {
+                out.inconclusive = true;
+            }
+        } else {
+            out.inconclusive = true;
+        }
+    } else {
+        out.inconclusive = true;
+    }
+    if (view) UnmapViewOfFile(view);
+    if (primary) UnmapViewOfFile(primary);
+    CloseHandle(sec);
+    if (!out.shared_refused) return out;
+    void* priv = VirtualAlloc(nullptr, kProbeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!priv) {
+        out.inconclusive = true;
+        return out;
+    }
+    const HostImportProbe p = host_pointer_importable(device, physical, priv, kProbeBytes, min_alignment);
+    if (p == HostImportProbe::Accepted) out.private_accepted = true;
+    else if (p == HostImportProbe::Inconclusive) out.inconclusive = true;
+    VirtualFree(priv, 0, MEM_RELEASE);
+    return out;
+}
+#endif
 
 void note_render_vma_call(bool buffer, uint64_t wall_ns, uint64_t cpu_ns) {
     const uint64_t blocked = wall_ns > cpu_ns ? wall_ns - cpu_ns : 0;
@@ -342,6 +439,16 @@ struct Device::Impl {
     bool fault_queried = false;
     std::mutex cp_mu;
     std::unordered_map<std::string, std::unique_ptr<char[]>> cp_intern;
+    // VK_AMD_buffer_marker, where NVIDIA checkpoints are missing: the GPU writes the number of each checkpoint into
+    // this buffer, word 0 when it reaches it and word 1 when everything before it is done. The tags of the last
+    // kMarkerTags numbers are kept (cp_mu).
+    static constexpr uint32_t kMarkerTags = 4096;
+    VkBuffer marker_buf = VK_NULL_HANDLE;
+    VkDeviceMemory marker_mem = VK_NULL_HANDLE;
+    void* marker_mapped = nullptr;
+    VkMemoryPropertyFlags marker_props = 0;
+    uint32_t marker_seq = 0;
+    std::vector<std::string> marker_tags;
 
     // image-format cache
     struct Key {
@@ -526,6 +633,8 @@ std::unique_ptr<Device> Device::create(const DeviceDesc& desc, std::string* erro
 }
 
 bool Device::init(const DeviceDesc& desc, std::string* error) {
+    // A previous device's probe result must not influence the heap path of this device.
+    nxrt::mem::set_shared_host_import_unavailable(false);
     auto fail = [&](const std::string& m) {
         *error = m;
         return false;
@@ -855,6 +964,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT afbl = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
     const bool x_fbl = add_ext(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, &afbl);
+#ifdef VK_KHR_dynamic_rendering_local_read
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR adrlr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    const bool x_drlr = add_ext(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, &adrlr);
+#endif
     // VK_EXT_device_fault: when the GPU drops the device, the driver can say what it was executing and at which address,
     // instead of only the -4 the submit returned (nvn_gpu.cpp device_fault_text). The feature struct goes into the
     // availability chain with the others, so nothing is enabled that the physical device does not report (issue 10).
@@ -862,6 +975,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     add_ext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME, &adf);
     features_.device_diagnostic_checkpoints = has_dext(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (features_.device_diagnostic_checkpoints) dev_exts.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    const bool x_marker = !features_.device_diagnostic_checkpoints && has_dext(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    if (x_marker) dev_exts.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
     features_.external_memory_host = has_dext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (features_.external_memory_host) dev_exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     features_.memory_budget = has_dext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -941,6 +1056,9 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.fragment_shader_interlock = x_fsi && afsi.fragmentShaderPixelInterlock;
     features_.early_and_late_fragment_tests_amd = x_eal && aeal.shaderEarlyAndLateFragmentTests;
     features_.attachment_feedback_loop_layout = x_fbl && afbl.attachmentFeedbackLoopLayout;
+#ifdef VK_KHR_dynamic_rendering_local_read
+    features_.dynamic_rendering_local_read = x_drlr && adrlr.dynamicRenderingLocalRead == VK_TRUE;
+#endif
     features_.depth_clip_control = x_dcc && adcc.depthClipControl;
     features_.depth_clip_enable = x_dce && adce.depthClipEnable;
     features_.depth_bias_control_force_unorm = x_dbc && adbc.depthBiasControl && adbc.leastRepresentableValueForceUnormRepresentation;
@@ -973,11 +1091,11 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.ubo_robustness = (x_prb && aprb.pipelineRobustness) ? (rba2 ? 2 : 1) : 0;   // robustBufferAccess itself is a required feature
     NXLOG_I(kTag, "texture compression on this GPU: BC %s, ASTC-LDR %s, ETC2 %s", features_.bc ? "yes" : "no",
             features_.astc_ldr ? "yes" : "no", features_.etc2 ? "yes" : "no");
-    NXLOG_I(kTag, "features: geometry %d float64 %d int64 %d dualSrc %d logicOp %d multiViewport %d drawParams %d descIndexing %d interlock %d depthClipControl %d depthBiasForceUnorm %d customBorder %d hostMemImport %d pushDesc %d uboRobustness %d deviceFault %d diagCheckpoints %d",
+    NXLOG_I(kTag, "features: geometry %d float64 %d int64 %d dualSrc %d logicOp %d multiViewport %d drawParams %d descIndexing %d interlock %d depthClipControl %d depthBiasForceUnorm %d customBorder %d hostMemImport %d pushDesc %d uboRobustness %d deviceFault %d diagCheckpoints %d localRead %d",
             features_.geometry_shader, features_.shader_float64, features_.shader_int64, features_.dual_src_blend, features_.logic_op,
             features_.multi_viewport, features_.shader_draw_parameters, features_.descriptor_indexing, features_.fragment_shader_interlock,
             features_.depth_clip_control, features_.depth_bias_control_force_unorm, features_.custom_border_color, features_.external_memory_host, features_.push_descriptor,
-            features_.ubo_robustness, adf.deviceFault ? 1 : 0, features_.device_diagnostic_checkpoints ? 1 : 0);
+            features_.ubo_robustness, adf.deviceFault ? 1 : 0, features_.device_diagnostic_checkpoints ? 1 : 0, features_.dynamic_rendering_local_read ? 1 : 0);
     {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT xh = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceVulkan11Properties p11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, features_.external_memory_host ? &xh : nullptr};
@@ -1047,6 +1165,31 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         vkGetDeviceProcAddr = sl_gdpa;
     }
     volkLoadDevice(device_);
+#ifndef _WIN32
+    if (features_.external_memory_host) {
+        const std::string heap_mode = nxrt::config_get_str("memory", "heap_section", "auto");
+        if (heap_mode == "auto") {
+            const HostImportProbeResult pr = probe_shared_section_import(device_, physical_, limits_.min_imported_host_alignment);
+            const bool use_private = pr.shared_refused && pr.private_accepted && !pr.inconclusive;
+            nxrt::mem::set_shared_host_import_unavailable(use_private);
+            if (use_private)
+                NXLOG_W(kTag, "host memory import: shared section view refused by %s, private memory accepted: [memory] heap_section = auto selects private memory unless an explicit pool capture keeps the shared section (no alias/private views; pool captures off)",
+                        props_.deviceName);
+            else if (pr.inconclusive)
+                NXLOG_I(kTag, "host memory import: probe on %s inconclusive (device error, allocation failure, or host pointer alignment %llu): [memory] heap_section = auto keeps a shared section",
+                        props_.deviceName, static_cast<unsigned long long>(limits_.min_imported_host_alignment));
+            else if (pr.shared_refused)
+                NXLOG_W(kTag, "host memory import: shared section view refused by %s, private memory also not accepted: [memory] heap_section = auto keeps a shared section",
+                        props_.deviceName);
+        } else {
+            nxrt::mem::set_shared_host_import_unavailable(false);
+            NXLOG_I(kTag, "host memory import: [memory] heap_section = %s is explicit on %s: automatic private-heap fallback does not apply",
+                    heap_mode.c_str(), props_.deviceName);
+        }
+    }
+#else
+    nxrt::mem::set_shared_host_import_unavailable(false);
+#endif
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
     if (fg_queues) extras::ffx_fg_install(*this, fg_queues);
 
@@ -1075,6 +1218,74 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     r = vmaCreateAllocator(&aci, &vma_);
     if (r != VK_SUCCESS) return fail("vmaCreateAllocator failed (" + std::to_string(r) + ")");
     register_vma_gauges(vma_, props_.deviceType);
+    if (x_marker && vkCmdWriteBufferMarkerAMD) {
+        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = 16;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkResult mr = vkCreateBuffer(device_, &bci, nullptr, &impl_->marker_buf);
+        VkDeviceSize marker_alloc = 16;
+        int marker_type = -1;
+        VkPhysicalDeviceMemoryProperties mp{};
+        if (mr == VK_SUCCESS) {
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(device_, impl_->marker_buf, &req);
+            marker_alloc = std::max<VkDeviceSize>(16, req.size);
+            vkGetPhysicalDeviceMemoryProperties(physical_, &mp);
+            int fallback = -1;
+            for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+                if ((req.memoryTypeBits & (1u << i)) == 0 || (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) continue;
+                if ((mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) {
+                    marker_type = static_cast<int>(i);
+                    break;
+                }
+                if (fallback < 0) fallback = static_cast<int>(i);
+            }
+            if (marker_type < 0) marker_type = fallback;
+            if (marker_type < 0) mr = VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if (mr == VK_SUCCESS) {
+            VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.allocationSize = marker_alloc;
+            mai.memoryTypeIndex = static_cast<uint32_t>(marker_type);
+            mr = vkAllocateMemory(device_, &mai, nullptr, &impl_->marker_mem);
+        }
+        if (mr == VK_SUCCESS) mr = vkBindBufferMemory(device_, impl_->marker_buf, impl_->marker_mem, 0);
+        if (mr == VK_SUCCESS) mr = vkMapMemory(device_, impl_->marker_mem, 0, VK_WHOLE_SIZE, 0, &impl_->marker_mapped);
+        if (mr == VK_SUCCESS) {
+            impl_->marker_props = mp.memoryTypes[marker_type].propertyFlags;
+            std::memset(impl_->marker_mapped, 0, 16);
+            if ((impl_->marker_props & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+                VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                range.memory = impl_->marker_mem;
+                range.offset = 0;
+                range.size = VK_WHOLE_SIZE;
+                mr = vkFlushMappedMemoryRanges(device_, 1, &range);
+            }
+        }
+        if (mr == VK_SUCCESS) {
+            impl_->marker_tags.resize(Impl::kMarkerTags);
+            features_.device_diagnostic_checkpoints = true;
+            const bool trace = nxrt::config_get_bool("nvn", "gpu_trace", false);
+            NXLOG_I(kTag, "GPU checkpoints: VK_AMD_buffer_marker%s", trace ? " ([nvn] gpu_trace)" : "");
+            if (trace) {
+                gfx::Buffer marker;
+                marker.buffer = impl_->marker_buf;
+                marker.size = 16;
+                marker.mapped = impl_->marker_mapped;
+                marker.memory_properties = impl_->marker_props;
+                gputrace::install(marker, &impl_->marker_tags);
+            }
+        } else {
+            NXLOG_W(kTag, "GPU checkpoints: VK_AMD_buffer_marker buffer unavailable (%d); checkpoints disabled", static_cast<int>(mr));
+            if (impl_->marker_mapped) vkUnmapMemory(device_, impl_->marker_mem);
+            if (impl_->marker_buf) vkDestroyBuffer(device_, impl_->marker_buf, nullptr);
+            if (impl_->marker_mem) vkFreeMemory(device_, impl_->marker_mem, nullptr);
+            impl_->marker_mapped = nullptr;
+            impl_->marker_buf = VK_NULL_HANDLE;
+            impl_->marker_mem = VK_NULL_HANDLE;
+        }
+    }
     if (config_get_bool("gfx", "vma_tex_pool", true)) {
         uint32_t tex_type = 0;
         stream_tex_pool_ = create_stream_tex_pool(vma_, &tex_type);
@@ -1104,6 +1315,9 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 }
 
 Device::~Device() {
+    nxrt::mem::set_shared_host_import_unavailable(false);
+    nxrt::nvn::be::gpu::cmdq::stop();   // the record thread must not outlive the device it records for
+    gputrace::uninstall();
     if (device_ && wait_idle_result() != VK_SUCCESS && !device_lost()) {
         NXLOG_E(kTag, "device idle wait failed during teardown; retaining Vulkan resources");
         return;
@@ -1117,6 +1331,14 @@ Device::~Device() {
     if (vma_ && stream_tex_pool_) {
         vmaDestroyPool(vma_, stream_tex_pool_);   // the blocks go with it; every image has been destroyed by now
         stream_tex_pool_ = nullptr;
+    }
+    if (impl_ && device_) {
+        if (impl_->marker_mapped && impl_->marker_mem) vkUnmapMemory(device_, impl_->marker_mem);
+        if (impl_->marker_buf) vkDestroyBuffer(device_, impl_->marker_buf, nullptr);
+        if (impl_->marker_mem) vkFreeMemory(device_, impl_->marker_mem, nullptr);
+        impl_->marker_mapped = nullptr;
+        impl_->marker_buf = VK_NULL_HANDLE;
+        impl_->marker_mem = VK_NULL_HANDLE;
     }
     if (vma_) vmaDestroyAllocator(vma_);
     extras::streamline_shutdown();
@@ -1215,6 +1437,7 @@ struct ImageTrace {
     VkExtent3D extent = {0, 0, 0};
     bool alive = true;
 };
+std::mutex g_image_trace_mu;
 std::map<uint64_t, ImageTrace> g_image_trace;
 }  // namespace
 
@@ -1227,6 +1450,7 @@ bool image_trace_enabled() {
 void image_trace_note(VkImage image, const char* name, VkFormat format, VkExtent3D extent, bool alive) {
     const uint64_t h = reinterpret_cast<uint64_t>(image);
     if (!h) return;
+    std::lock_guard<std::mutex> lk(g_image_trace_mu);
     ImageTrace& e = g_image_trace[h];
     if (name) e.name = name;
     if (format != VK_FORMAT_UNDEFINED) e.format = format;
@@ -1235,9 +1459,10 @@ void image_trace_note(VkImage image, const char* name, VkFormat format, VkExtent
 }
 
 const char* image_trace_describe(uint64_t handle) {
+    static thread_local char buf[192];
+    std::lock_guard<std::mutex> lk(g_image_trace_mu);
     auto it = g_image_trace.find(handle);
     if (it == g_image_trace.end()) return nullptr;
-    static thread_local char buf[192];
     const ImageTrace& e = it->second;
     snprintf(buf, sizeof buf, "app image '%s' %ux%u fmt %d%s", e.name.c_str(), e.extent.width, e.extent.height, static_cast<int>(e.format),
              e.alive ? "" : " DESTROYED");
@@ -1539,6 +1764,10 @@ void Device::wait_idle() {
 
 VkResult Device::wait_idle_result() {
     if (!device_) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!nxrt::nvn::be::gpu::cmdq::sync()) {   // finish queued recording before callers destroy or inspect resources
+        NXLOG_E(kTag, "wait_idle: the recording thread failed; queued work is incomplete");
+        return VK_ERROR_UNKNOWN;
+    }
     if (device_lost()) return VK_ERROR_DEVICE_LOST;
     VkResult r = VK_SUCCESS;
     {
@@ -1649,7 +1878,17 @@ std::string Device::query_device_fault() const {
 }
 
 void Device::cmd_checkpoint(VkCommandBuffer cb, const char* tag) const {
-    if (!impl_ || !features_.device_diagnostic_checkpoints || !vkCmdSetCheckpointNV || !cb || !tag || !*tag || device_lost()) return;
+    if (!impl_ || !features_.device_diagnostic_checkpoints || !cb || !tag || !*tag || device_lost()) return;
+    if (impl_->marker_buf) {
+        if (!vkCmdWriteBufferMarkerAMD) return;
+        std::lock_guard<std::mutex> lk(impl_->cp_mu);
+        const uint32_t n = gputrace::on() ? gputrace::next_checkpoint() : ++impl_->marker_seq;
+        if (!impl_->marker_tags.empty()) impl_->marker_tags[(n & ~gputrace::kCheckpointBit) % impl_->marker_tags.size()] = tag;
+        vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, impl_->marker_buf, 0, n);
+        vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->marker_buf, 4, n);
+        return;
+    }
+    if (!vkCmdSetCheckpointNV) return;
     const char* stable = nullptr;
     {
         std::lock_guard<std::mutex> lk(impl_->cp_mu);
@@ -1670,7 +1909,34 @@ void Device::cmd_checkpoint(VkCommandBuffer cb, const char* tag) const {
 }
 
 std::string Device::query_checkpoints() const {
-    if (!impl_ || !features_.device_diagnostic_checkpoints || !vkGetQueueCheckpointDataNV || !queue_) return {};
+    if (!impl_ || !features_.device_diagnostic_checkpoints) return {};
+    if (impl_->marker_buf) {
+        std::lock_guard<std::mutex> lk(impl_->cp_mu);
+        if (impl_->marker_mapped) {
+            if (!device_lost() && !(impl_->marker_props & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                range.memory = impl_->marker_mem;
+                range.offset = 0;
+                range.size = VK_WHOLE_SIZE;
+                const VkResult ir = vkInvalidateMappedMemoryRanges(device_, 1, &range);
+                if (ir != VK_SUCCESS)
+                    NXLOG_W(kTag, "checkpoint marker buffer invalidate failed (%d); the report may be stale", static_cast<int>(ir));
+            }
+            if (gputrace::on()) return gputrace::report();
+            const volatile uint32_t* w = static_cast<const volatile uint32_t*>(impl_->marker_mapped);
+            const uint32_t reached = w[0], done = w[1], last = impl_->marker_seq;
+            if (!reached && !done && !last) return {};
+            std::string out = "GPU reached #" + std::to_string(reached) + ", had finished everything before #" + std::to_string(done) +
+                              ", recorded up to #" + std::to_string(last) + "; in flight:";
+            constexpr uint32_t kShown = 48;
+            if (!impl_->marker_tags.empty())
+                for (uint32_t n = std::max(done, 1u); n <= reached && n - done < kShown && last - n < impl_->marker_tags.size(); ++n)
+                    out += " [" + std::to_string(n) + "] " + impl_->marker_tags[n % impl_->marker_tags.size()] + ";";
+            return out;
+        }
+        return {};
+    }
+    if (!vkGetQueueCheckpointDataNV || !queue_) return {};
     std::unique_lock<std::mutex> ql(queue_mutex_, std::try_to_lock);
     if (!ql.owns_lock()) return {};
     uint32_t n = 0;

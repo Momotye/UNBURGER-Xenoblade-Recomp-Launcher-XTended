@@ -57,6 +57,7 @@
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
+#include "nvn/nvn_xb3_shaders.h"
 #include "nxrt/overlay.h"
 #include "nxrt/screenshot.h"
 #include "nxrt/platform.h"
@@ -68,6 +69,7 @@
 #include "play_engine.h"
 #include "play_game.h"
 #include "play_mouse.h"
+#include "play_present.h"
 #include "play_selftest.h"
 #include "play_types.h"
 #include "play_vpad.h"
@@ -245,6 +247,10 @@ struct G {
     bool dirty = false;                  // settings changed in the game (Alt+Enter): written at stop
     std::string path;
     bool loaded = false, started = false, load_ok = true;
+    // [gfx] present_mode from the loaded configuration, kept for live F1 VSync resolution after load() aligns
+    // the in-process renderer key for the current start.
+    std::string config_present_mode;
+    bool config_present_mode_saved = false;
 
     FrameLimiter limiter;
     std::unique_ptr<Engine> engine;
@@ -387,18 +393,31 @@ void pace_boundary(G& st, extras::LowLatency* ll) {
     }
 }
 
-// [gfx] present_mode (nxrt.ini) is the mode the settings page writes and the only one a player can reach; [display] vsync
-// (controls.ini) is what this function knew before that key existed. The explicit key wins. Without it the renderer used
-// the key once, when it was created, and play::start() overwrote it a tenth of a second later: picking "FIFO" in the
-// launcher still presented in Immediate (two swapchains 115 ms apart).
-// No key at all: vsync off is immediate (tearing, lowest latency; mailbox where immediate is missing). vsync on is FIFO,
-// except with [display] fps_limit = 0 (uncapped): mailbox, so the game renders as fast as it can and the display still shows whole frames.
-gfx::PresentMode present_mode_for(const DisplaySettings& d) {
-    const std::string cfg = config_get_str("gfx", "present_mode", "");
+// [gfx] present_mode is written by the launcher (default fifo). A controls.ini whose Display page never changed
+// VSync keeps that key's precedence; after an explicit F1 VSync change, the saved F1 choice decides
+// (play_present.h), unless the environment sets NXRT_GFX_PRESENT_MODE. The renderer falls back to a mode the
+// surface supports.
+PresentModeConfig present_mode_config() {
+    PresentModeConfig out;
+    const bool from_env = std::strcmp(config_source("gfx", "present_mode"), "env") == 0;
+    std::string cfg = config_get_str("gfx", "present_mode", "");
+    if (G& st = g(); !from_env && st.config_present_mode_saved) cfg = st.config_present_mode;
     gfx::PresentMode pm = gfx::PresentMode::Fifo;
-    if (!cfg.empty() && gfx::parse_present_mode(cfg.c_str(), &pm)) return pm;
-    if (!d.vsync) return gfx::PresentMode::Immediate;
-    return d.fps_cap == 0 ? gfx::PresentMode::Mailbox : gfx::PresentMode::Fifo;
+    if (!cfg.empty() && gfx::parse_present_mode(cfg.c_str(), &pm)) {
+        out.configured = true;
+        out.mode = pm;
+        out.env_override = from_env;
+    }
+    return out;
+}
+
+gfx::PresentMode present_mode_for(const DisplaySettings& d) {
+    DisplaySettings effective = d;
+    const GamePlay* gp = game_play();
+    // For a title that steps its logic at the frame limit, fps_limit = 0 is its legacy value for the
+    // same 60 fps as auto, not the unlimited/mailbox mode of the shared display policy.
+    if (gp && gp->steps_at_frame_limit && effective.fps_cap == 0) effective.fps_cap = 60;
+    return resolve_present_mode(effective, present_mode_config());
 }
 
 const char* window_mode_name(platform::FullscreenMode m) {
@@ -517,22 +536,19 @@ void resolve_preview_output_size(const std::string& out_res, const std::string& 
     if (out_h) *out_h = oh;
 }
 
-namespace {
-
 Game3dSettings hydrate_game3d_from_config() {
     Game3dSettings r;
     const std::string q = config_get_str("upscale", "render_quality", "");
     r.res_preset = 0;   // native (100%) default when [upscale] render_quality is unset
     for (int i = 0; i < kRenderQualityCount; ++i)
         if (q == kRenderQuality[i].key) r.res_preset = i;
-    // The contract: a title that owns its scene and only knows the shared quality presets
-    // (GamePlay::fixed_render_resolution) must fall back to native when the ini names a share-less preset
-    // (console). The scene hooks size the scene themselves; a share of 0 would otherwise leave the shared
-    // renderer's lock in an undefined state. Inert for a title with no play table (XB2: gp null) or with
-    // fixed_render_resolution false.
+    // A title that owns its scene and only knows the shared fixed presets falls back to native when the ini names a
+    // share-less preset (console): a share of 0 would leave the shared renderer's lock undefined there. A title that
+    // also supports console mode (GamePlay::fixed_render_resolution_console) keeps the saved choice and runs its own
+    // dynamic resolution. Inert for a title with no play table (XB2: gp null) or fixed_render_resolution false.
     const GamePlay* gp = game_play();
     if (gp && gp->fixed_render_resolution) {
-        if (kRenderQuality[r.res_preset].share <= 0.0) r.res_preset = 0;
+        if (!gp->fixed_render_resolution_console && kRenderQuality[r.res_preset].share <= 0.0) r.res_preset = 0;
     } else if (q.empty() && config_get_bool("upscale", "lock_render_size", false)) {   // set by hand: the nearest quality to the ini's scales
         const double scene = config_get_double("gfx", "render_scale", 1.0);
         const double out = config_get_double("gfx", "output_scale", scene);
@@ -546,6 +562,7 @@ Game3dSettings hydrate_game3d_from_config() {
 
     std::string up = config_get_str("dlss", "upscaler", "taau");
     for (char& c : up) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (up == "off" || up == "none" || up == "spatial") up = "bilinear";
     if (up == "auto") up = extras::temporal_dlss_started() ? "dlss" : "fsr3";
     if (up != "dlss" && up != "fsr3" && up != "taau" && up != "bilinear") up = up == "fsr" ? "fsr3" : "taau";
     r.upscaler = up;
@@ -574,6 +591,8 @@ Game3dSettings hydrate_game3d_from_config() {
     r.capture = cap == "auto" ? "auto" : (cap == "1" || cap == "on" || cap == "true" || cap == "yes") ? "on" : "off";
     return r;
 }
+
+namespace {
 
 void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3d) {
     const bool up_changed = (g3d.upscaler != old_g.upscaler || g3d.fsr_version != old_g.fsr_version ||
@@ -632,6 +651,9 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
         } else if (rq_live_ok) {
             // Apply render quality live at the currently active output height even if the newly saved out_res is non-16:9 (restart).
             applied_rq_live = nvn::set_render_quality_live(0, rq.key);
+        } else if (rq_changed && rq.share <= 0.0) {
+            // Console is saved for the next start; drop an unapplied live preset request.
+            nvn::cancel_render_quality_live();
         }
     }
     if (out_changed) {   // the output resolution: what the game is told its TV is (and initial window size)
@@ -707,6 +729,21 @@ void apply_unfocused_mute() {
 
 void apply_frame_cap(const Settings& s) {
     G& st = g();
+    const GamePlay* gp = game_play();
+    if (gp && gp->steps_at_frame_limit) {
+        const bool ready = gp->high_rate_ready && gp->high_rate_ready();
+        const int requested = s.display.fps_cap;
+        if (requested != -1 && requested != 0 && (requested < 30 || requested > 240))
+            NXLOG_W(kTag, "frame limit: XC3 supports 30..240 fps; %d is invalid, using 60", requested);
+        else if (requested != -1 && requested != 0 && requested != 60 && !ready)
+            NXLOG_W(kTag, "frame limit: XC3 high-rate hooks are not active; %d fps falls back to 60", requested);
+        const double hz = resolve_steps_at_frame_limit_hz(requested, ready);
+        set_present_interval_hz(hz);
+        services::viapi::set_display_vsync_hz(hz);
+        st.limiter.set_target_fps(hz);
+        extras::lowlat_note_cap(hz);
+        return;
+    }
     double cap = s.display.fps_cap;
     if (cap < 0) {
         // fps_limit = auto: the display's refresh rate (no limit while it is unknown, e.g. headless runs)
@@ -797,7 +834,12 @@ void pre_frame(void*) {
         }
     }
     const int want = st.want_present.exchange(-1);
-    if (st.renderer && want >= 0) st.renderer->set_present_mode(static_cast<gfx::PresentMode>(want));
+    if (st.renderer && want >= 0) {
+        const gfx::PresentMode mode = static_cast<gfx::PresentMode>(want);
+        if (st.renderer->headless()) st.renderer->set_present_mode(mode);   // records requested/active without recreating targets
+        else if (st.renderer->requested_present_mode() != mode || st.renderer->present_mode() != mode)
+            st.renderer->set_present_mode(mode);   // also retries a request whose earlier recreation failed
+    }
     if (st.overlay) st.overlay->apply_present_pending();
     // A game with no frame-update hook has no other frame clock. One tick per presented frame lets
     // the shared mouse camera normalise to the real period, exactly like an external boundary does.
@@ -1256,6 +1298,8 @@ void apply_pending_settings(uint64_t now) {
     if (!st.have_pending) return;
     Settings s = st.pending;
     st.have_pending = false;
+    if (s.display.vsync != st.settings.display.vsync) s.display.vsync_explicit = true;
+    else s.display.vsync_explicit = s.display.vsync_explicit || st.settings.display.vsync_explicit;
     const std::string old_mode = st.settings.display.window_mode;
     const int old_monitor = st.settings.display.monitor;
     const int old_w = st.settings.display.width, old_h = st.settings.display.height;
@@ -1789,6 +1833,11 @@ extras::Settings merge_env(const extras::Settings& from_file) {
 }  // namespace
 
 // ---- public API ---------------------------------------------------------------------------------------------------------------------------
+double resolve_steps_at_frame_limit_hz(int fps_cap, bool high_rate_ready) {
+    if (fps_cap >= 30 && fps_cap <= 240 && (fps_cap == 60 || high_rate_ready)) return static_cast<double>(fps_cap);
+    return 60.0;
+}
+
 bool load() {
     G& st = g();
     if (st.loaded) return st.load_ok;
@@ -1820,6 +1869,13 @@ bool load() {
     // Display extras: a value set in mpr.ini or in the environment (NXRT_HDR_MODE ...) overrides the file; the file overrides the built-in defaults.
     st.settings.extras = merge_env(st.settings.extras);
     st.settings.game3d = hydrate_game3d_from_config();
+    // A saved F1 VSync choice overrides [gfx] present_mode. Set the renderer key before the boot creates the renderer
+    // so startup does not build a second swapchain. The loaded launcher value stays in config_present_mode for live
+    // F1 changes, and neither configuration file is written here. The environment still wins in config_get_str.
+    st.config_present_mode = config_get_str("gfx", "present_mode", "");
+    st.config_present_mode_saved = true;
+    if (st.settings.display.vsync_explicit && std::strcmp(config_source("gfx", "present_mode"), "env") != 0)
+        config_set("gfx", "present_mode", gfx::present_mode_name(present_mode_for(st.settings.display)));
     publish_live_pad_config(st.settings.pad);
     st.pad_cfg_prompt_style.store(static_cast<int>(st.settings.prompts.style), std::memory_order_relaxed);
     st.pad_cfg_prompt_confirm.store(static_cast<int>(st.settings.prompts.confirm), std::memory_order_relaxed);
@@ -1877,6 +1933,7 @@ bool start(const StartOptions& opt) {
     G& st = g();
     load();
     if (st.started) return true;
+    nxrt::nvn::be::xb3_shader_fix_session_begin();
     st.renderer = opt.renderer;
     st.device = opt.device;
     st.window = opt.window && platform::has_window();
@@ -1958,6 +2015,7 @@ bool start(const StartOptions& opt) {
         display_tuning(st.settings.display);
         nvn::set_keep_aspect(st.settings.display.keep_aspect);
         if (gp && gp->install_render) gp->install_render(st.base, st.settings.display, ww, wh);   // the game's display options, tone curve
+        apply_frame_cap(st.settings);   // the title's high-rate hooks are installed now; re-evaluate an opt-in limit
     }
     // the frame boundary, then the game's input, camera, lock-on and menu hooks (hooks of one address run in registration order)
     if (gp && gp->frame_update) st.hook_update = hook_add_entry(st.base + gp->frame_update, &update_hook);
@@ -1987,7 +2045,14 @@ void stop() {
     }
     nxrt::cheats::clear();
     vpad_shutdown();      // a virtual pad from a test script does not outlive play mode
-    if (const GamePlay* gp = game_play(); gp && gp->remove) gp->remove();
+    const GamePlay* gp_remove = game_play();
+    const bool steps_at_frame_limit = gp_remove && gp_remove->steps_at_frame_limit;
+    if (gp_remove && gp_remove->remove) gp_remove->remove();
+    nvn::reset_render_quality_live();
+    if (steps_at_frame_limit) {
+        set_present_interval_hz(0.0);
+        services::viapi::set_display_vsync_hz(0.0);
+    }
     kernel::set_blocked_hook(0, nullptr);
     if (st.hook_update) hook_remove(st.hook_update);
     st.hook_update = 0;
@@ -2012,6 +2077,7 @@ void stop() {
     }
     st.limiter.set_pre_frame_hook(nullptr, nullptr);
     st.started = false;
+    nxrt::nvn::be::xb3_shader_fix_session_reset();
 }
 
 bool overlay_blocks_game() {

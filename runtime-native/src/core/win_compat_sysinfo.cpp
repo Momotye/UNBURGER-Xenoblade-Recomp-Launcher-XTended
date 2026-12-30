@@ -7,13 +7,17 @@
 #include "nxrt/win_compat.h"
 
 #include "win_compat_internal.h"
+#include "../kernel/starvation_wait.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -24,6 +28,7 @@
 #include <unistd.h>
 
 using namespace wc;
+namespace swait = nxrt::kernel::starvation_wait;
 
 namespace {
 
@@ -41,16 +46,46 @@ std::vector<std::string> stat_fields(const char* path) {
     return f;   // f[0] is the state char
 }
 
+bool parse_decimal_u64(const std::string& s, uint64_t& out) {
+    if (s.empty() || s[0] < '0' || s[0] > '9') return false;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    if (errno != 0 || !end || *end != '\0') return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
+// Linux-only named overlays on fields that the Windows consumers do not read. The record layout
+// and the Windows ABI stay unchanged.
+union ThreadStartField {
+    PVOID start_address;
+    uint64_t linux_runtime_ns;
+};
+struct ThreadPriorityFields {
+    LONG priority;
+    LONG base_priority;
+};
+union ThreadPrioritySlot {
+    ThreadPriorityFields windows;
+    uint64_t linux_slices;
+};
+
 // SYSTEM_THREAD_INFORMATION (x64, layout starvation_guard.cpp asserts): 0x50 bytes.
 struct NtThread {
-    LARGE_INTEGER kernel_time, user_time, create_time;
+    LARGE_INTEGER kernel_time, user_time, create_time;   // Linux: original tick times; create_time=starttime ticks
     ULONG wait_time;                 // Linux: cumulative runqueue delay, ms (schedstat); UINT32_MAX when unavailable
-    PVOID start_address;
+    ThreadStartField start;          // Linux overlay: schedstat runtime ns in start.linux_runtime_ns
     PVOID unique_process, unique_thread;
-    LONG priority, base_priority;
-    ULONG context_switches, thread_state, wait_reason;
+    ThreadPrioritySlot priority_fields;   // Linux overlay: schedstat slices in priority_fields.linux_slices
+    ULONG context_switches, thread_state, wait_reason;   // Linux: valid total/sentinel, state, sample validity flags
 };
 static_assert(sizeof(NtThread) == 0x50, "SYSTEM_THREAD_INFORMATION");
+static_assert(sizeof(ThreadStartField) == 8, "Linux start overlay size");
+static_assert(sizeof(ThreadPriorityFields) == 8, "priority field pair size");
+static_assert(sizeof(ThreadPrioritySlot) == 8, "Linux priority overlay size");
+static_assert(offsetof(NtThread, start) == 0x20, "SYSTEM_THREAD_INFORMATION start address offset");
+static_assert(offsetof(NtThread, priority_fields) == 0x38, "SYSTEM_THREAD_INFORMATION priority offset");
 
 // SYSTEM_PROCESS_INFORMATION (x64): 0x100 header, then the thread array. Offsets the caller reads: UserTime 0x28,
 // KernelTime 0x30, ImageName.Length 0x38 (UNICODE_STRING, Buffer 0x40), UniqueProcessId 0x50, NextEntryOffset 0x00,
@@ -102,28 +137,69 @@ std::vector<int> task_tids(int pid) {
     return tids;
 }
 
-int ctxt_switches(int pid, int tid) {
+bool ctxt_switches(int pid, int tid, uint64_t& total) {
     char p[64];
     std::snprintf(p, sizeof p, "/proc/%d/task/%d/status", pid, tid);
     std::ifstream in(p);
-    int total = 0;
-    for (std::string line; std::getline(in, line);)
-        if (line.rfind("voluntary_ctxt_switches:", 0) == 0 || line.rfind("nonvoluntary_ctxt_switches:", 0) == 0)
-            total += atoi(line.c_str() + line.find(':') + 1);
-    return total;
+    if (!in) return false;
+    bool have_voluntary = false, have_nonvoluntary = false;
+    uint64_t voluntary = 0, nonvoluntary = 0;
+    for (std::string line; std::getline(in, line);) {
+        const bool is_voluntary = line.rfind("voluntary_ctxt_switches:", 0) == 0;
+        const bool is_nonvoluntary = line.rfind("nonvoluntary_ctxt_switches:", 0) == 0;
+        if (!is_voluntary && !is_nonvoluntary) continue;
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos) return false;
+        std::istringstream rest(line.substr(colon + 1));
+        std::string token, extra;
+        uint64_t value = 0;
+        if (!(rest >> token) || !parse_decimal_u64(token, value) || (rest >> extra)) return false;
+        if (is_voluntary) {
+            if (have_voluntary) return false;
+            have_voluntary = true;
+            voluntary = value;
+        } else {
+            if (have_nonvoluntary) return false;
+            have_nonvoluntary = true;
+            nonvoluntary = value;
+        }
+    }
+    constexpr uint64_t kMaxKnown = swait::kContextSwitchesUnknown - 1u;
+    if (!have_voluntary || !have_nonvoluntary || voluntary > kMaxKnown || nonvoluntary > kMaxKnown ||
+        voluntary + nonvoluntary > kMaxKnown)
+        return false;
+    total = voluntary + nonvoluntary;
+    return true;
 }
 
-// The thread's cumulative runqueue delay in ms (schedstat field 2, ns), or UINT32_MAX when the kernel does not export
-// schedstat. The starvation guard reads it through SYSTEM_THREAD_INFORMATION::WaitTime: a thread that was sampled
-// ready but spent the window asleep must not look like one that waited for a processor.
-constexpr ULONG kRunDelayUnknown = 0xffffffffu;
-ULONG run_delay_ms(int pid, int tid) {
+struct SchedstatSample {
+    uint64_t runtime_ns = 0;
+    ULONG wait_ms = swait::kRunDelayUnknown;
+    uint64_t slices = 0;
+};
+
+// The thread's schedstat counters. Only a genuinely absent file sets missing; other open or parse
+// failures remain invalid samples, so a bad read is not mistaken for unavailable schedstat.
+bool read_schedstat(int pid, int tid, SchedstatSample& out, bool& missing) {
     char p[80];
     std::snprintf(p, sizeof p, "/proc/%d/task/%d/schedstat", pid, tid);
+    errno = 0;
     std::ifstream in(p);
+    if (!in) {
+        missing = errno == ENOENT;
+        return false;
+    }
+    missing = false;
+    std::string run_s, wait_s, slices_s, extra;
+    if (!(in >> run_s >> wait_s >> slices_s) || (in >> extra)) return false;
     uint64_t run_ns = 0, wait_ns = 0, slices = 0;
-    if (!(in >> run_ns >> wait_ns >> slices)) return kRunDelayUnknown;
-    return static_cast<ULONG>(std::min<uint64_t>(wait_ns / 1000000ull, kRunDelayUnknown - 1));
+    if (!parse_decimal_u64(run_s, run_ns) || !parse_decimal_u64(wait_s, wait_ns) ||
+        !parse_decimal_u64(slices_s, slices))
+        return false;
+    out.runtime_ns = run_ns;
+    out.wait_ms = static_cast<ULONG>(std::min<uint64_t>(wait_ns / 1000000ull, swait::kRunDelayUnknown - 1));
+    out.slices = slices;
+    return true;
 }
 
 // One process record block: header + (own process only) the thread array + the image name as wchar_t codepoints
@@ -144,24 +220,56 @@ std::vector<ProcBlock> snapshot_processes() {
         const bool mine = pid == (int)getpid();
         char p[64];
         if (mine) {
-            // Real per-thread accounting for our process: starvation_guard decides boosts from kernel/user time,
-            // context switches and the ready state of each of our threads.
+            // Real per-thread accounting for our process: the starvation guard decides from valid CPU,
+            // context-switch, schedstat and ready-state samples of each of our threads.
             for (int tid : task_tids(pid)) {
                 std::snprintf(p, sizeof p, "/proc/%d/task/%d/stat", pid, tid);
                 const std::vector<std::string> f = stat_fields(p);
                 NtThread t {};
-                if (f.size() >= 15) {   // f[11]=utime f[12]=stime f[14]=prio (state is f[0])
-                    t.user_time.QuadPart = (LONGLONG)atoll(f[11].c_str()) * 100000;
-                    t.kernel_time.QuadPart = (LONGLONG)atoll(f[12].c_str()) * 100000;
-                    pb.user_100ns += (uint64_t)t.user_time.QuadPart;
-                    pb.kernel_100ns += (uint64_t)t.kernel_time.QuadPart;
-                    t.priority = t.base_priority = 9;   // Windows base priorities; the callers do not read these
+                uint32_t valid = 0;
+                uint64_t user_ticks = 0, kernel_ticks = 0;
+                constexpr uint64_t kMaxTicks = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / 100000ull;
+                const bool stat_ok = f.size() >= 15 && f[0].size() == 1 && parse_decimal_u64(f[11], user_ticks) &&
+                                     parse_decimal_u64(f[12], kernel_ticks) && user_ticks <= kMaxTicks &&
+                                     kernel_ticks <= kMaxTicks && user_ticks + kernel_ticks <= kMaxTicks;
+                if (stat_ok) {
+                    valid |= swait::kStatValid;
+                    t.user_time.QuadPart = static_cast<LONGLONG>(user_ticks * 100000ull);
+                    t.kernel_time.QuadPart = static_cast<LONGLONG>(kernel_ticks * 100000ull);
+                    pb.user_100ns += static_cast<uint64_t>(t.user_time.QuadPart);
+                    pb.kernel_100ns += static_cast<uint64_t>(t.kernel_time.QuadPart);
                     // Only R is runnable on Linux. D is uninterruptible sleep, not a standby thread waiting for a
                     // processor, so it maps to Wait (the Windows Standby state has no Linux equivalent).
                     t.thread_state = f[0] == "R" ? 1 /*Ready*/ : 2 /*Wait*/;
+                    uint64_t start_ticks = 0;
+                    if (f.size() >= 20 && parse_decimal_u64(f[19], start_ticks) &&
+                        start_ticks <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                        t.create_time.QuadPart = static_cast<LONGLONG>(start_ticks);
+                        valid |= swait::kStartValid;
+                    }
+                } else {
+                    t.thread_state = 2 /*Wait*/;
                 }
-                t.context_switches = (ULONG)ctxt_switches(pid, tid);
-                t.wait_time = run_delay_ms(pid, tid);
+                t.priority_fields.windows.priority = t.priority_fields.windows.base_priority = 9;
+                SchedstatSample schedstat;
+                bool sched_missing = false;
+                if (read_schedstat(pid, tid, schedstat, sched_missing)) {
+                    valid |= swait::kSchedstatValid;
+                    t.wait_time = schedstat.wait_ms;
+                    t.start.linux_runtime_ns = schedstat.runtime_ns;
+                    t.priority_fields.linux_slices = schedstat.slices;
+                } else {
+                    if (sched_missing) valid |= swait::kSchedstatMissing;
+                    t.wait_time = swait::kRunDelayUnknown;
+                }
+                uint64_t switches = 0;
+                if (ctxt_switches(pid, tid, switches)) {
+                    t.context_switches = static_cast<ULONG>(switches);
+                    valid |= swait::kCtxtValid;
+                } else {
+                    t.context_switches = swait::kContextSwitchesUnknown;
+                }
+                t.wait_reason = valid;
                 t.unique_process = reinterpret_cast<PVOID>((uintptr_t)pid);
                 t.unique_thread = reinterpret_cast<PVOID>((uintptr_t)tid);   // host tid, matching the watchdog lookups
                 pb.threads.push_back(t);

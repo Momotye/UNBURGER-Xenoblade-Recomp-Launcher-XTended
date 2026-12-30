@@ -458,10 +458,13 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
                 return true;
             }
             if (k == "vsync") return set_bool(&s->display.vsync);
+            if (k == "vsync_explicit") return set_bool(&s->display.vsync_explicit);
             if (k == "fps_limit" || k == "fps_cap") {     // fps_cap: the older name
                 if (lower(v) == "auto") { s->display.fps_cap = -1; return true; }
                 return set_int(0, 1000, &s->display.fps_cap);
             }
+            if (k == "pin_scene_quality") return set_bool(&s->display.pin_scene_quality);
+            if (k == "render_above_1080p") return set_bool(&s->display.render_above_1080p);
             if (k == "width") return set_size(&s->display.width);
             if (k == "height") return set_size(&s->display.height);
             if (k == "keep_aspect") return set_bool(&s->display.keep_aspect);
@@ -996,7 +999,10 @@ std::string format_settings(const Settings& s) {
     o += "\n[display]\n";
     kv("window_mode", s.display.window_mode);
     kv("vsync", flag(s.display.vsync));
+    kv("vsync_explicit", flag(s.display.vsync_explicit));
     kv("fps_limit", s.display.fps_cap < 0 ? std::string("auto") : std::to_string(s.display.fps_cap));
+    kv("pin_scene_quality", flag(s.display.pin_scene_quality));
+    kv("render_above_1080p", flag(s.display.render_above_1080p));
     kv("width", std::to_string(s.display.width));
     kv("height", std::to_string(s.display.height));
     kv("keep_aspect", flag(s.display.keep_aspect));

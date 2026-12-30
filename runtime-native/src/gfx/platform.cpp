@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <string>
 #include <vector>
 
 #include "nxrt/config.h"
@@ -22,11 +24,22 @@ namespace {
 constexpr const char* kTag = "platform";
 constexpr Uint64 kFullscreenWaitMs = 2000;
 
-// All SDL state lives in this file. Everything runs on the thread that created the window.
+// All SDL state lives in this file. SDL window calls run on the thread that created the window.
 bool g_inited = false;
 std::atomic<bool> g_quit{false};   // raised by an SDL close event on the window thread or by the F1 Quit button on the render thread
-SDL_Window* g_window = nullptr;
-char g_title[192] = {};   // the last title set on the window (window_title()); the overlay's title note reads it back
+SDL_Window* g_window = nullptr;    // window thread only
+
+// The window thread owns every SDL window call. Other threads may request a title; pump_events() copies and applies
+// the latest request on the window thread. g_window stays window-thread-only, and the ownership flag plus
+// generation keep requests from another thread from reaching a destroyed or recreated window.
+std::mutex g_title_mu;
+std::string g_title_cached;             // last title set or applied on the window (window_title()); guarded by g_title_mu
+std::string g_title_wanted;             // latest title requested from another thread; guarded by g_title_mu
+bool g_title_pending = false;           // guarded by g_title_mu
+uint64_t g_title_generation = 0;        // window generation of g_title_wanted; guarded by g_title_mu
+SDL_ThreadID g_window_thread = 0;       // thread that owns the current window; guarded by g_title_mu
+bool g_window_owned = false;            // a window exists and g_window_thread is current; guarded by g_title_mu
+uint64_t g_window_generation = 0;       // bumped whenever a window is created or destroyed; guarded by g_title_mu
 
 // Input answers for callers outside the window thread. The native boot polls GetAsyncKeyState/GetForegroundWindow/
 // GetCursorPos from the hid service's sampler thread, so those getters must not call SDL_PumpEvents or any other
@@ -394,16 +407,32 @@ bool create_window(const WindowDesc& desc) {
     if (desc.resizable) flags |= SDL_WINDOW_RESIZABLE;
     if (desc.hidden || config_get_bool("gfx", "hidden", false)) flags |= SDL_WINDOW_HIDDEN;
 
-    g_window = SDL_CreateWindow(desc.title ? desc.title : "nxrt", desc.width, desc.height, flags);
-    if (!g_window) {
+    const SDL_ThreadID self = SDL_GetCurrentThreadID();
+    const char* initial_title = desc.title ? desc.title : "nxrt";
+    SDL_Window* created = SDL_CreateWindow(initial_title, desc.width, desc.height, flags);
+    if (!created) {
         NXLOG_E(kTag, "SDL_CreateWindow failed: %s", SDL_GetError());
+        std::lock_guard<std::mutex> lk(g_title_mu);
+        g_window_owned = false;
+        g_window_thread = 0;
+        g_title_pending = false;
+        g_title_wanted.clear();
         return false;
+    }
+    g_window = created;
+    {
+        std::lock_guard<std::mutex> lk(g_title_mu);
+        g_title_cached = initial_title;
+        g_title_pending = false;
+        g_title_wanted.clear();
+        g_window_thread = self;
+        g_window_owned = true;
+        ++g_window_generation;
     }
     g_focus.store(false, std::memory_order_relaxed);
     g_mouse_buttons.store(0, std::memory_order_relaxed);
     g_cursor_x.store(0, std::memory_order_relaxed);
     g_cursor_y.store(0, std::memory_order_relaxed);
-    std::snprintf(g_title, sizeof g_title, "%s", desc.title ? desc.title : "nxrt");
     int pw = 0, ph = 0;
     current_pixel_size(&pw, &ph);
     NXLOG_I(kTag, "window %dx%d, pixels %dx%d, density %.2f%s", desc.width, desc.height, pw, ph,
@@ -412,8 +441,24 @@ bool create_window(const WindowDesc& desc) {
 }
 
 void destroy_window() {
-    if (!g_window) return;
-    SDL_DestroyWindow(g_window);
+    if (!g_window) {
+        std::lock_guard<std::mutex> lk(g_title_mu);
+        g_window_owned = false;
+        g_window_thread = 0;
+        g_title_pending = false;
+        g_title_wanted.clear();
+        return;
+    }
+    SDL_Window* window = g_window;
+    {
+        std::lock_guard<std::mutex> lk(g_title_mu);
+        g_window_owned = false;
+        g_window_thread = 0;
+        g_title_pending = false;
+        g_title_wanted.clear();
+        ++g_window_generation;
+    }
+    SDL_DestroyWindow(window);
     g_window = nullptr;
 }
 
@@ -440,13 +485,52 @@ void* native_hwnd() {
 #endif
 }
 
-void set_window_title(const char* title) {
-    if (!g_window || !title) return;
-    SDL_SetWindowTitle(g_window, title);
-    std::snprintf(g_title, sizeof g_title, "%s", title);
+// Applies the latest title requested from another thread. Window thread only.
+static void apply_wanted_title() {
+    std::string title;
+    {
+        std::lock_guard<std::mutex> lk(g_title_mu);
+        if (!g_window_owned || !g_title_pending || g_title_generation != g_window_generation) {
+            g_title_pending = false;
+            g_title_wanted.clear();
+            return;
+        }
+        title.swap(g_title_wanted);
+        g_title_pending = false;
+    }
+    if (!g_window) return;
+    SDL_SetWindowTitle(g_window, title.c_str());
+    {
+        std::lock_guard<std::mutex> lk(g_title_mu);
+        if (g_title_generation == g_window_generation) g_title_cached = title;
+    }
 }
 
-const char* window_title() { return g_title; }
+void set_window_title(const char* title) {
+    if (!title) return;
+    const SDL_ThreadID self = SDL_GetCurrentThreadID();
+    {
+        std::lock_guard<std::mutex> lk(g_title_mu);
+        if (!g_window_owned) return;
+        if (self != g_window_thread) {
+            g_title_wanted = title;
+            g_title_generation = g_window_generation;
+            g_title_pending = true;
+            return;
+        }
+        g_title_cached = title;
+        g_title_pending = false;
+        g_title_wanted.clear();
+    }
+    if (g_window) SDL_SetWindowTitle(g_window, title);
+}
+
+const char* window_title() {
+    thread_local char snapshot[192] = {};
+    std::lock_guard<std::mutex> lk(g_title_mu);
+    copy_utf8(snapshot, sizeof snapshot, g_title_cached.c_str());
+    return snapshot;
+}
 
 void pixel_size(int* w, int* h) { current_pixel_size(w, h); }
 
@@ -734,11 +818,32 @@ bool relative_mouse_is_raw() {
 
 int pump_events(bool wait, int timeout_ms) {
     if (!g_inited) return 0;
+    apply_wanted_title();
     SDL_Event ev;
     int handled = 0;
     bool have = false;
     if (wait) {
-        have = timeout_ms < 0 ? SDL_WaitEvent(&ev) : SDL_WaitEventTimeout(&ev, timeout_ms);
+        const bool forever = timeout_ms < 0;
+        const Uint64 deadline = forever ? 0 : SDL_GetTicks() + static_cast<Uint64>(timeout_ms);
+        for (;;) {
+            int slice = 50;
+            if (!forever) {
+                const Uint64 now = SDL_GetTicks();
+                if (now >= deadline) {
+                    have = SDL_PollEvent(&ev);
+                    break;
+                }
+                const Uint64 remaining = deadline - now;
+                slice = static_cast<int>(remaining < 50 ? remaining : 50);
+            }
+            have = SDL_WaitEventTimeout(&ev, slice);
+            if (have) break;
+            apply_wanted_title();
+            if (!forever && SDL_GetTicks() >= deadline) {
+                have = SDL_PollEvent(&ev);
+                break;
+            }
+        }
     } else {
         have = SDL_PollEvent(&ev);
     }
@@ -747,6 +852,7 @@ int pump_events(bool wait, int timeout_ms) {
         translate(ev);
         have = SDL_PollEvent(&ev);
     }
+    apply_wanted_title();
     cache_input_state();
     return handled;
 }

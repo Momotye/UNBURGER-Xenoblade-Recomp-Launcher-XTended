@@ -2,6 +2,7 @@
 // PBR & screen-space lighting pass: G-Buffer capture, depth linearization,
 // half-res XeGTAO, half-res screen-space contact shadows, and bilateral composite.
 #include "extras/pbr_lighting.h"
+#include "nvn/nvn_cmdq.h"
 #include "live_snapshot.h"
 
 #include <algorithm>
@@ -2079,6 +2080,10 @@ void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(e->w) * static_cast<VkDeviceSize>(e->h) * 4u;
     if (!e->etc_readback || e->etc_readback.size < bytes) {
         if (e->etc_readback) {
+            if (!nvn::be::gpu::cmdq::sync()) {
+                NXLOG_E(kTag, "pbr: the recording queue failed before replacing the flags readback buffer");
+                return;
+            }
             dev.destroy_buffer(e->etc_readback);
             e->etc_readback = gfx::Buffer{};
         }

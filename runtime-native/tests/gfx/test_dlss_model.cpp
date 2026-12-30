@@ -136,15 +136,21 @@ NXTEST(runtime_lines_and_requested_effective_report) {
 
 NXTEST(lod_bias_helper_and_device_clamp) {
     using namespace nxrt::gfx;
-    CHECK(near(upscale_mip_bias(3840, 2160, 3840, 2160, UpscaleBackend::Dlss), -1.0f));
+    CHECK(near(upscale_mip_bias(3840, 2160, 3840, 2160, UpscaleBackend::Dlss), -0.5f));
+    CHECK(near(upscale_mip_bias(3840, 2160, 3840, 2160, UpscaleBackend::Fsr3), -0.5f));
+    CHECK(near(upscale_mip_bias(3840, 2160, 3840, 2160, UpscaleBackend::Taau), 0.0f));
     CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Dlss), -2.0f));
+    CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Fsr3), -2.0f));
     CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Taau), -1.0f));
     CHECK(near(upscale_mip_bias(2560, 1440, 3840, 2160, UpscaleBackend::Dlss), -1.5f));
     CHECK(near(upscale_mip_bias(480, 270, 3840, 2160, UpscaleBackend::Dlss), -3.0f));
+    CHECK(near(upscale_mip_bias(3840, 2160, 1920, 1080, UpscaleBackend::Dlss), 0.0f));
+    CHECK(near(upscale_mip_bias(3840, 2160, 1920, 1080, UpscaleBackend::Taau), 0.0f));
     CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Bilinear), 0.0f));
     CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Off), 0.0f));
     CHECK(near(upscale_mip_bias(1920, 1080, 3840, 2160, UpscaleBackend::Dlss, false), 0.0f));
     CHECK(near(upscale_mip_bias(0, 0, 3840, 2160, UpscaleBackend::Dlss), 0.0f));
+    CHECK(near(upscale_mip_bias(1920, 1080, 0, 2160, UpscaleBackend::Dlss), 0.0f));
 
     bool clamped = false;
     CHECK(near(effective_lod_bias(-2.0f, -3.0f, 0.0f, 2.0f, &clamped), -2.0f));
@@ -155,6 +161,26 @@ NXTEST(lod_bias_helper_and_device_clamp) {
     CHECK(clamped);
     CHECK(near(clamp_lod_bias(-7.0f, 2.0f), -2.0f));
     CHECK(near(clamp_lod_bias(7.0f, 2.0f), 2.0f));
+}
+
+NXTEST(drop_game_lod_bias_rules_and_title_scope) {
+    using namespace nxrt::gfx;
+    CHECK(drop_game_lod_bias_for_title("xc3ns2", true));
+    CHECK(!drop_game_lod_bias_for_title("xc3ns2", false));
+    const char* others[] = {"xc2ns2", "xcxns2", "xc1de", "", nullptr};
+    for (const char* other : others) CHECK(!drop_game_lod_bias_for_title(other, true));
+
+    // A negative game bias is cleared only on material samplers with linear mips; user and
+    // automatic biases still add afterwards, and positive game values are untouched.
+    CHECK(near(tuned_lod_bias(-1.5f, true, true, true, 0.0f, 0.0f, true), 0.0f));
+    CHECK(near(tuned_lod_bias(-1.5f, false, true, true, 0.0f, 0.0f, true), -1.5f));
+    CHECK(near(tuned_lod_bias(-1.5f, true, false, true, 0.0f, 0.0f, true), -1.5f));
+    CHECK(near(tuned_lod_bias(-1.5f, true, true, false, 0.0f, 0.0f, true), -1.5f));
+    CHECK(near(tuned_lod_bias(1.5f, true, true, true, 0.0f, 0.0f, true), 1.5f));
+    CHECK(near(tuned_lod_bias(-1.5f, true, true, true, -0.5f, 0.0f, true), -0.5f));
+    CHECK(near(tuned_lod_bias(-1.5f, true, true, true, 0.0f, -0.25f, true), -0.25f));
+    CHECK(near(tuned_lod_bias(-1.5f, true, true, true, -0.5f, 0.25f, true), -0.25f));
+    CHECK(near(tuned_lod_bias(-1.5f, true, false, true, 0.0f, 0.25f, false), -1.5f));
 }
 
 NXTEST(temporal_inactive_path_clears_upscale_bias) {

@@ -40,7 +40,10 @@ Three independent knobs decide whether and how the back end resizes a target:
 - `[upscale] render_quality` (a mode with a `share`): derives the scene and output scales from the
   output height, and may lock the scene ladder.
 
-`render_scale_now()` / `output_scale_now()` / `quality_output_height_live()` expose them.
+For a fixed-resolution title the verified `[display] render_above_1080p` opt-in adds the host
+factor for that title's scene family (§3). `render_scale_now()` / `output_scale_now()` /
+`quality_output_height_live()` expose the three scale values; `g_qs_fixed_host` carries the host
+factor, which can shrink or enlarge a fixed scene when a preset is switched live.
 `attachment_scaling_active()` is true when **any** of them implies a resize, including the case
 where both scale factors read 1 but a 4K post-process target is still shrunk to the selected output
 height (1080p Quality). That is why the support buffer's per-texture texelFetch/gl_FragCoord scales
@@ -69,18 +72,38 @@ themselves. For those the back end must not scale the scene a second time. The c
   reconstruction pipeline is built around a 1080p scene, and a larger pin leaves it without a
   valid output (the world is not composited even though the larger targets exist). The game layer
   clamps through this helper before publishing.
-- A selection above that maximum is not silently mapped upward. The game module logs the requested
-  and actual scene sizes, and the F1 Graphics page prints the size the title actually builds with a
-  note that the higher presets share that scene. The selection is still stored as intent, so it
-  remains meaningful at a lower output resolution.
+- The host does not change that fixed scene's rendered size unless the player enables
+  `[display] render_above_1080p`. The opt-in applies only to Xenoblade 3 when the title, main build
+  id and scene hook sites verify. The game module then publishes `fixed_scene_host_scale_enabled`
+  with the exact guest scene size; `nxrt::fixed_scene_host_scale_for(enabled, out_h, share,
+  fixed_h)` gives the host factor (1.0 when disabled, invalid or already at the requested size,
+  bounded to 0.25..4.0). The factor can enlarge the scene for a higher preset or shrink it after a
+  live switch to a lower preset. The renderer stores that factor in `g_qs_fixed_host` with the
+  fixed scene. Off by default, which keeps the stock cap and every existing high-resolution
+  selection on the same scene size. The opt-in is read at start; changing it takes effect after a
+  restart.
+- Without the opt-in, a selection above that maximum is not silently mapped upward. The game module
+  logs the requested and actual scene sizes, and the F1 Graphics page lists the distinct scene sizes
+  the title actually builds: presets that resolve to the same scene size share one row. With the
+  opt-in active on a verified build, the page lists the rendered sizes the host produces instead:
+  the guest keeps the scene it built at start-up (its 1920x1080 or lower guest scene), and the host
+  renders its scene and half/quarter targets at the selected share, larger or smaller; the preview
+  multiplies the published start-up scene by `fixed_scene_host_scale_for`, so it matches the live
+  render path. The selection is still stored as intent, so it remains meaningful at a lower output
+  resolution.
 
-Once latched, a scene target whose guest size equals `fixed_scene_w/h` is left at 1x. A fixed-tier
-change requested by the game module is applied at the next frame boundary
-(`apply_pending_render_quality()`), which recomputes the fixed size, so it takes effect without a
-restart. An explicit `[gfx] render_scale` or `output_scale` override, the `console` mode and a
-boot-time `[xc2] native_res` choice are read once, so changing one needs a restart (documented, not
-hidden). The published size is read at each recomputation, so a fixed title must publish before the
-first scene texture is used; the game module does so in its render hooks.
+Once latched, a scene target whose guest size equals `fixed_scene_w/h` is left at 1x on the stock
+path, or gets the verified host factor when the opt-in is active. The guest scene size stays the
+one built at start-up; a live preset change keeps `fixed_scene_w/h` and recomputes only the host
+factor from the new share and output height. A fixed-tier change requested by the game module is
+applied at the next frame boundary (`apply_pending_render_quality()`), which recomputes the host
+factor, so a preset can move larger or smaller without a restart. A pending request is last-wins;
+`nvn::cancel_render_quality_live()` drops one without changing the active state, and play stop or
+back-end teardown resets the queued and active live state. An explicit `[gfx] render_scale` or
+`output_scale` override, the `console` mode, a boot-time `[xc2] native_res` choice and the
+render-above-1080p opt-in are read once, so changing one needs a restart (documented, not hidden).
+The published size is read at each recomputation, so a fixed title must publish before the first
+scene texture is used; the game module does so in its render hooks.
 
 ### Modes are preserved
 
@@ -89,11 +112,17 @@ first scene texture is used; the game module does so in its render hooks.
 - `native`, `quality`, `balanced`, `performance` and `ultra_performance` each resolve through the
   same `render_quality_scales()` and, for a fixed title, the same fixed-scene derivation. For a
   title whose scene is capped (Xenoblade 3 at 1920x1080), presets whose share would exceed the cap
-  resolve to the same scene size; the effective sizes are reported as described above rather than
-  presented as a larger render.
+  resolve to the same guest scene size unless the explicit host opt-in is active; with it, the
+  verified host renders the capped scene and its half/quarter targets at the requested share,
+  including smaller sizes after a live switch to a lower preset. The effective sizes are reported
+  as described above rather than presented as a larger render when the opt-in is off.
 - Render-quality presets select the scene scale. Output resolution and aspect ratio are selected
   independently by the display settings and the title's resolution hooks. The frame limit is
-  independent of the scene preset, and no mode adds a launcher option.
+  independent of the scene preset. No mode adds a launcher option; the Xenoblade 3 above-1080p host
+  opt-in is an F1 Display control labelled `Render above 1080p` and stored in `controls.ini`. With
+  it off, the fixed scene keeps its 1080p cap; to use it, select Output resolution 1440p or 4K,
+  enable the switch, apply and restart the game once. Fixed render-quality presets then switch live
+  after the restart, while Console still needs a restart.
 
 ## 4. Attachment classification (`attachment_scale`)
 
@@ -104,15 +133,27 @@ first scene texture is used; the game module does so in its render hooks.
    resolve to the output size even when its guest size equals the fixed scene size (1080p at 4K
    Performance).
 2. **Fixed scene.** With a latched fixed scene and `!is_reconstruction_output`, a target whose size
-   is exactly `fixed_scene_w` x `fixed_scene_h` gets 1.0x.
+   is exactly `fixed_scene_w` x `fixed_scene_h` gets 1.0x on the stock path. With the verified host
+   opt-in active (`fixed_host` other than 1 in 0.25..4.0, `quality_set`), the scene and its
+   half/quarter non-display targets get that host factor instead, up or down: the width must be an
+   exact 1, 1/2 or 1/4 fraction of `fixed_scene_w`, the height from the aligned height through
+   7 rows above it, and the target must pass the same size-rule guards
+   (`compute_attachment_scale`), so compressed, linear/video, non-2D, small, narrow and
+   power-of-two targets stay at 1x and unrelated targets are not matched by size alone. A guest
+   that aligns an unusual half or quarter target width away from the exact fraction is not matched;
+   the rule does not guess wider targets. A display target of the exact fixed size skips this rule
+   so it resolves through the output/window rules; reconstruction output and CPU-readable targets
+   never take the scene factor.
 3. **Size rules** (`compute_attachment_scale`): at or above `output_min_width` use the output scale,
    else the scene scale; cap output-side derivative targets; keep 960x540 at the half-res path;
    handle targets taller than 1080 lines through the output height; then refuse to scale
    block-compressed, non-2D, pitch-linear/video, small (<32) or power-of-two targets.
-4. **Present/window target.** For `Texture::is_display`, when presentation crops to the guest's base
-   size (`GameViewportInfo::apply_present_crop`), raise the scale to cover `base_w/h`, never above
-   1x, so a window texture larger than the base is left whole and the crop reads a fully written
-   image.
+4. **Present/window target.** With the verified host opt-in active, a display target taller than
+   1080 lines is drawn at the selected output height (`quality_out_h / h`) instead of the title's
+   larger 4K-side size. For `Texture::is_display`, when presentation crops to the guest's base size
+   (`GameViewportInfo::apply_present_crop`), raise the scale to cover `base_w/h`, never above 1x;
+   this raise runs after the display-height rule, so a window texture larger than the base is left
+   whole and the crop reads a fully written image.
 
 The classification is per `Texture` object, not per shared image. Aliasing (`tex_or_null` sharing a
 `TexGpu` between two `Texture`s) never leaks a role: a role flag lives on the `Texture`.
@@ -134,17 +175,37 @@ object, so nothing survives into a later frame's unrelated texture. The explicit
   fixed-scene shortcut only exempts a target of exactly the latched size; other scene sizes go
   through the size rules with `scene = 1.0`, so the guest's choice is honoured at 1x, not scaled.
 - **Mode change.** On a fixed title a fixed upscaler tier or output preset can apply live: the
-  play layer applies the selection through `set_render_quality_live_impl()` only when the current
-  game exposes a live resolution callback and `can_apply_resolution_live()` accepts it. The render
-  thread then applies the pending tier at the next frame boundary through
-  `apply_pending_render_quality()`, which recomputes the fixed scene. The console mode, an explicit
-  `[gfx] render_scale` or `output_scale` override and a boot-time `[xc2] native_res` choice are
-  read once, so changing one takes effect on the next process start. A non-fixed title follows the
-  same boot-time rule for its scale settings; it has no pending fixed-scene tier.
+  play layer applies the selection through `set_render_quality_live_impl()` for the NVN path or
+  through the game's live resolution callback when the current game exposes one and
+  `can_apply_resolution_live()` accepts it. The render thread then applies the pending tier at the
+  next frame boundary through `apply_pending_render_quality()`, which keeps the guest scene size
+  and, when the verified host opt-in is enabled, recomputes its host factor for the new share;
+  existing targets are rescaled on next attachment use, including downscales. The console mode, an
+  explicit `[gfx] render_scale` or `output_scale` override, a boot-time `[xc2] native_res` choice
+  and the `[display] render_above_1080p` opt-in are read once, so changing one takes effect on the
+  next process start. A non-fixed title follows the same boot-time rule for its scale settings; it
+  has no pending fixed-scene tier. The overlay HUD and `nvn::rendered_scene_size()` read one packed
+  snapshot of the fixed scene's rendered extent, updated after the state change, so a live switch
+  cannot expose a mixed width/height pair.
+- **Shader-fix toggles.** The Xenoblade 3 AO-grid and shadow-edge rewrites change only the
+  in-memory SPIR-V; the shader cache `.spv` files and preload pack stay raw. Their effective `[nvn]`
+  toggles are frozen once when the game session starts, before preload, normal load or on-demand
+  install can apply a rewrite, and a saved change in the F1 Graphics page or `nxrt.ini` waits for a
+  restart. The F1 Graphics page lists both switches on the exact Xenoblade 3 3.0.0 title without
+  advanced options and shows the per-session rewrite outcome (off, waiting, applied to matching
+  shaders, not patched or partly applied) and a pending saved change; the outcome does not claim
+  that displayed pixels changed. Play stop and back-end teardown reset the
+  frozen values and outcomes for the next session.
 - **Resize.** The window texture, present crop (`base_w/h`) and swapchain are re-read per frame;
   `attachment_scale` consults the live `GameViewportInfo` for the display target only.
 - **Upscaler.** The reconstruction input is the scene extent; the output resolves to the output
   size via rule 1. In- and out-dims are read from the evaluation's regions, not assumed equal.
+  The guest 0.5x floor applies to the scene the title builds; it does not bound the host factor. A
+  live 1/3 preset can draw a published 1920x1080 guest scene at 853x480 for a 2560x1440 output. The
+  upscaler selects its 3x Ultra Performance mode for that ratio, and the exact input size must be one
+  the driver supports for that mode. If the SDK upscaler rejects that input size (for example as
+  outside the selected mode's range), `run_sdk()` returns false and the built-in temporal upscaler
+  handles that frame when available.
 - **Aspect.** The present crop uses the guest base size; the fixed scene size is whatever the game
   published (it already accounts for the aspect). Output resolution and aspect are selected by the
   display settings (`[am] resolution`, `[display]` in `controls.ini` and `[xc2] ultrawide`) and the
@@ -153,9 +214,9 @@ object, so nothing survives into a later frame's unrelated texture. The explicit
 ## 6. XB2 / non-fixed titles
 
 With `fixed_render_resolution` unset, `QualityScales.fixed_scene_w/h` stay 0, rule 2 never fires,
-and the scale path is exactly the general size-rule path. The present-crop raise (rule 4) only acts
-on a `is_display` texture whose guest base is cropped to a smaller area than the texture; the XB2
-paths that do not set `apply_present_crop` are unchanged.
+the host factor is ignored, and the scale path is exactly the general size-rule path. The
+present-crop raise (rule 4) only acts on an `is_display` texture whose guest base is cropped to a
+smaller area than the texture; the XB2 paths that do not set `apply_present_crop` are unchanged.
 
 ## 7. Xenoblade X
 
@@ -193,12 +254,23 @@ above the scene that the title builds is not presented as internal 4K.
 
 ## 8. Code map
 
-- `include/nxrt/render_quality.h`: `fixed_render_dimension`, `clamp_xc3_scene`, `kXc3SceneMax*`.
-- `include/nxrt/gfx_tuning.h`: `fixed_scene_width/height` (published scene size).
-- `src/gfx/play/play_game.h`: `GamePlay::fixed_render_resolution`.
+- `include/nxrt/render_quality.h`: `fixed_render_dimension`, `clamp_xc3_scene`,
+  `fixed_scene_host_scale_for`, `fixed_scene_render_extent`, `kXc3SceneMax*`.
+- `include/nxrt/gfx_tuning.h`: `fixed_scene_width/height` (published scene size) and
+  `fixed_scene_host_scale_enabled` (the verified host opt-in).
+- `src/gfx/play/play_game.h`: `GamePlay::fixed_render_resolution`, `render_above_1080p` and
+  `scene_size`.
+- `src/gfx/nvn/nvn_xb3_shaders.cpp` and `.h`: `xb3_apply_shader_fixes`, the per-session toggle
+  snapshot (`xb3_shader_fix_session_begin/reset/session`), outcome tracking and the saved-key
+  helpers. `ShaderCache::open` starts a session before preload; play stop and back-end teardown
+  reset it.
+- `src/gfx/play/play_ui.cpp` and `.h`: F1 Graphics shader-fix rows (`shader_fix_ui_info`,
+  `shader_fix_status_text`, `shader_fix_description`, `shader_fix_tooltip`) and the Display
+  `Render above 1080p` and `Pin scene quality` copy.
 - `src/gfx/nvn/nvn_core.h`: `Texture::is_reconstruction_output`.
 - `src/gfx/nvn/nvn_gpu_texture.cpp`: `QualityScales`, `compute_attachment_scale_roles`,
-  `attachment_scale`, `attachment_scaling_active`, `has_scaled_non_display_textures`.
+  `attachment_scale`, `attachment_scaling_active`, `has_scaled_non_display_textures`,
+  `rendered_scene_size_impl`, `cancel_pending_render_quality`, `reset_render_quality_state`.
 - `src/gfx/nvn/api_dlss_replay.cpp`: sets the reconstruction-output role.
 - `src/gfx/extras/temporal.cpp`: `scene_upscale_mode()`, `temporal_evaluate_as()`, the camera
   layouts and the jitter.
@@ -211,8 +283,8 @@ above the scene that the title builds is not presented as internal 4K.
   fixed scene pass draws at 1x with the guest's scene-coordinate viewport, and the upscaler's
   output pass draws at the output scale. The support buffer and the scale-dependent pass logic
   follow `attachment_scaling_active()` / `has_scaled_non_display_textures()`.
-- `src/gfx/nvn/nvn_gpu.cpp`: `scale_viewport_info` / `scaled_game_viewport_info`: the *diagnostic*
-  readout the overlay HUD prints ("3D scene" and %). It is not the render viewport. It deliberately
-  goes through the role-less `compute_attachment_scale`, so for a fixed title it reports the
-  post-scale (share-derived) scene number rather than the pinned guest scene; the rendered
-  viewport never depends on it.
+- `src/gfx/nvn/nvn_gpu.cpp`: `scale_viewport_info` / `scaled_game_viewport_info` and
+  `display_scene_extent` (with `rendered_scene_size`) are the *diagnostic* readout the overlay HUD
+  prints ("3D scene" and %). They are not the render viewport. A fixed scene uses the packed live
+  rendered-extent snapshot; other titles fall back to the role-less `compute_attachment_scale`
+  viewport number. The rendered viewport never depends on this readout.

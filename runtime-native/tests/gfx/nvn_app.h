@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -76,14 +77,38 @@ struct HostMem {
     HANDLE section = nullptr;
     uint8_t* view = nullptr;
     size_t size = 0;
-    bool alloc(size_t n) {
+    bool private_view = false;
+    bool alloc(size_t n, bool private_memory = false) {
         size = (n + 0xfff) & ~size_t(0xfff);
+        if (private_memory) {
+#ifdef _WIN32
+            view = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (!view) return false;
+#else
+            void* p = nullptr;
+            if (posix_memalign(&p, 4096, size) != 0 || !p) return false;
+            view = static_cast<uint8_t*>(p);
+#endif
+            std::memset(view, 0, size);
+            private_view = true;
+            return true;
+        }
         section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, static_cast<DWORD>(static_cast<uint64_t>(size) >> 32), static_cast<DWORD>(size), nullptr);
         if (!section) return false;
         view = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size));
         return view != nullptr;
     }
     void release() {
+        if (private_view) {
+#ifdef _WIN32
+            if (view) VirtualFree(view, 0, MEM_RELEASE);
+#else
+            std::free(view);
+#endif
+            view = nullptr;
+            private_view = false;
+            return;
+        }
         if (view) UnmapViewOfFile(view);
         if (section) CloseHandle(section);
         view = nullptr;
@@ -120,6 +145,7 @@ struct AppOpts {
     bool depth_zero = true;     // nvnDeviceSetDepthMode NEAR_IS_ZERO
     int window_textures = 2;
     bool register_entry_points = true;
+    bool private_pool_memory = false;   // test opt-in: private anonymous page-aligned pool memory instead of a shared section
 };
 
 class App {
@@ -187,9 +213,9 @@ public:
         api.nvnQueueBuilderSetDefaults(&qb);
         if (!api.nvnQueueInitialize(queue.get(), &qb)) { error = "nvnQueueInitialize failed"; return false; }
 
-        pool_main = make_pool(64u << 20);
-        pool_cmd = make_pool(4u << 20);
-        pool_desc = make_pool(1u << 20);
+        pool_main = make_pool(64u << 20, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, o.private_pool_memory);
+        pool_cmd = make_pool(4u << 20, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, o.private_pool_memory);
+        pool_desc = make_pool(1u << 20, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, o.private_pool_memory);
         control_mem.assign(1u << 20, 0);
 
         // descriptor pools
@@ -226,11 +252,12 @@ public:
     }
 
     // ---- objects -----------------------------------------------------------------------------------------------------------
-    std::unique_ptr<Pool> make_pool(size_t size, int flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED) {
+    std::unique_ptr<Pool> make_pool(size_t size, int flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED,
+                                    bool private_memory = false) {
         auto p = std::make_unique<Pool>();
         p->obj = std::make_unique<NVNmemoryPool>();
         std::memset(p->obj.get(), 0, sizeof(NVNmemoryPool));
-        if (!p->mem.alloc(size)) return nullptr;
+        if (!p->mem.alloc(size, private_memory)) return nullptr;
         NVNmemoryPoolBuilder b;
         api.nvnMemoryPoolBuilderSetDevice(&b, device.get());
         api.nvnMemoryPoolBuilderSetDefaults(&b);

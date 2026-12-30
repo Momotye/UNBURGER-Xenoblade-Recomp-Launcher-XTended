@@ -53,6 +53,25 @@ NXTEST(aspect_band_matches_the_supported_non_16_9_modes) {
     CHECK(!nxrt::display_plan::non_16_9_aspect(1920, 0));
 }
 
+NXTEST(handheld_mode_uses_the_engine_base_and_skips_docked_overrides) {
+    CHECK(nxrt::display_plan::is_handheld_mode("handheld"));
+    CHECK(nxrt::display_plan::is_handheld_mode("HANDHELD"));
+    CHECK(nxrt::display_plan::is_handheld_mode("Handheld"));
+    CHECK(!nxrt::display_plan::is_handheld_mode("docked"));
+    CHECK(!nxrt::display_plan::is_handheld_mode("handheld "));
+    CHECK(!nxrt::display_plan::is_handheld_mode(""));
+    const Size base = nxrt::display_plan::handheld_render_base();
+    CHECK(same_size(base, 1920, 1080));
+
+    // Handheld skips the docked ultrawide path on 16:10 and wider outputs; docked keeps it when auto is on.
+    CHECK(!nxrt::display_plan::live_ultrawide_wanted(true, true, 1280, 800));
+    CHECK(!nxrt::display_plan::live_ultrawide_wanted(true, true, 3440, 1440));
+    CHECK(nxrt::display_plan::live_ultrawide_wanted(false, true, 1280, 800));
+    CHECK(nxrt::display_plan::live_ultrawide_wanted(false, true, 3440, 1440));
+    CHECK(!nxrt::display_plan::live_ultrawide_wanted(false, false, 1280, 800));
+    CHECK(!nxrt::display_plan::live_ultrawide_wanted(false, true, 1920, 1080));
+}
+
 NXTEST(ultrawide_base_sizes_preserve_the_supported_ratios) {
     struct Case {
         int in_w, in_h;

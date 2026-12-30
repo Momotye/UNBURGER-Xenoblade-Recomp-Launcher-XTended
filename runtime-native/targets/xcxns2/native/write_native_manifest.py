@@ -22,15 +22,18 @@ def main() -> int:
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--runtime-build", default="")
     parser.add_argument("--compiler", default=os.environ.get("CXX", "clang++"))
+    parser.add_argument("--cpu-variant", default=None)
     args = parser.parse_args()
     install = pathlib.Path(args.install).resolve()
     exefs = pathlib.Path(args.exefs).resolve()
     runtime_build = pathlib.Path(args.runtime_build).resolve() if args.runtime_build else M.runtime_build_dir()
+    if args.cpu_variant is not None:
+        M.normalize_cpu_variant(args.cpu_variant)
     document, _ = M.build_document(
         "xcxns2", install, exefs,
         pathlib.Path(args.runtime_native).resolve(),
         pathlib.Path(args.upstream).resolve(),
-        runtime_build, args.compiler,
+        runtime_build, args.compiler, cpu_variant=args.cpu_variant,
     )
     M.write_manifest_document(install, document)
     return 0

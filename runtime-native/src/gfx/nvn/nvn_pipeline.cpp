@@ -58,7 +58,7 @@ std::unordered_map<VkShaderModule, SubgroupShader> g_module_subgroups;
 std::unordered_map<VkShaderModule, uint64_t> g_module_ids;   // every module create_module made: the hash of its words (module_content_id)
 std::atomic<uint64_t> g_built_at_draw{0};                    // whole pipelines built by the render thread at a draw
 std::atomic<bool> g_cache_dirty{false};
-std::atomic<bool> g_cache_force_save{false};   // a compute pipeline was built: its compile is expensive enough to write the cache even when the file is large
+std::atomic<bool> g_cache_force_save{false};   // a compute pipeline compiled (not a driver-cache hit): its compile is expensive enough to write the cache even when the file is large
 std::atomic<uint32_t> g_new_since_save{0};      // pipelines and parts created since the cache file was last written
 std::atomic<bool> g_cache_big{false};         // the file loaded at start was large (a shader preparation made it): rewritten rarely, see pipeline_cache_dirty
 // Producer modules with extra outputs (nvn_spirv_patch.h): (shader, slots as location * 4 + scalar type).
@@ -444,6 +444,11 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
     static const bool init_outputs = config_get_bool("nvn", "init_outputs", true);
     std::vector<uint32_t> initialised;
     if (init_outputs && spirv_init_outputs(*code, initialised)) code = &initialised;
+    // [nvn] nan_safe_minmax (default true, issue #249): rewrite GLSL.std.450 FMin/FMax/FClamp to NMin/NMax/NClamp so
+    // NaN operands are dropped like console FMNMX/.SAT (fixes black hex shield panels on AMD RADV).
+    static const bool nan_safe = config_get_bool("nvn", "nan_safe_minmax", true);
+    std::vector<uint32_t> with_nan_safe;
+    if (nan_safe && spirv_nan_safe_minmax(*code, with_nan_safe)) code = &with_nan_safe;
     // [nvn] fix_switch_fallthrough (default true): the Maxwell -> SPIR-V structurizer lets the last predicated switch case fall
     // straight into the default block, which wipes the case's stores (nvn_spirv_patch.h). A module without that shape is untouched.
     static const bool fix_switch_ft = config_get_bool("nvn", "fix_switch_fallthrough", true);
@@ -607,7 +612,7 @@ VkShaderModule fs_int_output_module(const ShaderInfo* fs) {
 bool fs_int_outputs_available(const ShaderInfo* fs) { return fs_int_output_module(fs) != VK_NULL_HANDLE; }
 
 // Any colour attachment of the key with an integer format?
-static bool key_int_colour(const GraphicsKey& key) {
+bool key_has_integer_colour(const GraphicsKey& key) {
     for (uint32_t i = 0; i < key.color_count && i < 8; ++i) {
         switch (static_cast<VkFormat>(key.color_format[i])) {
             case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
@@ -730,10 +735,10 @@ uint32_t push_descriptor_max() {
     return n;
 }
 
-// [nvn] push_uniforms (default FALSE since the measurement in neutral cost - 11.52 ms against 11.83 at the same
-// draw count - so the behaviour change is not paid for; the code stays for the day a scene binds many more descriptors).
-// Its purpose: the uniform buffers of a draw are pushed (vkCmdPushDescriptorSetKHR) rather than written into a descriptor
-// set. Read once (the pipeline layouts depend on it; changing it rebuilds the pipelines once).
+// [nvn] push_uniforms (default false): when enabled and the device supports at least 8 push descriptors, programs whose
+// set 0 fits the device's push descriptor limit and contains only single-buffer uniform or storage buffer bindings push
+// set 0 with vkCmdPushDescriptorSetKHR instead of writing a descriptor set. Read once (pipeline layouts depend on it;
+// changing it rebuilds the pipelines once).
 bool push_uniforms_on() {
     static const bool on = [] {
         const bool want = nxrt::config_get_bool("nvn", "push_uniforms", false);
@@ -1036,10 +1041,39 @@ static bool fs_has_unattached_outputs(const ShaderInfo* fs, uint32_t keep_mask) 
     return false;
 }
 
+bool fragment_output_mask(const ShaderInfo* fs, uint32_t* mask) {
+    if (!fs) return false;
+    uint32_t m = 0;
+    for (const ShaderIo& o : fs->refl.outputs) {
+        const uint32_t count = o.array ? o.array : 1;
+        for (uint32_t e = 0; e < count; ++e) {
+            const uint32_t loc = o.location + e;
+            if (loc >= 32) return false;
+            m |= 1u << loc;
+        }
+    }
+    if (mask) *mask = m;
+    return true;
+}
+
+bool key_fragment_prune_subset(const GraphicsKey& key, uint32_t* outputs, uint32_t* attached) {
+    const ShaderInfo* fs = key.stage[1];
+    if (!fs || key.no_out || key.dual_src || key.color_count == 0 || key.sdr_tone_map) return false;
+    if (key.uint_samplers != 0) return false;
+    if (key.logic_op_enable && key_has_integer_colour(key)) return false;
+    uint32_t outs = 0;
+    if (!fragment_output_mask(fs, &outs) || outs == 0) return false;
+    const uint32_t keep = active_color_mask(key) & outs;
+    if (keep == outs) return false;
+    if (outputs) *outputs = outs;
+    if (attached) *attached = keep;
+    return true;
+}
+
 static VkShaderModule fragment_module(const GraphicsKey& key) {
     const ShaderInfo* fs = key.stage[1];
     if (!fs) return VK_NULL_HANDLE;
-    const bool want_int_out = !key.no_out && key.logic_op_enable && key_int_colour(key);
+    const bool want_int_out = !key.no_out && key.logic_op_enable && key_has_integer_colour(key);
     const uint32_t keep_mask = key.no_out ? 0u : active_color_mask(key);
     // Prewarm/prebuild keys leave color_count == 0 (real no-color draws set no_out = 1),
     // so skip output pruning there or precompiled FS parts will never match draw-time keys.
@@ -1486,7 +1520,9 @@ VkPipeline build_compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size{};
         configure_guest_subgroup(ci.stage, subgroup_size);
         ci.layout = layout.layout;
+        const auto t0 = std::chrono::steady_clock::now();
         const VkResult cr = create_compute_pipeline_tracked(vkdev(), g_cache, &ci, &pipe);
+        const double ms_taken = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (cr != VK_SUCCESS) {
             NXLOG_E(kTag, "compute pipeline failed for %s", cs->hash.c_str());
             pipe = VK_NULL_HANDLE;
@@ -1495,8 +1531,12 @@ VkPipeline build_compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout
             ++g_pipeline_count;
             g_pipes_created.add(1);
             g_cache_dirty.store(true, std::memory_order_relaxed);
-            g_cache_force_save.store(true, std::memory_order_relaxed);
-            g_new_since_save.fetch_add(1, std::memory_order_relaxed);
+            // As for graphics pipelines: a create under kDriverCacheHitMs came from the driver's cached blob. Only a real
+            // compile is worth forcing a write of a large cache (and counts towards its save threshold).
+            if (ms_taken >= keyfile::kDriverCacheHitMs) {
+                g_cache_force_save.store(true, std::memory_order_relaxed);
+                g_new_since_save.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     return pipe;

@@ -184,6 +184,10 @@ impl SettingDef {
             | "settings.xc2_npc_pool_guard"
             | "settings.pbr_tex_override"
             | "settings.pbr_workbench"
+            | "settings.xb3_ao_grid_fix"
+            | "settings.xb3_shadow_edge_fix"
+            | "settings.render_above_1080p"
+            | "settings.pin_scene_quality"
             | "config.minimize_on_play"
             | "config.skip_update_check" => {
                 if truthy(v) {
@@ -318,6 +322,18 @@ impl SettingDef {
     }
 }
 
+/// The four Xenoblade 3 Graphics switches exposed by the launcher.
+pub const XB3_GRAPHICS_SETTING_IDS: [&str; 4] = [
+    "settings.xb3_ao_grid_fix",
+    "settings.xb3_shadow_edge_fix",
+    "settings.render_above_1080p",
+    "settings.pin_scene_quality",
+];
+
+/// The two Xenoblade 3 Graphics switches stored in `controls.ini` `[display]`.
+pub const XB3_CONTROLS_SETTING_IDS: [&str; 2] =
+    ["settings.render_above_1080p", "settings.pin_scene_quality"];
+
 /// Every persisted setting plus the latent DLSS reference. Order is the upstream page order.
 pub const DEFINITIONS: &[SettingDef] = &[
     SettingDef {
@@ -396,7 +412,7 @@ pub const DEFINITIONS: &[SettingDef] = &[
         section: "dlss",
         key: "upscaler",
         kind: SettingKind::Select,
-        allowed: &["taau", "fsr3", "dlss", "auto"],
+        allowed: &["taau", "fsr3", "dlss", "auto", "bilinear"],
         default: "taau",
         min: None,
         max: None,
@@ -482,6 +498,82 @@ pub const DEFINITIONS: &[SettingDef] = &[
         restart_scope: Some("game"),
         rebuild_required: false,
         tooltip: "Auto follows the title and the GPU: one frame of lead while mirror capture is on, which is the NVIDIA default on all four titles. Xenoblade 3 leads only on NVIDIA; elsewhere it waits for each present because a storage range past the capture's 64 MiB bind cap is read live. 1, 2 and 3 always lead by that many frames; 0 always waits. Applies at the next start.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.xb3_ao_grid_fix",
+        name: "Fix ambient occlusion grid",
+        file: SettingFile::NxrtIni,
+        section: "nvn",
+        key: "xb3_ao_grid_fix",
+        kind: SettingKind::Toggle,
+        allowed: &["0", "1"],
+        default: "0",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Fixes the faint checkerboard pattern where ambient occlusion meets the floor and other flat surfaces after scaling. Applies at the next game start.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.xb3_shadow_edge_fix",
+        name: "Fix jagged shadow edges",
+        file: SettingFile::NxrtIni,
+        section: "nvn",
+        key: "xb3_shadow_edge_fix",
+        kind: SettingKind::Toggle,
+        allowed: &["0", "1"],
+        default: "0",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Fixes single-pixel gaps in shadow outlines. Applies at the next game start.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.render_above_1080p",
+        name: "Render above 1080p",
+        file: SettingFile::ControlsIni,
+        section: "display",
+        key: "render_above_1080p",
+        kind: SettingKind::Toggle,
+        allowed: &["0", "1"],
+        default: "0",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Set Output resolution to 1440p or 4K, turn this on and restart the game. In F1 > Graphics > Render resolution, choose a size above 1080p. Console mode keeps its own resolution. Higher sizes can lower FPS.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.pin_scene_quality",
+        name: "Pin scene quality",
+        file: SettingFile::ControlsIni,
+        section: "display",
+        key: "pin_scene_quality",
+        kind: SettingKind::Toggle,
+        allowed: &["0", "1"],
+        default: "0",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Stops the game from reducing scene detail and shadow quality under load. It does not change resolution and can lower FPS. Applies at the next game start on the supported Xenoblade 3 build when its compatibility check passes; otherwise the game keeps its normal scene quality.",
         latent: false,
     },
     SettingDef {
@@ -672,6 +764,25 @@ pub const DEFINITIONS: &[SettingDef] = &[
         restart_scope: None,
         rebuild_required: false,
         tooltip: "Speaker layout used by the game audio renderer. 5.1 surround requires your Windows output device to be configured for 5.1.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.bass_management",
+        name: "Send bass to the subwoofer",
+        file: SettingFile::NxrtIni,
+        section: "audio",
+        key: "bass_management",
+        kind: SettingKind::Toggle,
+        allowed: &[],
+        default: "0",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: false,
+        restart_scope: None,
+        rebuild_required: false,
+        tooltip: "For 6 audio channels (5.1). Xenoblade 3 sends nothing to the subwoofer channel itself. Leave off when your receiver already redirects bass. Only applied while the current output is a verified 5.1 layout with an LFE channel; stereo and headphone outputs keep bass in the main channels. The crossover and level are in the F1 menu.",
         latent: false,
     },
     SettingDef {
@@ -1333,10 +1444,50 @@ pub fn truthy(value: &str) -> bool {
     )
 }
 
+/// True when a `controls` selection names the install-root controls.ini file.
+///
+/// Only the default relative path and its explicit `./` form are accepted. Custom names,
+/// subdirectories, absolute paths, backslash forms and different case are non-standard, so
+/// callers can avoid writing a different file than the runtime reads.
+pub fn controls_file_selection_is_standard(value: &str) -> bool {
+    matches!(value.trim(), "controls.ini" | "./controls.ini")
+}
+
+/// The runtime environment variable that overrides `[play] controls`.
+pub const PLAY_CONTROLS_ENV: &str = "NXRT_PLAY_CONTROLS";
+
+/// Read the launcher process's `NXRT_PLAY_CONTROLS` value without changing the environment.
+/// Non-UTF-8 values are converted lossily and therefore treated as non-standard by the guard.
+pub fn process_play_controls_override() -> Option<String> {
+    std::env::var_os(PLAY_CONTROLS_ENV).map(|value| value.to_string_lossy().into_owned())
+}
+
+/// Whether the effective controls selection names the install-root `controls.ini`.
+///
+/// `launch.env` overrides the inherited process environment, and either environment value
+/// overrides `[play] controls`. With no environment override, both the on-disk and pending ini
+/// selections must be standard so a save never writes a key into a different file.
+pub fn play_controls_path_is_standard(
+    on_disk_ini: Option<&str>,
+    pending_ini: Option<&str>,
+    launch_env_controls: Option<&str>,
+    process_controls: Option<&str>,
+) -> bool {
+    if let Some(value) = launch_env_controls.or(process_controls) {
+        return controls_file_selection_is_standard(value);
+    }
+    let on_disk = on_disk_ini.unwrap_or("controls.ini");
+    let pending_ok = pending_ini
+        .map(controls_file_selection_is_standard)
+        .unwrap_or(true);
+    controls_file_selection_is_standard(on_disk) && pending_ok
+}
+
 /// Display text for one select option. The persisted value stays the registry value; only a few
 /// settings need a short explanation that the raw value does not carry.
 pub fn option_label(id: &str, value: &str) -> String {
     match (id, value) {
+        ("settings.upscaler", "bilinear") => "Off (no TAA, no upscaler)".into(),
         ("settings.prep_mode", "smooth") => "Smooth (prioritize upcoming draws)".into(),
         ("settings.prep_mode", _) => "Balanced (default)".into(),
         ("settings.mirror_capture", "auto") => "Auto (NVIDIA default)".into(),
@@ -1461,10 +1612,172 @@ mod tests {
 
     #[test]
     fn typed_settings_model_exposes_all_definitions() {
-        assert_eq!(SETTINGS_MODEL.definitions().len(), 49);
-        assert_eq!(SETTINGS_MODEL.persisted().count(), 48);
+        assert_eq!(SETTINGS_MODEL.definitions().len(), 54);
+        assert_eq!(SETTINGS_MODEL.persisted().count(), 53);
         assert!(SETTINGS_MODEL.find("settings.fps").is_some());
         assert!(SETTINGS_MODEL.find("no.such.key").is_none());
+    }
+
+    #[test]
+    fn xb3_graphics_options_match_the_runtime_keys_and_default_off() {
+        let expected = [
+            (
+                "settings.xb3_ao_grid_fix",
+                SettingFile::NxrtIni,
+                "nvn",
+                "xb3_ao_grid_fix",
+                "Fix ambient occlusion grid",
+            ),
+            (
+                "settings.xb3_shadow_edge_fix",
+                SettingFile::NxrtIni,
+                "nvn",
+                "xb3_shadow_edge_fix",
+                "Fix jagged shadow edges",
+            ),
+            (
+                "settings.render_above_1080p",
+                SettingFile::ControlsIni,
+                "display",
+                "render_above_1080p",
+                "Render above 1080p",
+            ),
+            (
+                "settings.pin_scene_quality",
+                SettingFile::ControlsIni,
+                "display",
+                "pin_scene_quality",
+                "Pin scene quality",
+            ),
+        ];
+        for (id, file, section, key, name) in expected {
+            let def = find(id).unwrap();
+            assert_eq!(def.file, file);
+            assert_eq!(def.section, section);
+            assert_eq!(def.key, key);
+            assert_eq!(def.name, name);
+            assert_eq!(def.kind, SettingKind::Toggle);
+            assert_eq!(def.default, "0");
+            assert!(!def.toggle_checked(def.default));
+            assert!(def.toggle_checked("1"));
+            assert!(def.restart_required);
+            assert_eq!(def.restart_scope, Some("game"));
+            assert!(!def.rebuild_required);
+            for value in ["1", "true", "TRUE", "yes", "on"] {
+                assert_eq!(n(id, value), "1", "{id} {value}");
+                assert_eq!(def.prepare_write(value).unwrap(), "1", "{id} {value}");
+            }
+            for value in ["0", "false", "FALSE", "no", "off", "", "maybe"] {
+                assert_eq!(n(id, value), "0", "{id} {value}");
+            }
+            assert_eq!(def.prepare_write("true").unwrap(), "1");
+            assert_eq!(def.prepare_write("off").unwrap(), "0");
+            assert!(def.validate("maybe").is_err());
+        }
+        let ao = find("settings.xb3_ao_grid_fix").unwrap().tooltip;
+        assert!(ao.contains("faint checkerboard"));
+        assert!(ao.contains("ambient occlusion"));
+        assert!(ao.contains("floor"));
+        assert!(ao.contains("flat surfaces"));
+        assert!(ao.contains("after scaling"));
+        assert!(ao.contains("next game start"));
+        assert!(!ao.contains("more"));
+
+        let shadow = find("settings.xb3_shadow_edge_fix").unwrap().tooltip;
+        assert!(shadow.contains("single-pixel gaps"));
+        assert!(shadow.contains("shadow outlines"));
+        assert!(shadow.contains("next game start"));
+        assert!(!shadow.contains("more"));
+
+        let render = find("settings.render_above_1080p").unwrap().tooltip;
+        assert!(render.contains("Output resolution"));
+        assert!(render.contains("1440p"));
+        assert!(render.contains("4K"));
+        assert!(render.contains("restart the game"));
+        assert!(render.contains("F1 > Graphics > Render resolution"));
+        assert!(render.contains("above 1080p"));
+        assert!(render.contains("Console mode"));
+        assert!(render.contains("lower FPS"));
+        assert!(!render.contains("Host-renders"));
+        assert!(!render.contains("fixed scene"));
+        assert!(!render.contains("["));
+
+        let pin = find("settings.pin_scene_quality").unwrap().tooltip;
+        assert!(pin.contains("scene detail"));
+        assert!(pin.contains("shadow quality"));
+        assert!(pin.contains("does not change resolution"));
+        assert!(pin.contains("lower FPS"));
+        assert!(pin.contains("next game start"));
+        assert!(pin.contains("supported Xenoblade 3 build"));
+        assert!(pin.contains("compatibility check"));
+        assert!(pin.contains("normal scene quality"));
+        assert!(!pin.contains("hook"));
+        assert!(!pin.contains("restart"));
+        assert!(!pin.contains("["));
+    }
+
+    #[test]
+    fn controls_file_selection_accepts_only_default_relative_forms() {
+        assert!(controls_file_selection_is_standard("controls.ini"));
+        assert!(controls_file_selection_is_standard("./controls.ini"));
+        assert!(controls_file_selection_is_standard(" ./controls.ini "));
+        for value in [
+            "",
+            "Controls.ini",
+            "custom.ini",
+            "sub/controls.ini",
+            "../controls.ini",
+            "/controls.ini",
+            ".\\controls.ini",
+            "controls.ini/",
+        ] {
+            assert!(
+                !controls_file_selection_is_standard(value),
+                "{value:?} must be non-standard"
+            );
+        }
+    }
+
+    #[test]
+    fn play_controls_guard_respects_environment_precedence() {
+        assert!(play_controls_path_is_standard(None, None, None, None));
+        assert!(play_controls_path_is_standard(
+            Some("controls.ini"),
+            Some("./controls.ini"),
+            None,
+            None
+        ));
+        assert!(!play_controls_path_is_standard(
+            Some("custom.ini"),
+            Some("controls.ini"),
+            None,
+            None
+        ));
+        assert!(!play_controls_path_is_standard(
+            Some("controls.ini"),
+            Some("custom.ini"),
+            None,
+            None
+        ));
+        assert!(!play_controls_path_is_standard(
+            Some("controls.ini"),
+            Some("controls.ini"),
+            None,
+            Some("custom.ini")
+        ));
+        assert!(play_controls_path_is_standard(
+            Some("custom.ini"),
+            Some("custom.ini"),
+            Some("controls.ini"),
+            Some("other.ini")
+        ));
+        assert!(!play_controls_path_is_standard(
+            Some("controls.ini"),
+            Some("controls.ini"),
+            Some("custom.ini"),
+            Some("controls.ini")
+        ));
+        assert!(!play_controls_path_is_standard(None, None, Some(""), None));
     }
 
     #[test]
@@ -1624,6 +1937,23 @@ mod tests {
     }
 
     #[test]
+    fn upscaler_accepts_bilinear_off_and_labels_it() {
+        let def = find("settings.upscaler").unwrap();
+        assert_eq!(def.section, "dlss");
+        assert_eq!(def.key, "upscaler");
+        assert_eq!(def.default, "taau");
+        for value in ["taau", "fsr3", "dlss", "auto", "bilinear"] {
+            assert!(def.validate(value).is_ok(), "{value}");
+        }
+        assert_eq!(def.options().last(), Some(&"bilinear"));
+        assert_eq!(
+            option_label("settings.upscaler", "bilinear"),
+            "Off (no TAA, no upscaler)"
+        );
+        assert_eq!(option_label("settings.upscaler", "taau"), "taau");
+    }
+
+    #[test]
     fn renderer_controls_keep_auto_and_map_runtime_spellings() {
         let capture = find("settings.mirror_capture").unwrap();
         assert_eq!(capture.section, "nvn");
@@ -1679,6 +2009,21 @@ mod tests {
         assert_eq!(n("settings.audio_channels", "6"), "6");
         assert_eq!(n("settings.audio_channels", "3"), "2");
         assert_eq!(n("settings.audio_channels", ""), "2");
+    }
+
+    #[test]
+    fn bass_management_defaults_off_and_validates_as_a_toggle() {
+        let bass = find("settings.bass_management").unwrap();
+        assert_eq!(bass.section, "audio");
+        assert_eq!(bass.key, "bass_management");
+        assert_eq!(bass.kind, SettingKind::Toggle);
+        assert_eq!(bass.default, "0");
+        assert!(!bass.toggle_checked(bass.default));
+        assert!(bass.validate("1").is_ok());
+        assert!(bass.validate("on").is_ok());
+        assert!(bass.validate("maybe").is_err());
+        assert_eq!(bass.prepare_write("true").unwrap(), "1");
+        assert_eq!(bass.prepare_write("off").unwrap(), "0");
     }
 
     #[test]
@@ -1741,7 +2086,7 @@ mod tests {
     #[test]
     fn every_setting_and_config_registry_id_is_represented_once() {
         let ids: Vec<&str> = DEFINITIONS.iter().map(|def| def.id).collect();
-        assert_eq!(ids.len(), 49);
+        assert_eq!(ids.len(), 54);
         for (index, id) in ids.iter().enumerate() {
             assert!(
                 !ids[index + 1..].contains(id),
@@ -1767,6 +2112,7 @@ mod tests {
             "settings.vsync_cap",
             "settings.audio_device",
             "settings.audio_channels",
+            "settings.bass_management",
             "settings.out_latency",
             "settings.save_dir",
             "settings.controls",
@@ -1790,6 +2136,10 @@ mod tests {
             "settings.pbr_tex_override",
             "settings.pbr_tex_override_dir",
             "settings.pbr_workbench",
+            "settings.xb3_ao_grid_fix",
+            "settings.xb3_shadow_edge_fix",
+            "settings.render_above_1080p",
+            "settings.pin_scene_quality",
             "config.lang",
             "config.repo_dir",
             "config.game_dir",
@@ -1813,7 +2163,7 @@ mod tests {
                 .iter()
                 .filter(|def| def.file == SettingFile::ControlsIni)
                 .count(),
-            2
+            4
         );
     }
 
@@ -1823,7 +2173,7 @@ mod tests {
         assert!(dlss.latent);
         assert_eq!(dlss.file, SettingFile::Latent);
         assert!(dlss.prepare_write("C:/dlss").is_err());
-        assert_eq!(persisted().count(), 48);
+        assert_eq!(persisted().count(), 53);
     }
 
     #[test]

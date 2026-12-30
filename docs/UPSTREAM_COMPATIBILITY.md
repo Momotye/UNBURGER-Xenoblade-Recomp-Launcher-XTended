@@ -177,10 +177,12 @@ C++ and writes `build/native/install-manifest.json`.
   `[gfx] ui_language` when the launcher language changes. A version comparison is not a request
   to replace the user's configuration.
 - **Lift/link cache.** The native cache key covers the effective patched lift hash, compiler
-  identity, CPU, flags, headers, runtime ABI, stub sources, module list and install root. An IPS
-  install, removal or update changes the lift hash, so no object from the previous patch can be
-  paired with the new executable. Reuse requires the recorded artifact and the current inputs to
-  match; a mismatch reruns the step instead of trusting `status.json`.
+  identity, CPU variant, generated-code flags, headers, runtime ABI, stub sources, module list and
+  install root. A processor-variant change rebuilds the lifted objects and relinks without lifting
+  again; a variant the host cannot run is stale, and Play or native Linux headless preparation
+  rejects it. An IPS install, removal or update changes the lift hash, so no object from the
+  previous patch can be paired with the new executable. Reuse requires the recorded artifact and
+  the current inputs to match; a mismatch reruns the step instead of trusting `status.json`.
 - **Native manifests.** All four title build scripts call a thin `write_native_manifest.py` wrapper
   backed by `runtime-native/targets/shared/native_manifest_lib.py`; the Rust writers in
   `launcher-core::setup` compute the same native ELF document. Native Linux writes

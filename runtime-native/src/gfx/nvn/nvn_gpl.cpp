@@ -59,6 +59,7 @@
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/overlay.h"
+#include "nxrt/sched_place.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_keyfile.h"
 #include "nvn_pipeline.h"
@@ -80,13 +81,28 @@ struct Job {
     const ShaderInfo* st[3] = {};
     RasterKey r;
     bool fragment = false;      // the fragment shader part (r unused) instead of the pre-raster part
+    bool pruned = false;        // fragment part: the variant for a pass that attaches only the outputs in `attached`
+    uint32_t attached = 0;
     };
+
+struct VariantPair {
+    const ShaderInfo* st[3] = {};
+    uint32_t attached = 0;
+    bool operator<(const VariantPair& o) const {
+        if (st[0] != o.st[0]) return st[0] < o.st[0];
+        if (st[1] != o.st[1]) return st[1] < o.st[1];
+        if (st[2] != o.st[2]) return st[2] < o.st[2];
+        return attached < o.attached;
+    }
+};
 
 struct Entry {
     int state = 0;              // 1 building, 2 done (pipe may be null: the build failed)
     VkPipeline pipe = VK_NULL_HANDLE;
     void* owner = nullptr;      // the background thread building it (Windows thread handle), for the boost below
     std::atomic<bool> boosted{false};
+    bool variant_ahead = false; // built from a learned unattached-output subset guess
+    bool variant_counted = false;
 };
 
 std::mutex g_mu;
@@ -116,6 +132,19 @@ std::deque<Job> g_hot_q, g_cold_q;    // hot: programs a command buffer was reco
 PrepMode g_prep_mode = PrepMode::Balanced;
 int64_t g_cold_held_since_ns = 0;     // guarded by g_mu: when the cold lane first had to give way; 0 when it did not
 std::vector<RasterKey> g_rasters;
+// Unattached-output fragment variants learned at draws: output location mask -> attached subsets seen. The subset follows the
+// render pass, not the shader, so a new program with the same fragment outputs gets the variant built ahead; jobs stay in
+// the speculative cold lane and the learned state is bounded per mask and per session.
+constexpr size_t kMaxOutputSubsetMasks = 256;
+constexpr size_t kMaxSubsetsPerMask = 16;
+constexpr size_t kMaxQueuedVariantPairs = 4096;
+std::unordered_map<uint32_t, std::vector<uint32_t>> g_output_subsets;
+std::set<VariantPair> g_variant_queued;
+std::unordered_set<std::string> g_variant_keys;   // fragment part keys queued/built as learned subset variants
+bool g_output_subsets_enabled = true;
+bool g_covered_parts = false;
+size_t g_covered_parts_max = 256;
+size_t g_covered_parts_used = 0;
 // Defined with the prepare reader below: the raster states a recorded run used, appended to `out`, so the live set starts with them.
 void seed_key_file_rasters(std::vector<RasterKey>* out);
 std::deque<std::array<const ShaderInfo*, 3>> g_programs;   // the most recent programs, for the raster flags that show up later
@@ -437,15 +466,28 @@ VkPipeline get_part(const std::string& key, bool render, const std::function<VkP
             if (render) {
                 ++g_stats.parts_waited;
                 g_stats.wait_ms += ms_since(t0);
+                if (e.state == 2 && e.pipe && e.variant_ahead && !e.variant_counted) {
+                    e.variant_counted = true;
+                    ++g_stats.variants_used;
+                }
             }
             return e.state == 2 ? e.pipe : VK_NULL_HANDLE;
         }
-        if (render) ++g_stats.parts_hit;
+        if (render) {
+            ++g_stats.parts_hit;
+            if (e.pipe && e.variant_ahead && !e.variant_counted) {
+                e.variant_counted = true;
+                ++g_stats.variants_used;
+            }
+        }
         return e.pipe;
     }
     Entry& e = g_libs[key];
     e.state = 1;
-    if (!render) e.owner = self_handle();
+    if (!render) {
+        e.owner = self_handle();
+        if (g_variant_keys.count(key)) e.variant_ahead = true;
+    }
     lk.unlock();
     const auto t0 = Clock::now();
     VkPipeline p;
@@ -466,6 +508,7 @@ VkPipeline get_part(const std::string& key, bool render, const std::function<VkP
     lk.lock();
     e.pipe = p;
     e.state = 2;
+    if (!render && e.variant_ahead && !p) ++g_stats.variants_failed;
     if (render && ms > 8.0 && key[0] != 'V' && key[0] != 'O' && t_link_key) {      // g_mu is held here
         const std::array<const ShaderInfo*, 3> prog = {t_link_key->stage[0], t_link_key->stage[1], t_link_key->stage[2]};
         std::string act, pred;
@@ -522,15 +565,22 @@ void run_job(const Job& j) {
     if (!pl) {
         std::lock_guard<std::mutex> lk(g_mu);
         ++g_stats.jobs_no_layout;
+        if (j.pruned) ++g_stats.variants_failed;
         return;
     }
     GraphicsKey k;
     for (int i = 0; i < 3; ++i) k.stage[i] = j.st[i];
     if (!j.fragment) predict_int_attributes(k);
+    if (j.pruned) {                          // only which slots have an attachment decides the variant, not their formats
+        k.color_count = 8;
+        for (uint32_t i = 0; i < 8; ++i)
+            if ((j.attached >> i) & 1u) k.color_format[i] = VK_FORMAT_R8G8B8A8_UNORM;
+    }
     StageModules sm;
     if (!resolve_stage_modules(k, &sm)) {
         std::lock_guard<std::mutex> lk(g_mu);
         ++g_stats.jobs_no_modules;
+        if (j.pruned) ++g_stats.variants_failed;
         return;
     }
     {
@@ -538,7 +588,12 @@ void run_job(const Job& j) {
         ++g_stats.jobs_run;
     }
     if (j.fragment) {
-        get_part(fs_key(sm, *pl), false, [&] { return build_fs(sm.m[1], *pl); });
+        const std::string key = fs_key(sm, *pl);
+        if (j.pruned) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (!g_stop) g_variant_keys.insert(key);
+        }
+        get_part(key, false, [&] { return build_fs(sm.m[1], *pl); });
     } else {
         get_part(pre_key(sm, *pl, j.r), false, [&] { return build_pre(sm.m[0], sm.m[2], *pl, j.r); });
     }
@@ -580,6 +635,7 @@ PrepChoice pick_locked() {
 
 void worker_main() {
     log_set_thread_name("nvn-gpl");
+    nxrt::kernel::sched_apply_background_affinity();
     set_compile_thread_priority();
     for (;;) {
         Job j;
@@ -647,6 +703,7 @@ void worker_main() {
 
 void upgrade_main() {
     log_set_thread_name("nvn-gpl-up");
+    nxrt::kernel::sched_apply_background_affinity();
     set_compile_thread_priority();
     for (;;) {
         UpJob j;
@@ -701,6 +758,13 @@ void init_once() {
     g_cold = config_get_bool("nvn", "gpl_cold", true);
     g_cold_max = static_cast<size_t>(std::clamp<int64_t>(config_get_int("nvn", "gpl_cold_max", 16384), 0, 1000000));
     g_prep_mode = prep_mode_from_string(config_get_str("nvn", "prep_mode", "balanced"));
+    g_output_subsets_enabled = config_get_bool("nvn", "gpl_output_subsets", true);
+    g_covered_parts = config_get_bool("nvn", "gpl_covered_parts", false);
+    g_covered_parts_max = static_cast<size_t>(std::clamp<int64_t>(config_get_int("nvn", "gpl_covered_parts_max", 256), 0, 4096));
+    g_covered_parts_used = 0;
+    g_output_subsets.clear();
+    g_variant_queued.clear();
+    g_variant_keys.clear();
     {
         const std::string m = config_get_str("nvn", "gpl_upgrade", "whole");
         g_up_mode = (m == "off" || m == "false" || m == "0") ? UpMode::Off : (m == "lto") ? UpMode::Lto : UpMode::Whole;
@@ -755,6 +819,64 @@ void learn_raster(const RasterKey& r) {
     g_cv.notify_all();
 }
 
+// g_mu held. Queues the pruned fragment part of `prog` for `attached`, once per program and subset this session.
+bool queue_variant_locked(const std::array<const ShaderInfo*, 3>& prog, uint32_t attached) {
+    if (!g_output_subsets_enabled || !g_cold || g_stop || !prog[1]) return false;
+    VariantPair vp;
+    for (int i = 0; i < 3; ++i) vp.st[i] = prog[i];
+    vp.attached = attached;
+    if (g_variant_queued.size() >= kMaxQueuedVariantPairs || !g_variant_queued.insert(vp).second) {
+        ++g_stats.variants_skipped;
+        return false;
+    }
+    Job j;
+    for (int i = 0; i < 3; ++i) j.st[i] = prog[i];
+    j.fragment = j.pruned = true;
+    j.attached = attached;
+    g_cold_q.push_back(j);
+    ++g_stats.jobs;
+    ++g_stats.variants_queued;
+    return true;
+}
+
+// A draw attached only some of its fragment shader's outputs: programs with the same outputs get that variant ahead from now on,
+// and so do the recent ones. Only a draw whose fragment module is exactly the pruned variant teaches an attachment subset; draws
+// that also need the private-output, dual-source, integer-output or uint-sampler variant do not.
+void learn_output_subset(const GraphicsKey& key) {
+    if (!g_output_subsets_enabled || !g_cold) return;
+    uint32_t outputs = 0, attached = 0;
+    if (!key_fragment_prune_subset(key, &outputs, &attached)) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_stop) return;
+    auto it = g_output_subsets.find(outputs);
+    if (it == g_output_subsets.end()) {
+        if (g_output_subsets.size() >= kMaxOutputSubsetMasks) {
+            ++g_stats.variants_skipped;
+            return;
+        }
+        it = g_output_subsets.emplace(outputs, std::vector<uint32_t>{}).first;
+    }
+    std::vector<uint32_t>& subsets = it->second;
+    if (std::find(subsets.begin(), subsets.end(), attached) != subsets.end()) return;
+    if (subsets.size() >= kMaxSubsetsPerMask) {
+        ++g_stats.variants_skipped;
+        return;
+    }
+    subsets.push_back(attached);
+    ++g_stats.variants_learned;
+    size_t queued = 0;
+    for (const auto& p : g_programs) {
+        uint32_t pm = 0;
+        if (!fragment_output_mask(p[1], &pm) || pm != outputs) continue;
+        if (queue_variant_locked(p, attached)) ++queued;
+    }
+    trim_cold_locked();
+    publish_backlog_locked();
+    NXLOG_I(kTag, "fragment outputs %x drawn with only %x attached: that subset is built ahead from now on (%zu recent programs queued)",
+            outputs, attached, queued);
+    g_cv.notify_all();
+}
+
 }  // namespace
 
 void compile_pace_after_build() { pace_after_build(); }
@@ -802,11 +924,12 @@ void set_compile_thread_priority(bool background) {
         SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &st, sizeof st);
     }
 #else
-    // Native Linux: the same intent as below-normal priority. A thread's nice value is per thread on Linux, so the workers lose the
-    // CPU to the guest instead of the other way round. [nvn] compile_nice = 0 (the default) leaves the scheduler alone; a positive
-    // value raises the worker's niceness (lower priority) once, at thread start.
-    (void)background;
-    static const int nice_step = static_cast<int>(std::clamp<int64_t>(config_get_int("nvn", "compile_nice", 0), 0, 19));
+    // Native Linux: the same intent as below-normal priority for the background pipeline workers. A thread's nice value is per
+    // thread on Linux, so they lose the CPU to the guest instead of the other way round. [nvn] compile_nice = 5 (the default) raises
+    // the niceness once at thread start; 0 leaves the scheduler alone. Shader preparation passes background = false and keeps full
+    // speed.
+    if (!background) return;
+    static const int nice_step = static_cast<int>(std::clamp<int64_t>(config_get_int("nvn", "compile_nice", 5), 0, 19));
     if (nice_step > 0) {
         errno = 0;
         const int current = getpriority(PRIO_PROCESS, 0);
@@ -842,6 +965,13 @@ static void queue_program(const std::array<const ShaderInfo*, 3>& prog, bool fro
     g_stats.jobs += jobs.size();
     auto& q = front ? g_hot_q : g_cold_q;
     q.insert(q.end(), jobs.begin(), jobs.end());
+    uint32_t outputs = 0;
+    if (g_output_subsets_enabled && g_cold && fragment_output_mask(prog[1], &outputs)) {
+        if (auto it = g_output_subsets.find(outputs); it != g_output_subsets.end()) {
+            for (uint32_t attached : it->second) queue_variant_locked(prog, attached);
+            trim_cold_locked();
+        }
+    }
     if (!front) trim_cold_locked();
     publish_backlog_locked();
     g_cv.notify_all();
@@ -878,7 +1008,18 @@ void gpl_program_bound(const ShaderInfo* const stages[6]) {
     std::array<const ShaderInfo*, 3> prog = {stages[0], stages[1], stages[2]};
     std::lock_guard<std::mutex> lk(g_mu);
     ++g_stats.prog_bound;
-    if (g_stop || g_covered.count(prog) || !g_hot.insert(prog).second) return;
+    const bool covered = g_covered.count(prog) != 0;
+    if (covered) {
+        ++g_stats.prog_bound_covered;
+        // Off by default: a covered program's whole pipelines come from the key file. When enabled, its parts are queued
+        // like any other bound program, capped so the speculative extra work stays bounded.
+        if (!g_covered_parts || g_covered_parts_used >= g_covered_parts_max) return;
+    }
+    if (g_stop || !g_hot.insert(prog).second) return;
+    if (covered) {
+        ++g_covered_parts_used;
+        ++g_stats.covered_parts_queued;
+    }
     ++g_stats.prog_bound_new;
     if (g_seen.insert(prog).second) {
         g_programs.push_back(prog);
@@ -932,6 +1073,7 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
     r.clamp = key.depth_clamp;
     r.neg = key.depth_neg_one;
     learn_raster(r);
+    learn_output_subset(key);
     if (const std::vector<SpvIntSlot> ints = key_int_slots(key); !ints.empty()) g_pred_signed.store(ints[0].is_signed, std::memory_order_relaxed);
     StageModules sm;
     static const bool async = config_get_bool("nvn", "gpl_async", true);
@@ -1183,13 +1325,18 @@ void gpl_progress_log() {
             s.draw_part_ms, static_cast<unsigned long long>(s.parts_waited), s.wait_ms, static_cast<unsigned long long>(s.parts_hit), static_cast<unsigned long long>(s.link_failed),
             static_cast<unsigned long long>(s.upgrades_queued), static_cast<unsigned long long>(s.upgrades_done), s.upgrade_ms, static_cast<unsigned long long>(s.upgrades_taken),
             static_cast<unsigned long long>(s.upgrades_failed));
-    NXLOG_I(kTag, "libraries ahead: programs set %llu (covered by the key file %llu, new %llu), bound %llu (new %llu); jobs queued %llu, run %llu, "
-                  "no layout %llu, no modules %llu; draws deferred %llu for %llu parts; single-stage programs %llu; key-file keys queued %llu, run %llu",
+    NXLOG_I(kTag, "libraries ahead: programs set %llu (covered by the key file %llu, new %llu), bound %llu (new %llu, covered %llu, covered parts queued %llu); jobs queued %llu, run %llu, "
+                  "no layout %llu, no modules %llu; draws deferred %llu for %llu parts; single-stage programs %llu; key-file keys queued %llu, run %llu; "
+                  "subset variants learned %llu, queued %llu, used %llu, skipped %llu, failed %llu",
             static_cast<unsigned long long>(s.prog_set), static_cast<unsigned long long>(s.prog_covered), static_cast<unsigned long long>(s.prog_new),
-            static_cast<unsigned long long>(s.prog_bound), static_cast<unsigned long long>(s.prog_bound_new), static_cast<unsigned long long>(s.jobs),
+            static_cast<unsigned long long>(s.prog_bound), static_cast<unsigned long long>(s.prog_bound_new), static_cast<unsigned long long>(s.prog_bound_covered),
+            static_cast<unsigned long long>(s.covered_parts_queued), static_cast<unsigned long long>(s.jobs),
             static_cast<unsigned long long>(s.jobs_run), static_cast<unsigned long long>(s.jobs_no_layout), static_cast<unsigned long long>(s.jobs_no_modules),
             static_cast<unsigned long long>(s.draws_deferred), static_cast<unsigned long long>(s.parts_async), static_cast<unsigned long long>(s.prog_single),
-            static_cast<unsigned long long>(s.prebuild_jobs), static_cast<unsigned long long>(s.prebuild_run));
+            static_cast<unsigned long long>(s.prebuild_jobs), static_cast<unsigned long long>(s.prebuild_run),
+            static_cast<unsigned long long>(s.variants_learned), static_cast<unsigned long long>(s.variants_queued),
+            static_cast<unsigned long long>(s.variants_used), static_cast<unsigned long long>(s.variants_skipped),
+            static_cast<unsigned long long>(s.variants_failed));
 }
 
 void program_bound(const ShaderInfo* const stages[6]) { gpl_program_bound(stages); }
@@ -1846,6 +1993,10 @@ void gpl_shutdown() {
         g_hot.clear();
         g_covered.clear();
         g_rasters.clear();
+        g_output_subsets.clear();
+        g_variant_queued.clear();
+        g_variant_keys.clear();
+        g_covered_parts_used = 0;
         g_inited = false;
         g_enabled = false;
         g_on.store(false, std::memory_order_release);
@@ -1854,11 +2005,14 @@ void gpl_shutdown() {
         g_fail_streak = 0;
     }
     if (s.linked || s.parts_ahead || s.parts_at_draw)
-        NXLOG_I(kTag, "pipeline libraries: %llu pipelines linked (%.1f ms in all), parts built ahead %llu (%.0f ms on workers), at the draw %llu (%.1f ms), waited for %llu (%.1f ms), ready %llu, %llu link failures; upgrades queued %llu, built %llu (%.0f ms), taken %llu, failed %llu; %zu programs set, %zu raster variants",
+        NXLOG_I(kTag, "pipeline libraries: %llu pipelines linked (%.1f ms in all), parts built ahead %llu (%.0f ms on workers), at the draw %llu (%.1f ms), waited for %llu (%.1f ms), ready %llu, %llu link failures; upgrades queued %llu, built %llu (%.0f ms), taken %llu, failed %llu; %zu programs set, %zu raster variants; subset variants learned %llu, queued %llu, used %llu, skipped %llu, failed %llu; covered parts queued %llu",
                 static_cast<unsigned long long>(s.linked), s.link_ms, static_cast<unsigned long long>(s.parts_ahead), s.worker_ms, static_cast<unsigned long long>(s.parts_at_draw),
                 s.draw_part_ms, static_cast<unsigned long long>(s.parts_waited), s.wait_ms, static_cast<unsigned long long>(s.parts_hit), static_cast<unsigned long long>(s.link_failed),
                 static_cast<unsigned long long>(s.upgrades_queued), static_cast<unsigned long long>(s.upgrades_done), s.upgrade_ms, static_cast<unsigned long long>(s.upgrades_taken),
-                static_cast<unsigned long long>(s.upgrades_failed), n_programs_seen, n_rasters);
+                static_cast<unsigned long long>(s.upgrades_failed), n_programs_seen, n_rasters,
+                static_cast<unsigned long long>(s.variants_learned), static_cast<unsigned long long>(s.variants_queued),
+                static_cast<unsigned long long>(s.variants_used), static_cast<unsigned long long>(s.variants_skipped),
+                static_cast<unsigned long long>(s.variants_failed), static_cast<unsigned long long>(s.covered_parts_queued));
 }
 
 // Gauges (nxrt/gauge.h). Each callback takes the lock that guards what it counts; the callbacks are removed before those containers are destroyed.

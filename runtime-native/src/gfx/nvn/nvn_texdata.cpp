@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <utility>
 
 #include <nxrt/config.h>
 #include <nxrt/diag.h>
@@ -188,28 +189,53 @@ bool cache_write(const std::string& path, uint64_t key, const PreparedTexture& o
     return true;
 }
 
-// Reads the cache file of `key` into out.data. out.format, out.level and out.layers already hold what the file must describe;
-// a missing file is a quiet miss, a file of the wrong size, magic, key or layout (for example a truncated write) is ignored
-// with a warning, and the caller transcodes again.
-bool cache_read(const std::string& path, uint64_t key, PreparedTexture& out) {
+// An open cache file: the file is opened and stat'ed once and its fixed header read, and the same stream loads the payload
+// after the caller has decided on the output format and built its level table.
+struct CacheFile {
+    std::ifstream f;
+    std::string path;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t levels = 0, layers = 0;
+    uint64_t file_bytes = 0;
+};
+
+// Opens `path` once and validates the fixed part of the header of `key`. A missing or non-regular file is a quiet miss; a
+// file whose fixed header is short or has the wrong magic, version or key is also a quiet miss, and the caller transcodes again.
+bool cache_open(const std::string& path, uint64_t key, CacheFile& cf) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::is_regular_file(path, ec)) return false;
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
+    cf.f.open(path, std::ios::binary);
+    if (!cf.f) return false;
+    uint8_t head[kCacheHeadBytes];
+    if (!cf.f.read(reinterpret_cast<char*>(head), sizeof head)) return false;
+    if (std::memcmp(head, kCacheMagic, 4) != 0 || get32(head + 4) != kCacheVersion || get64(head + 8) != key) return false;
+    cf.path = path;
+    cf.format = static_cast<VkFormat>(get32(head + 16));
+    cf.levels = get32(head + 20);
+    cf.layers = get32(head + 24);
+    cf.f.seekg(0, std::ios::end);
+    const std::streamoff file_bytes = cf.f.tellg();
+    if (file_bytes < 0) return false;
+    cf.file_bytes = static_cast<uint64_t>(file_bytes);
+    return true;
+}
 
+// Validates the full header and exact size of an open cache file against out and reads the payload from the same stream.
+// out.format, out.level and out.layers already hold what the file must describe; a file of the wrong size, key or layout
+// (for example a truncated write) is ignored with a warning, and the caller transcodes again.
+bool cache_try_load(CacheFile& cf, uint64_t key, PreparedTexture& out) {
     const size_t head_bytes = kCacheHeadBytes + out.level.size() * kCacheLevelBytes;
     const uint64_t data_bytes = out.level.empty() ? 0 : out.level.back().offset + out.level.back().size;
-    f.seekg(0, std::ios::end);
-    const std::streamoff file_bytes = f.tellg();
-    f.seekg(0, std::ios::beg);
-    if (file_bytes < 0 || static_cast<uint64_t>(file_bytes) != head_bytes + data_bytes) {
-        NXLOG_W(kTag, "cache file %s has the wrong size (truncated?): ignored", path.c_str());
+    if (cf.file_bytes != head_bytes + data_bytes) {
+        NXLOG_W(kTag, "cache file %s has the wrong size (truncated?): ignored", cf.path.c_str());
         return false;
     }
 
+    cf.f.clear();
+    cf.f.seekg(0, std::ios::beg);
     std::vector<uint8_t> head(head_bytes);
-    if (!f.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head_bytes))) return false;
+    if (!cf.f.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head_bytes))) return false;
     const uint8_t* p = head.data();
     bool ok = std::memcmp(p, kCacheMagic, 4) == 0 && get32(p + 4) == kCacheVersion && get64(p + 8) == key &&
               get32(p + 16) == static_cast<uint32_t>(out.format) && get32(p + 20) == out.level.size() &&
@@ -221,12 +247,12 @@ bool cache_read(const std::string& path, uint64_t key, PreparedTexture& out) {
              get64(e + 12) == want.offset && get64(e + 20) == want.size;
     }
     if (!ok) {
-        NXLOG_W(kTag, "cache file %s does not match its key or the texture: ignored", path.c_str());
+        NXLOG_W(kTag, "cache file %s does not match its key or the texture: ignored", cf.path.c_str());
         return false;
     }
 
     out.data.resize(static_cast<size_t>(data_bytes));
-    if (!f.read(reinterpret_cast<char*>(out.data.data()), static_cast<std::streamsize>(data_bytes))) {
+    if (!cf.f.read(reinterpret_cast<char*>(out.data.data()), static_cast<std::streamsize>(data_bytes))) {
         out.data.clear();
         return false;
     }
@@ -415,13 +441,8 @@ uint64_t cache_key_of(uint64_t storage_size, const uint8_t* mem, const TexLayout
 
 // The VkFormat a cache file declares (magic, version and key checked), VK_FORMAT_UNDEFINED when there is no valid file.
 VkFormat cache_peek_format(const std::string& path, uint64_t key) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec)) return VK_FORMAT_UNDEFINED;
-    std::ifstream f(path, std::ios::binary);
-    uint8_t head[kCacheHeadBytes];
-    if (!f || !f.read(reinterpret_cast<char*>(head), sizeof head)) return VK_FORMAT_UNDEFINED;
-    if (std::memcmp(head, kCacheMagic, 4) != 0 || get32(head + 4) != kCacheVersion || get64(head + 8) != key) return VK_FORMAT_UNDEFINED;
-    return static_cast<VkFormat>(get32(head + 16));
+    CacheFile cf;
+    return cache_open(path, key, cf) ? cf.format : VK_FORMAT_UNDEFINED;
 }
 
 }  // namespace
@@ -587,6 +608,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     const VkFormat rgba8_format = fmt.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     bool entry_applies = false;   // the cache file of the key holds the output format the mode needs
     VkFormat entry_format = VK_FORMAT_UNDEFINED;   // the format a valid cache file of the key declares
+    CacheFile chosen_file;   // the usable entry opened once during the lookup, closed on return or when it is not used
     // [gfx] astc_quality (nvn_texdata.h). The cache entries of a texture are looked up at the high preset first (high mode), then at the fast preset; the first
     // valid entry the image can take is used. upgrade_*: no entry at the high preset exists, so the texture goes to the background upgrade.
     const AstcQuality aq = astc_quality();
@@ -611,12 +633,13 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
             for (int i = 0; i < nq && chosen < 0; ++i) {
                 cand[i].key = cache_key_of(t.storage_size, src_mem, L, geo, fmt, q[i]);
                 cand[i].path = bc7_cache_path(t, cand[i].key);
-                cand[i].ef = cache_peek_format(cand[i].path, cand[i].key);
+                CacheFile cf;
+                cand[i].ef = cache_open(cand[i].path, cand[i].key, cf) ? cf.format : VK_FORMAT_UNDEFINED;
                 filled = i + 1;
                 const VkFormat ef = cand[i].ef;
-                if (ef == rgba8_format && (want == VK_FORMAT_UNDEFINED || want == rgba8_format)) { mode = Mode::Rgba8; chosen = i; }
-                else if (ef == bc5_format && !fmt.srgb && (want == VK_FORMAT_UNDEFINED || want == bc5_format)) { mode = Mode::Bc5; chosen = i; }
-                else if (ef == bc7_format && (want == VK_FORMAT_UNDEFINED || want == bc7_format)) { mode = Mode::Bc7; chosen = i; }
+                if (ef == rgba8_format && (want == VK_FORMAT_UNDEFINED || want == rgba8_format)) { mode = Mode::Rgba8; chosen = i; chosen_file = std::move(cf); }
+                else if (ef == bc5_format && !fmt.srgb && (want == VK_FORMAT_UNDEFINED || want == bc5_format)) { mode = Mode::Bc5; chosen = i; chosen_file = std::move(cf); }
+                else if (ef == bc7_format && (want == VK_FORMAT_UNDEFINED || want == bc7_format)) { mode = Mode::Bc7; chosen = i; chosen_file = std::move(cf); }
             }
             entry_applies = chosen >= 0;
             const int use = entry_applies ? chosen : nq - 1;   // no usable entry: the fast preset's file is where a transcode goes
@@ -736,7 +759,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     const int quality = bc7 ? bc7_quality() : 0;
     (void)quality;
     if (entry_applies && !edit_make) {
-        if (cache_read(cache_file, key, out)) {
+        if (cache_try_load(chosen_file, key, out)) {
             out.from_cache = true;
             NXLOG_I(kTag, "texture %u: %s data from cache %s", t.id, mode == Mode::Bc5 ? "BC5" : mode == Mode::Rgba8 ? "RGBA8" : "BC7", cache_file.c_str());
             if (upgrade_possible && !edit_make) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());   // a fast entry served now; the high one is made behind

@@ -38,13 +38,16 @@ pub const NATIVE_WINDOWS_LOGS_REL: &str = "work/native-windows/logs";
 pub const NATIVE_WINDOWS_HARNESS_REL: &str = "work/native-windows/harness";
 /// The Xenoblade 2 Switch 2 upgrade pack is not add-on content.
 const XB2_NS2_UPGRADE_PACK_ID: &str = "0100e95004039062";
-/// The shared base set carries Xenoblade 2's own control-data facts. Another title's runtime
-/// profile supplies its display version and supported-language mask; injecting these keys would
-/// replace those facts. Xenoblade 1 Definitive Edition enforces display version 2.0.0 against
-/// its add-on's `dlcver.bin` and raises 2162-0102 when `GetDisplayVersion` disagrees.
-const XC2_TITLE_BASE_ENV_KEYS: [&str; 2] = [
+/// The shared base set carries Xenoblade 2's own launch settings. Another title supplies its own
+/// display version and supported-language mask; injecting these keys would replace those facts.
+/// Xenoblade 1 Definitive Edition enforces display version 2.0.0 against its add-on's
+/// `dlcver.bin` and raises 2162-0102 when `GetDisplayVersion` disagrees.
+/// `NXRT_NVN_QUAD_SPLIT` subdivides Xenoblade 2's large cloud-sea quads; on the other titles it
+/// turns ordinary quads into thousands of triangles.
+const XC2_TITLE_BASE_ENV_KEYS: [&str; 3] = [
     "NXRT_TITLE_DISPLAY_VERSION",
     "NXRT_TITLE_SUPPORTED_LANGUAGES",
+    "NXRT_NVN_QUAD_SPLIT",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,7 +163,7 @@ fn game_from_manifest_name(name: &str) -> Option<GameKind> {
     }
 }
 
-/// True when the native Windows manifest's recorded `lift`, `link` and embedded manifest copy
+/// Verify that the native Windows manifest's recorded `lift`, `link` and embedded manifest copy
 /// agree with the shared `build/install-manifest.json` for the title's profile modules.
 fn manifest_lift_matches_shared(
     install_root: &Path,
@@ -349,6 +352,7 @@ pub fn native_ready(install_root: &Path, game: GameKind) -> bool {
     match crate::platform::persistence::read_windows_install_manifest(install_root) {
         Ok(manifest) => {
             manifest.game == crate::setup::native_windows::manifest_game(game)
+                && crate::setup::native_windows::windows_cpu_variant_runs_here(&manifest.cpu)
                 && install_root.join(&manifest.artifact.path) == executable
                 && manifest.verify_on_disk(install_root).is_ok()
                 && manifest_lift_matches_shared(install_root, game, &manifest).is_ok()

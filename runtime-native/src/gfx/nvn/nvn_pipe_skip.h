@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <string_view>
 
+#include "nxrt/config.h"
+
 namespace nxrt::nvn::be::gpu {
 
 enum class PipeSkip : uint8_t { Recent, Any, All, Never };
@@ -74,6 +76,48 @@ inline bool pipe_skip_may_defer(PipeSkip mode, uint32_t display_w, uint32_t disp
     }
     if (mode == PipeSkip::Any) return recent > 0;
     return every_attached_is_reusable && attached > 0;
+}
+
+// The main draw skips only with an explicit valid [nvn] pipe_skip opt-in. A missing or empty key, "never", "off", "0"
+// and any other unknown word keep the pipeline Required, so the default path builds synchronously.
+struct PipeSkipMainDraw {
+    bool enabled = false;
+    PipeSkip mode = PipeSkip::Never;
+};
+
+inline PipeSkipMainDraw pipe_skip_main_draw_from_value(bool configured, std::string_view value) {
+    if (!configured || value.empty()) return {};
+    if (value == "recent") return {true, PipeSkip::Recent};
+    if (value == "any") return {true, PipeSkip::Any};
+    if (value == "all") return {true, PipeSkip::All};
+    return {};
+}
+
+inline PipeSkipMainDraw pipe_skip_main_draw_from_config() {
+    const bool configured = nxrt::config_has("nvn", "pipe_skip");
+    if (!configured) return {};
+    const std::string value = nxrt::config_get_str("nvn", "pipe_skip", "");
+    return pipe_skip_main_draw_from_value(true, value);
+}
+
+struct PipeSkipMainDrawFacts {
+    bool configured = false;
+    std::string_view value;
+    bool storage_writes = false;       // the program writes storage buffers or storage images
+    bool transform_feedback = false;   // stream-out writes or a stream-out pipeline
+    bool occlusion_query = false;      // an occlusion query is active or wraps this draw
+    bool counter_query = false;        // a primitive counter window query is active
+    bool cpu_readback_target = false;  // an attached colour target is copied back to CPU-readable pool storage
+};
+
+// A main draw with a required side effect is never skipped: its storage writes, stream-out writes, query counts or
+// CPU-readback target writes must still happen. Only an ordinary draw covered by the explicit pipe_skip opt-in may
+// be deferred.
+inline bool pipe_skip_main_draw_may_defer(const PipeSkipMainDrawFacts& facts) {
+    if (facts.storage_writes || facts.transform_feedback || facts.occlusion_query || facts.counter_query ||
+        facts.cpu_readback_target)
+        return false;
+    return pipe_skip_main_draw_from_value(facts.configured, facts.value).enabled;
 }
 
 }  // namespace nxrt::nvn::be::gpu

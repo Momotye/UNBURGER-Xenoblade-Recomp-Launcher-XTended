@@ -480,11 +480,10 @@ NXTEST(clears_record_colour_bits_and_targets) {
         CHECK_EQ(p.value, 0xDEADBEEFu);
     }
     CHECK(w.at_end());
-    // the three texture clears hold their textures
-    CHECK_EQ(w.list->held.size(), 3u);
+    // the three texture clears hold each distinct texture once (the repeated texture is deduplicated)
+    CHECK_EQ(w.list->held.size(), 2u);
     CHECK(w.list->held[0].get() == static_cast<Obj*>(g.th));
     CHECK(w.list->held[1].get() == static_cast<Obj*>(g.th2));
-    CHECK(w.list->held[2].get() == static_cast<Obj*>(g.th));
 }
 
 NXTEST(copies_record_regions_strides_and_holds) {
@@ -581,8 +580,10 @@ NXTEST(copies_record_regions_strides_and_holds) {
     }
     CHECK(w.at_end());
     CHECK_EQ(w.list->record_count, 8u);
-    // holds: buffer-to-texture 1, texture-to-buffer 1, texture-to-texture 2, four downsamples 2 each
-    CHECK_EQ(w.list->held.size(), 12u);
+    // holds: the records use two textures, each held once (duplicates are deduplicated)
+    CHECK_EQ(w.list->held.size(), 2u);
+    CHECK(w.list->held[0].get() == static_cast<Obj*>(g.th));
+    CHECK(w.list->held[1].get() == static_cast<Obj*>(g.th2));
 }
 
 NXTEST(uniform_update_copies_its_data_and_clamps_size) {
@@ -690,7 +691,7 @@ NXTEST(counters_barrier_sync_and_events) {
         CHECK_EQ(p.value, 0x77u);
     }
     CHECK(w.at_end());
-    CHECK_EQ(w.list->held.size(), 4u);   // fence, wait on the sync, signal on the event, wait on the event: one hold each
+    CHECK_EQ(w.list->held.size(), 2u);   // fence/wait use one sync, signal/wait use one event; each is held once
 }
 
 // Op::FenceSync is armed only when the replay reaches it, which is after nvnQueueSubmitCommands has

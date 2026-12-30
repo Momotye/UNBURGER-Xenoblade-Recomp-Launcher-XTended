@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace nxrt::display_plan {
 
@@ -18,6 +20,8 @@ constexpr int kUltrawideMaxWidth = 3840;
 constexpr int kUltrawideMaxHeight = 2160;
 constexpr int kUltrawideMinWidth = 640;
 constexpr int kUltrawideMinHeight = 360;
+constexpr int kHandheldBaseWidth = 1920;
+constexpr int kHandheldBaseHeight = 1080;
 constexpr double kAspectWideThreshold = 1.85;
 constexpr double kAspectTallThreshold = 1.72;
 
@@ -31,6 +35,30 @@ inline bool non_16_9_aspect(int width, int height) {
     if (width <= 0 || height <= 0) return false;
     const double aspect = static_cast<double>(width) / static_cast<double>(height);
     return aspect > kAspectWideThreshold || aspect < kAspectTallThreshold;
+}
+
+// True when [am] operation_mode selects handheld mode. Any other value is docked.
+inline bool is_handheld_mode(std::string_view operation_mode) {
+    static constexpr std::string_view kHandheld = "handheld";
+    if (operation_mode.size() != kHandheld.size()) return false;
+    for (size_t i = 0; i < kHandheld.size(); ++i) {
+        char ch = operation_mode[i];
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
+        if (ch != kHandheld[i]) return false;
+    }
+    return true;
+}
+
+// The render intent base in handheld mode. Xenoblade 2 ignores the docked mode table and the
+// docked [am] resolution there: the engine rebuilds the 3D view at 1280x720, upscales it to
+// 1920x1080, and crops the window to 1920x1080. Docked ultrawide, native_res and res_class
+// overrides are not applied.
+inline Size handheld_render_base() { return {kHandheldBaseWidth, kHandheldBaseHeight}; }
+
+// True when a live resolution change should switch to the non-16:9 engine path: ultrawide is
+// auto, the output aspect is outside the 16:9 band, and the operation mode is docked.
+inline bool live_ultrawide_wanted(bool handheld, bool ultrawide_auto, int out_w, int out_h) {
+    return !handheld && ultrawide_auto && non_16_9_aspect(out_w, out_h);
 }
 
 // The base and output size for a non-16:9 window: proportionally capped at 3840x2160, with the width

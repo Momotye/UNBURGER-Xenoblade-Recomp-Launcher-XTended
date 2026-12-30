@@ -23,6 +23,9 @@ or Steam Deck-specific build exists. The upstream pin remains
   disabled; compatible caches with optional pipeline prewarm or maintenance pending remain
   playable. A failed required check names the missing step. A pending launcher update does not
   block a run. The download and install services refuse to run while a game is considered active.
+- Play starts the installed executable and does not rebuild or relink it. On native Linux, the
+  existing-install preview does not check whether the installed runtime link needs rebuilding;
+  Setup does when it runs.
 - The launcher has no live "game is running" detector outside its own services. A game started
   outside the launcher does not block Setup, updates or a second Play session in another process.
 
@@ -93,9 +96,48 @@ or Steam Deck-specific build exists. The upstream pin remains
   launch plans and the shader prefill export `NXRT_NVN_FRONT_FACE_MODE=2` (no flip), and the
   Xenoblade X adapter sets the same value as a title default without an environment
   override. Do not confuse the runtime default with the title values.
-- Xenoblade 3 caps its fixed internal scene at 1920x1080. Higher render-quality presets may
-  therefore share the same internal resolution, even at a higher output resolution. The cap
-  preserves the title's reconstruction pipeline.
+- Xenoblade 3 caps its fixed internal scene at 1920x1080 by default. Higher render-quality presets
+  may therefore share the same internal resolution, even at a higher output resolution. The cap
+  preserves the title's reconstruction pipeline. The F1 Display option `[display] render_above_1080p`
+  is an explicit opt-in (off by default, applies after a restart): on a verified Xenoblade 3 build
+  it lets the host render that fixed scene and its half and quarter targets at the selected
+  render-quality size, including a smaller rendered scene after a live switch to a lower preset.
+  Changing render-quality presets then applies live in both directions; the overlay and F1 preview
+  report the rendered scene extent. The opt-in is inactive in console mode or on a build id or
+  scene hook mismatch, leaves the other titles unchanged, and costs more GPU time at higher sizes.
+  Above 1080p the ambient-occlusion grid and shadow-edge passes still use their 1080p sampling
+  layout unless the corresponding shader-fix opt-ins are enabled, so the AO grid can look coarser
+  and shadow edges can show gaps without them; the host-scaled path is supported on NVIDIA GPUs and
+  has not been tested on AMD or other Vulkan drivers. Frame limits above 60 fps are opt-in, apply
+  only when the title's verified hook sites and main build id match, and fall back to 60 fps
+  otherwise; at limits above 60, films remain at 60 fps while an explicit 30 fps limit applies to
+  films too. The optional scene-quality pin holds the title's highest quality level at extra GPU
+  cost in heavy scenes without changing the render resolution.
+- Xenoblade 3 floors the guest scene it builds at 0.5x of the output (its DLSS network requires
+  at least that scale), but that floor does not limit host scaling: when
+  `[display] render_above_1080p` is enabled, a live 1/3 preset draws the published 1920x1080 guest
+  scene at a 1/3 host share (853x480 at 2560x1440 output, for example). The upscaler selects its
+  3x Ultra Performance mode for that ratio, and the exact input size must be one the driver supports
+  for that mode; if the SDK rejects the size (for example as outside the mode's range), `run_sdk()`
+  returns false and the built-in temporal upscaler handles that frame when available. The fixed-scene
+  target match accepts only exact guest widths at the full, 1/2 and 1/4 sizes, with target height
+  from the aligned height through 7 rows above it; a guest that builds a half or quarter target at
+  a different width is not matched and follows the ordinary size rule.
+- `[nvn] xb3_ao_grid_fix` and `[nvn] xb3_shadow_edge_fix` are experimental Xenoblade 3
+  fragment-shader rewrites, both off by default. They apply only to the exact Xenoblade 3 3.0.0
+  title (title id, version and program id) and the fixed sets of matching fragment shader hashes:
+  eight for the AO gather-grid rewrite and sixteen for the shadow-edge rewrite. Other titles,
+  shader stages and hashes are unchanged. A matching shader without the expected variable, type
+  and control-flow shape is left unchanged and logs why; no partial rewrite is applied. The
+  rewrites change only the in-memory SPIR-V, leaving shader cache `.spv` files and the preload pack
+  raw. The effective toggles are frozen when the game session starts, before preload, normal load
+  or on-demand install; changing a switch in the F1 Graphics page or nxrt.ini takes effect after a
+  restart, so shaders from one session never mix old and new decisions. The F1 Graphics page lists
+  both switches on the exact Xenoblade 3 3.0.0 title without advanced options, showing the
+  per-session outcome (off, waiting for a matching shader, applied to matching shaders, no matching
+  shader patched, or partly applied) and a saved pending change; it does not verify displayed
+  pixels. The checks are not a general SPIR-V validator; shaders outside those
+  shapes are declined, and the visual result on a retail scene is not verified in this build.
 - Xenoblade X uses a guest 3D scene of up to 1920x1080 and may lower it through its own
   dynamic resolution. The NVN back end scales the scene the title builds, so the effective host
   render extent can exceed 1920x1080. When DLSS or FSR 3 is selected and the runtime recognises the
