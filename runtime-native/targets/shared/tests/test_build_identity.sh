@@ -427,10 +427,13 @@ finally:
 abi = {"version": 3, "sha256": "aa"}
 lift = {"tool": "t", "modules": {}}
 compiler = {"identity": "c"}
-base = M.link_hash("xc2ns2", abi, "bb", None, lift, compiler, {})
-fma = M.link_hash("xc2ns2", abi, "bb", None, lift, compiler, {}, cpu_variant=M.CPU_VARIANT_FMA)
+base = M.link_hash("xc2ns2", abi, "bb", None, lift, compiler, [])
+fma = M.link_hash("xc2ns2", abi, "bb", None, lift, compiler, [], cpu_variant=M.CPU_VARIANT_FMA)
 assert base != fma
-assert fma == M.link_hash("xc2ns2", abi, "bb", None, lift, compiler, {}, cpu_variant=M.CPU_VARIANT_FMA)
+assert fma == M.link_hash("xc2ns2", abi, "bb", None, lift, compiler, [], cpu_variant=M.CPU_VARIANT_FMA)
+one = M.link_hash("xc2ns2", abi, "bb", None, lift, compiler, [{"name": "p.diff", "sha256": "11"}])
+two = M.link_hash("xc2ns2", abi, "bb", None, lift, compiler, [{"name": "p.diff", "sha256": "22"}])
+assert base != one and one != two
 PY
 ok "Python CPU variant validation, flags and link hash"
 

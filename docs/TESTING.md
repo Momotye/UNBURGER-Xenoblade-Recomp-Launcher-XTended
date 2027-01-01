@@ -184,6 +184,18 @@ build directory, verifies the dependency closure and recovers a deleted archive:
 runtime-native/tests/native_runtime_prepare.sh
 ```
 
+The packaged runtime source mirror has a separate hermetic regression that creates two synthetic
+mount paths and a minimal CMake/Ninja project under a temporary directory:
+
+```bash
+runtime-native/tests/runtime_source_mirror.sh
+```
+
+It checks unchanged mounts, changed files with older or identical package timestamps, tampered and
+interrupted mirror recovery, source rejection, explicit build directory and source checkout
+behaviour, and the shared preparation and link lock. It does not touch a real package mount or the
+managed runtime tree.
+
 The four-title hermetic build fixtures under `runtime-native/targets/shared/tests/` cover fresh
 and unchanged preparations, runtime implementation/header changes, generated-source changes,
 compiler configuration changes, explicit and automatic parallelism, recovery of unverified
@@ -329,12 +341,18 @@ Production boot and overlay patch wiring is checked from the repository root.
 `test_windows_boot_source.py`, which checks the Windows CMake helper generates a build-tree copy in
 the maintained patch order; `test_windows_nav_source.py` does the same for the XC2 navigation
 overlay helper and checks that missing inputs or a missing Python interpreter fail configuration.
-Both checks need `cmake` and Python 3 on `PATH`:
+`test_windows_frame_sources.py` does the same for the Xenoblade 2 frame-rate boot helper and the
+frame-menu party-switch helper, and rejects a missing frame-policy header.
+`test_xc2_patch_wiring.py` checks the XC2 patch inputs, generated source wiring and header include
+paths in both production builds, and exercises the applier's missing-patch and mismatch failures.
+The CMake checks need `cmake` and Python 3 on `PATH`:
 
 ```bash
 runtime-native/targets/xc3ns2/native/tests/test_boot_patches.sh
 PYTHONDONTWRITEBYTECODE=1 python3 -B \
   runtime-native/targets/xc2ns2/native/tests/test_windows_nav_source.py
+PYTHONDONTWRITEBYTECODE=1 python3 -B \
+  runtime-native/targets/xc2ns2/native/tests/test_windows_frame_sources.py
 ```
 
 ### Native Windows host validation

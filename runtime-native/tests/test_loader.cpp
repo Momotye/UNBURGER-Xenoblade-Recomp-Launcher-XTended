@@ -432,3 +432,84 @@ NXTEST(tlsdesc_and_irelative_relocations) {
     CHECK_EQ(peek64(g_irel_slot_addr), g_order_check_addr);
     reset();
 }
+
+// A pinned read is tied to the loaded module instance: it follows mutated memory, rejects a
+// different name, base or range, and goes invalid when that instance unloads. A module loaded
+// again at the same name and address gets a new token; the old token never reads its memory.
+NXTEST(pinned_readable_word_tracks_the_module_instance) {
+    reset();
+    module_provide_data("hle_data_import", reinterpret_cast<uint64_t>(&g_host_data));
+    hle_register("hle_add", host_hle_add);
+    LoadOptions opt;
+    opt.name = "main";
+    opt.base = mem::kMainBase;
+    std::string err;
+    Module* m = module_load_file(kFull, opt, &err);
+    if (!m) std::printf("    load error: %s\n", err.c_str());
+    REQUIRE(m);
+    REQUIRE(module_link_all());
+    const uint64_t base = m->base();
+    const uint64_t at = base + kValues;
+    uint64_t token = 0;
+    CHECK(module_pin_readable_range("main", base, at, sizeof(uint32_t), &token) == ModulePin::Pinned);
+    REQUIRE(token != 0);
+    *reinterpret_cast<uint32_t*>(at) = 0x11111111u;
+    uint32_t word = 0;
+    CHECK(module_read_pinned_u32(token, "main", base, at, &word));
+    CHECK_EQ(word, 0x11111111u);
+    *reinterpret_cast<uint32_t*>(at) = 0x22222222u;
+    word = 0;
+    CHECK(module_read_pinned_u32(token, "main", base, at, &word));
+    CHECK_EQ(word, 0x22222222u);
+
+    uint64_t other_token = 0x5a5a;
+    CHECK(module_pin_readable_range("other", base, at, sizeof(uint32_t), &other_token) == ModulePin::Missing);
+    CHECK_EQ(other_token, 0u);
+    other_token = 0x5a5a;
+    CHECK(module_pin_readable_range("main", base + mem::kPage, at, sizeof(uint32_t), &other_token) == ModulePin::Unreadable);
+    CHECK_EQ(other_token, 0u);
+    other_token = 0x5a5a;
+    CHECK(module_pin_readable_range("main", base, base + 0x1800, 4, &other_token) == ModulePin::Unreadable);   // gap between PT_LOAD segments
+    CHECK_EQ(other_token, 0u);
+    other_token = 0x5a5a;
+    CHECK(module_pin_readable_range("main", base, base + 0x4ffc, 8, &other_token) == ModulePin::Unreadable);   // crosses a segment end
+    CHECK_EQ(other_token, 0u);
+    other_token = 0x5a5a;
+    CHECK(module_pin_readable_range("main", base, at, 0, &other_token) == ModulePin::Unreadable);
+    CHECK_EQ(other_token, 0u);
+    other_token = 0x5a5a;
+    CHECK(module_pin_readable_range("main", base, ~uint64_t{0} - 1, 4, &other_token) == ModulePin::Unreadable);
+    CHECK_EQ(other_token, 0u);
+    CHECK(module_pin_readable_range("main", base, at, 4, nullptr) == ModulePin::Unreadable);
+
+    const uint32_t sentinel = 0xdeadbeefu;
+    word = sentinel;
+    CHECK(!module_read_pinned_u32(token, "other", base, at, &word));
+    CHECK(!module_read_pinned_u32(token, "main", base + mem::kPage, at, &word));
+    CHECK(!module_read_pinned_u32(token, "main", base, base + 0x1800, &word));
+    CHECK(!module_read_pinned_u32(token, "main", base, at, nullptr));
+    CHECK(!module_read_pinned_u32(token, "main", base, ~uint64_t{0} - 1, &word));
+    CHECK(!module_read_pinned_u32(0, "main", base, at, &word));
+    CHECK_EQ(word, sentinel);
+
+    modules_unload_all();
+    word = sentinel;
+    CHECK(!module_read_pinned_u32(token, "main", base, at, &word));
+    CHECK_EQ(word, sentinel);
+    module_provide_data("hle_data_import", reinterpret_cast<uint64_t>(&g_host_data));
+    Module* m2 = module_load_file(kFull, opt, &err);
+    if (!m2) std::printf("    reload error: %s\n", err.c_str());
+    REQUIRE(m2);
+    REQUIRE(module_link_all());
+    CHECK_EQ(m2->base(), base);
+    *reinterpret_cast<uint32_t*>(base + kValues) = 0x33333333u;
+    CHECK(!module_read_pinned_u32(token, "main", base, at, &word));
+    CHECK_EQ(word, sentinel);
+    uint64_t next_token = 0;
+    CHECK(module_pin_readable_range("main", base, at, sizeof(uint32_t), &next_token) == ModulePin::Pinned);
+    REQUIRE(next_token != 0);
+    CHECK(next_token != token);
+    CHECK(module_read_pinned_u32(next_token, "main", base, at, &word));
+    CHECK_EQ(word, 0x33333333u);
+    reset();
+}

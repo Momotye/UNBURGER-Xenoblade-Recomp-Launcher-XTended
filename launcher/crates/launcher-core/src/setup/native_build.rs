@@ -419,7 +419,7 @@ pub(crate) fn verify_script_manifest_build_fields(
     lift: &Value,
     abi: &Value,
     stub: &str,
-    nav_patch: Option<&Value>,
+    upstream_patches: Option<&Value>,
     closure: &str,
     compiler_identity: &str,
     link: &str,
@@ -439,9 +439,9 @@ pub(crate) fn verify_script_manifest_build_fields(
     if manifest.get("stub").and_then(Value::as_str) != Some(stub) {
         return Err(mismatch("stub"));
     }
-    if let Some(expected) = nav_patch {
-        if manifest.get("nav_patch") != Some(expected) {
-            return Err(mismatch("nav_patch"));
+    if let Some(expected) = upstream_patches {
+        if manifest.get("upstream_patches") != Some(expected) {
+            return Err(mismatch("upstream_patches"));
         }
     }
     if manifest.get("closure").and_then(Value::as_str) != Some(closure) {
@@ -477,11 +477,15 @@ pub(crate) fn verify_executable_bytes_unchanged(exe: &Path, expected: &[u8]) -> 
 /// Relative path of the executed build script inside the launcher source tree.
 pub const NATIVE_BUILD_SCRIPT_REL: &str =
     "runtime-native/targets/xc2ns2/native/build_native_boot.sh";
-/// The maintained upstream nav-overlay patch the XC2 build script applies. Its result
-/// (`xc2_nav_overlay.cpp`) is compiled into the ELF, so the patch participates in the link
-/// fingerprint exactly as the standalone `write_native_manifest.py` records it.
-pub const NATIVE_NAV_PATCH_REL: &str =
-    "targets/xc2ns2/native/patches/xc2_nav_overlay-ui-language.diff";
+/// The maintained upstream patches the XC2 build applies to generated copies of the vendored
+/// sources. The generated files are compiled into the ELF, so the patch hashes participate in the
+/// link fingerprint exactly as the standalone `write_native_manifest.py` records them. The list is
+/// in file-name order, which is the order the Python writer sorts the `upstream_patches` array in.
+pub const NATIVE_UPSTREAM_PATCH_RELS: [&str; 3] = [
+    "targets/xc2ns2/native/patches/xc2_boot-frame-rate.diff",
+    "targets/xc2ns2/native/patches/xc2_nav_overlay-ui-language.diff",
+    "targets/xc2ns2/native/patches/xc2_party_switch-frame-menu.diff",
+];
 
 /// The shared runtime archives `build_native_boot.sh` links into `xc2_boot`, in its own order.
 /// The names are the script's `RUNTIME_ARCHIVES`; the directory is [`native_runtime_build_dir`].
@@ -499,9 +503,9 @@ pub const NATIVE_RUNTIME_ARCHIVES: [&str; 8] = [
 /// The upstream translation units the XC2 build script compiles into the boot (`boot_sources`).
 /// The four game-half sources of the enhancement groups are part of the same set: the boot
 /// includes their headers and calls into them, so a source missing from this list is silently
-/// absent from the ELF and the feature disappears without a link error. The nav overlay is the
-/// generated copy of `xc2_nav_overlay.cpp`; the maintained patch that produces it is hashed
-/// separately under `target/patches`.
+/// absent from the ELF and the feature disappears without a link error. The boot body, the nav
+/// overlay and the party-switch body are generated copies of the vendored sources; the maintained
+/// patches that produce them are hashed separately under `target/patches`.
 pub const NATIVE_BOOT_UPSTREAM_SOURCES: [&str; 17] = [
     "xc2_boot.cpp",
     "x2_opus301.cpp",
@@ -1109,27 +1113,38 @@ pub fn native_stub_hash(upstream: &Path) -> String {
     hash_named_files(&mut pairs)
 }
 
-/// The `nav_patch` entry of the XC2 `link` payload and manifest document.
+/// The `upstream_patches` entry of the XC2 `link` payload and manifest document.
 ///
-/// The Python writer records `{"name": <file name>, "sha256": <sha256_of_file>}` when `--nav-patch`
-/// is passed, and `{}` when it is not. The launcher runs the same script with the maintained patch,
-/// so it must record the same shape or its `link` (and the manifest it writes after the script) would
-/// silently stop covering the patch. A missing file is `{}`, the same "no patch" entry, so a
-/// fixture without the patch and a checkout that omits it still agree with the Python writer.
-pub fn nav_patch_payload(runtime_native: &Path) -> Value {
-    let path = runtime_native.join(NATIVE_NAV_PATCH_REL);
-    match fs::read(&path) {
-        Ok(bytes) => {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            let mut hasher = Sha256::new();
-            hasher.update(&bytes);
-            json!({ "name": name, "sha256": format!("{:x}", hasher.finalize()) })
-        }
-        Err(_) => json!({}),
+/// The Python writer records `{"name": <file name>, "sha256": <sha256_of_file>}` for each
+/// `--upstream-patch` it is given, sorted by file name, and `[]` when none is given. The launcher
+/// runs the same script with the maintained patches, so it must record the same shape or its `link`
+/// (and the manifest it writes after the script) would silently stop covering them. A missing file
+/// is omitted, so a fixture without patches and a checkout that omits them still agree with the
+/// Python writer; the build scripts reject a missing maintained patch before compiling.
+pub fn upstream_patches_payload(runtime_native: &Path) -> Value {
+    let mut entries = Vec::new();
+    for rel in NATIVE_UPSTREAM_PATCH_RELS {
+        let path = runtime_native.join(rel);
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        entries.push(json!({
+            "name": name,
+            "sha256": format!("{:x}", hasher.finalize()),
+        }));
     }
+    entries.sort_by(|left, right| {
+        left.get("name")
+            .and_then(Value::as_str)
+            .cmp(&right.get("name").and_then(Value::as_str))
+    });
+    Value::Array(entries)
 }
 /// Serialize `value` like Python's `json.dumps(sort_keys=True)` with default separators.
 ///
@@ -1341,15 +1356,15 @@ pub fn native_compiler_identity_from_env() -> Value {
 
 /// Compute the native `link` hash from the same payload the pinned Python writer uses.
 ///
-/// The XC2 payload is `{abi, cpu, stub, lift, nav_patch, compiler}`; `nav_patch` is what makes a
-/// change to the maintained nav-overlay patch change the fingerprint (the patch is compiled into
-/// the ELF), and the compiler identity forces a relink after a toolchain change.
+/// The XC2 payload is `{abi, cpu, stub, lift, upstream_patches, compiler}`; `upstream_patches`
+/// makes a change to any maintained upstream patch change the fingerprint (the generated sources
+/// are compiled into the ELF), and the compiler identity forces a relink after a toolchain change.
 pub fn native_link_hash_for_cpu(
     cpu: &str,
     abi: &Value,
     stub: &str,
     lift: &LiftInputs,
-    nav_patch: &Value,
+    upstream_patches: &Value,
     compiler: &Value,
 ) -> String {
     let cpu = if native_cpu_variant_known(cpu) {
@@ -1362,7 +1377,7 @@ pub fn native_link_hash_for_cpu(
         "cpu": cpu,
         "stub": stub,
         "lift": serde_json::to_value(lift).expect("lift serializes"),
-        "nav_patch": nav_patch,
+        "upstream_patches": upstream_patches,
         "compiler": compiler,
     });
     let text = python_json_sorted(&payload);
@@ -1373,10 +1388,17 @@ pub fn native_link_hash(
     abi: &Value,
     stub: &str,
     lift: &LiftInputs,
-    nav_patch: &Value,
+    upstream_patches: &Value,
     compiler: &Value,
 ) -> String {
-    native_link_hash_for_cpu(native_cpu_variant(), abi, stub, lift, nav_patch, compiler)
+    native_link_hash_for_cpu(
+        native_cpu_variant(),
+        abi,
+        stub,
+        lift,
+        upstream_patches,
+        compiler,
+    )
 }
 
 /// The link hash for native targets with a runtime closure (XB3, XB1 DE and XBX): the shared
@@ -1469,7 +1491,7 @@ fn collect_tree(
 /// themselves.
 ///
 /// This is the XB2 counterpart of `xb3::xb3_native_closure_hash`. The `link` identity covers
-/// `{abi, cpu, stub, lift, nav_patch}` but not the shared runtime archives, so a shared-runtime
+/// `{abi, cpu, stub, lift, upstream_patches}` but not the shared runtime archives, so a shared-runtime
 /// change would otherwise leave the recorded identity unchanged and let an incremental update
 /// reuse an executable linked against the old archives. Hashing the closure forces a relink.
 ///
@@ -1942,7 +1964,7 @@ fn write_native_manifest_inner(
         .and_then(Value::as_u64)
         .unwrap_or_default();
     let stub = native_stub_hash(upstream);
-    let nav_patch = nav_patch_payload(runtime_native);
+    let upstream_patches = upstream_patches_payload(runtime_native);
     let compiler = native_compiler_identity_from_env();
     let compiler_identity = compiler
         .get("identity")
@@ -2005,7 +2027,7 @@ fn write_native_manifest_inner(
             (cpu, same_executable)
         }
     };
-    let link = native_link_hash_for_cpu(cpu, &abi, &stub, &lift, &nav_patch, &compiler);
+    let link = native_link_hash_for_cpu(cpu, &abi, &stub, &lift, &upstream_patches, &compiler);
     if same_executable {
         if let Some(existing) = existing_manifest.as_ref() {
             if let Some(recorded) = existing.get("closure").and_then(Value::as_str) {
@@ -2040,7 +2062,7 @@ fn write_native_manifest_inner(
             &computed,
             &abi,
             &stub,
-            Some(&nav_patch),
+            Some(&upstream_patches),
             &identity.closure,
             &compiler_identity,
             &link,
@@ -2056,7 +2078,7 @@ fn write_native_manifest_inner(
         "cpu": cpu,
         "stub": stub,
         "closure": identity.closure,
-        "nav_patch": nav_patch,
+        "upstream_patches": upstream_patches,
         "artifact": artifact,
         "lift_reused_from": "build/install-manifest.json",
     });
@@ -3170,47 +3192,72 @@ mod tests {
         assert_eq!(identity["machine"], 62);
     }
 
-    /// The `nav_patch` entry must be byte-identical to the standalone Python writer's entry:
-    /// `{"name": <file name>, "sha256": <sha256 of the file>}`, or `{}` when the patch is absent.
-    /// The pinned sha256 is the value Python's `sha256_of` produces for the same bytes, so a drift
-    /// in either the shape or the hashing fails here instead of silently decoupling the two writers.
+    /// The `upstream_patches` entry must be byte-identical to the standalone Python writer's entry:
+    /// an array of `{"name": <file name>, "sha256": <sha256 of the file>}` sorted by file name, or
+    /// `[]` when no patch is present. The pinned sha256 is the value Python's `sha256_of` produces
+    /// for the same bytes, so a drift in either the shape or the hashing fails here instead of
+    /// silently decoupling the two writers.
     #[test]
-    fn nav_patch_payload_matches_the_python_writers_entry() {
-        let root = TempDir::new("nav-patch-shape");
+    fn upstream_patches_payload_matches_the_python_writers_entry() {
+        let root = TempDir::new("upstream-patch-shape");
         let runtime_native = root.path().join("runtime-native");
-        // No patch file: the "no --nav-patch" entry is an empty object, not a missing key.
-        assert_eq!(nav_patch_payload(&runtime_native), json!({}));
+        // No patch file: the "no --upstream-patch" entry is an empty array, not a missing key.
+        assert_eq!(upstream_patches_payload(&runtime_native), json!([]));
 
-        let patch = runtime_native.join(NATIVE_NAV_PATCH_REL);
+        let patch = runtime_native.join(NATIVE_UPSTREAM_PATCH_RELS[1]);
         write(&patch, b"nav patch v1\n");
         assert_eq!(
-            nav_patch_payload(&runtime_native),
-            json!({
+            upstream_patches_payload(&runtime_native),
+            json!([{
                 "name": "xc2_nav_overlay-ui-language.diff",
                 "sha256": "ed43db60b5283f3f0b3be3f11595a15b4a042bb171d57ca9a6f8e3c47442ef85",
-            })
+            }])
+        );
+
+        write(
+            &runtime_native.join(NATIVE_UPSTREAM_PATCH_RELS[0]),
+            b"boot patch v1\n",
+        );
+        write(
+            &runtime_native.join(NATIVE_UPSTREAM_PATCH_RELS[2]),
+            b"party patch v1\n",
+        );
+        let all = upstream_patches_payload(&runtime_native);
+        let names: Vec<&str> = all
+            .as_array()
+            .expect("patch payload is an array")
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "xc2_boot-frame-rate.diff",
+                "xc2_nav_overlay-ui-language.diff",
+                "xc2_party_switch-frame-menu.diff",
+            ]
         );
     }
 
-    /// The maintained nav patch is compiled into the ELF, so a patch edit must change the
+    /// The maintained upstream patches are compiled into the ELF, so a patch edit must change the
     /// recorded XC2 `link`. The manifest document carries the same entry so the recorded `link`
     /// can always be explained.
     #[test]
-    fn the_nav_patch_changes_the_xc2_link_and_is_recorded_in_the_manifest() {
-        let root = TempDir::new("nav-patch-link");
+    fn the_upstream_patches_change_the_xc2_link_and_are_recorded_in_the_manifest() {
+        let root = TempDir::new("upstream-patch-link");
         let (runtime_native, upstream, _) = fixture(root.path());
-        let patch = runtime_native.join(NATIVE_NAV_PATCH_REL);
+        let patch = runtime_native.join(NATIVE_UPSTREAM_PATCH_RELS[1]);
         write(&patch, b"nav patch v1\n");
         let first = write_manifest(root.path(), &runtime_native, &upstream).unwrap();
         let manifest: Value =
             serde_json::from_slice(&fs::read(root.path().join(NATIVE_MANIFEST_REL)).unwrap())
                 .unwrap();
         assert_eq!(
-            manifest["nav_patch"]["name"],
+            manifest["upstream_patches"][0]["name"],
             "xc2_nav_overlay-ui-language.diff"
         );
         assert_eq!(
-            manifest["nav_patch"]["sha256"],
+            manifest["upstream_patches"][0]["sha256"],
             "ed43db60b5283f3f0b3be3f11595a15b4a042bb171d57ca9a6f8e3c47442ef85"
         );
 
@@ -3227,8 +3274,8 @@ mod tests {
             "a nav-patch change must move the XC2 link fingerprint"
         );
 
-        // Removing the patch is the same as the Python "no --nav-patch" mode: `{}` and a distinct
-        // link from the patched build.
+        // Removing the patch is the same as the Python "no --upstream-patch" mode: `[]` and a
+        // distinct link from the patched build.
         fs::remove_file(&patch).unwrap();
         write(
             &root.path().join("xc2_boot"),
@@ -3238,13 +3285,13 @@ mod tests {
         let manifest: Value =
             serde_json::from_slice(&fs::read(root.path().join(NATIVE_MANIFEST_REL)).unwrap())
                 .unwrap();
-        assert_eq!(manifest["nav_patch"], json!({}));
+        assert_eq!(manifest["upstream_patches"], json!([]));
         assert_ne!(third.link, first.link);
         assert_ne!(third.link, second.link);
     }
 
     /// Both writers must build the same payload dict. This pins the Rust hash for a fixed
-    /// `{abi, stub, lift, nav_patch}` to the value Python's `json.dumps(sort_keys=True)` produces
+    /// `{abi, stub, lift, upstream_patches}` to the value Python's `json.dumps(sort_keys=True)` produces
     /// for it, so a change to the dict shape on either side is caught.
     #[test]
     fn the_xc2_link_payload_hash_matches_python_json_dumps() {
@@ -3254,31 +3301,32 @@ mod tests {
             modules: BTreeMap::new(),
         };
         // Python: sha256(json.dumps({"abi":{"version":3,"sha256":"aa"},"cpu":"x86_64+cx16",
-        // "stub":"bb","lift":{"tool":"test-tool","modules":{}},"nav_patch":{}}, sort_keys=True)).
+        // "stub":"bb","lift":{"tool":"test-tool","modules":{}},"upstream_patches":[]},
+        // sort_keys=True)).
         let compiler = json!({"identity": "compiler-test"});
         assert_eq!(
-            native_link_hash(&abi, "bb", &lift, &json!({}), &compiler),
+            native_link_hash(&abi, "bb", &lift, &json!([]), &compiler),
             python_sha256_json(
-                &json!({"abi": abi, "cpu": "x86_64+cx16", "stub": "bb", "lift": lift, "nav_patch": {}, "compiler": compiler})
+                &json!({"abi": abi, "cpu": "x86_64+cx16", "stub": "bb", "lift": lift, "upstream_patches": [], "compiler": compiler})
             )
         );
-        // Same payload with `nav_patch = {"name": ..., "sha256": "cc"}`.
+        // Same payload with one patch entry.
         assert_eq!(
             native_link_hash(
                 &abi,
                 "bb",
                 &lift,
-                &json!({"name": "xc2_nav_overlay-ui-language.diff", "sha256": "cc"}),
+                &json!([{"name": "xc2_nav_overlay-ui-language.diff", "sha256": "cc"}]),
                 &compiler,
             ),
             python_sha256_json(
-                &json!({"abi": abi, "cpu": "x86_64+cx16", "stub": "bb", "lift": lift, "nav_patch": {"name": "xc2_nav_overlay-ui-language.diff", "sha256": "cc"}, "compiler": compiler})
+                &json!({"abi": abi, "cpu": "x86_64+cx16", "stub": "bb", "lift": lift, "upstream_patches": [{"name": "xc2_nav_overlay-ui-language.diff", "sha256": "cc"}], "compiler": compiler})
             )
         );
     }
 
     /// The XB2 closure must cover every tree that decides `xc2_boot`: shared runtime sources and
-    /// headers, the XC2 game adapter, the maintained target patch, the build script and the
+    /// headers, the XC2 game adapter, the maintained target patches, the build script and the
     /// archives it links. A fix in any of them has to move the fingerprint, or a runtime edit
     /// would keep reusing the stale executable.
     #[test]
@@ -3384,9 +3432,15 @@ mod tests {
             if let Some(rest) = line.strip_prefix("\"$UP/") {
                 let rest = rest.trim_end_matches('\\').trim_end();
                 listed.push(rest.trim_end_matches(['"', ',']).to_string());
+            } else if line.starts_with("\"$BOOT_SRC\"") {
+                // The boot body is the patched generated copy of this upstream file.
+                listed.push("xc2_boot.cpp".to_string());
             } else if line.starts_with("\"$NAV_SRC\"") {
-                // The overlay is the generated copy of this upstream file.
+                // The overlay is the patched generated copy of this upstream file.
                 listed.push("xc2_nav_overlay.cpp".to_string());
+            } else if line.starts_with("\"$PARTY_SRC\"") {
+                // The party-switch body is the patched generated copy of this upstream file.
+                listed.push("xc2_party_switch.cpp".to_string());
             }
         }
         let mut expected: Vec<String> = NATIVE_BOOT_UPSTREAM_SOURCES
@@ -3603,13 +3657,13 @@ mod tests {
         };
         let compiler = json!({"identity": "compiler-test"});
         let baseline =
-            native_link_hash_for_cpu(NATIVE_CPU_VARIANT, &abi, "bb", &lift, &json!({}), &compiler);
+            native_link_hash_for_cpu(NATIVE_CPU_VARIANT, &abi, "bb", &lift, &json!([]), &compiler);
         let fma = native_link_hash_for_cpu(
             NATIVE_CPU_VARIANT_FMA,
             &abi,
             "bb",
             &lift,
-            &json!({}),
+            &json!([]),
             &compiler,
         );
         assert_ne!(baseline, fma);
@@ -3620,12 +3674,12 @@ mod tests {
                 "cpu": NATIVE_CPU_VARIANT_FMA,
                 "stub": "bb",
                 "lift": lift,
-                "nav_patch": {},
+                "upstream_patches": [],
                 "compiler": compiler,
             }))
         );
         assert_eq!(
-            native_link_hash_for_cpu("x86_64+unknown", &abi, "bb", &lift, &json!({}), &compiler),
+            native_link_hash_for_cpu("x86_64+unknown", &abi, "bb", &lift, &json!([]), &compiler),
             baseline
         );
         let closure_baseline = native_link_hash_with_closure_for_cpu(
@@ -3948,12 +4002,12 @@ mod tests {
 
         let lift = json!({"tool": "t", "modules": {"main": "m"}});
         let abi = json!({"version": 3_u64, "sha256": "abi"});
-        let nav_patch = json!({"name": "p.diff", "sha256": "patch"});
+        let upstream_patches = json!([{"name": "p.diff", "sha256": "patch"}]);
         let mut document = json!({
             "lift": lift,
             "abi": abi,
             "stub": "stub",
-            "nav_patch": nav_patch,
+            "upstream_patches": upstream_patches,
             "closure": "closure",
             "compiler": {"identity": "compiler"},
             "link": "link",
@@ -3964,7 +4018,7 @@ mod tests {
             &lift,
             &abi,
             "stub",
-            Some(&nav_patch),
+            Some(&upstream_patches),
             "closure",
             "compiler",
             "link",
@@ -3991,7 +4045,7 @@ mod tests {
                 &lift,
                 &abi,
                 "stub",
-                Some(&nav_patch),
+                Some(&upstream_patches),
                 "closure",
                 "compiler",
                 "link",
@@ -4007,27 +4061,27 @@ mod tests {
             &lift,
             &abi,
             "stub",
-            Some(&nav_patch),
+            Some(&upstream_patches),
             "closure",
             "compiler",
             "link",
         )
         .unwrap_err()
         .contains("compiler.identity"));
-        document["nav_patch"] = json!({"name": "other", "sha256": "patch"});
+        document["upstream_patches"] = json!([{"name": "other", "sha256": "patch"}]);
         assert!(verify_script_manifest_build_fields(
             manifest_path,
             &document,
             &lift,
             &abi,
             "stub",
-            Some(&nav_patch),
+            Some(&upstream_patches),
             "closure",
             "compiler",
             "link",
         )
         .unwrap_err()
-        .contains("nav_patch"));
+        .contains("upstream_patches"));
     }
 
     #[test]

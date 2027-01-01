@@ -740,6 +740,63 @@ mod tests {
     }
 
     #[test]
+    fn proton_plan_keeps_fps_request_and_launch_env_fps_precedence_for_xb2() {
+        let t = target(InstallKind::Package);
+        write_exe(&t);
+        let b = ProtonBackend::from_words(vec!["wine".into()]).unwrap();
+        let plan = b
+            .plan(
+                &t,
+                &LaunchRequest {
+                    fps: Some(120),
+                    launch_env: BTreeMap::from([
+                        ("NXRT_XC2_FPS".to_string(), "165".to_string()),
+                        (
+                            "NXRT_NVN_PRESENT_INTERVAL_HZ".to_string(),
+                            "165".to_string(),
+                        ),
+                        ("NXRT_MEMORY_LIMIT_GB".to_string(), "8".to_string()),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            plan.env.get("NXRT_XC2_FPS").map(String::as_str),
+            Some("165")
+        );
+        assert_eq!(
+            plan.env
+                .get("NXRT_NVN_PRESENT_INTERVAL_HZ")
+                .map(String::as_str),
+            Some("165")
+        );
+        assert_eq!(
+            plan.env.get("NXRT_MEMORY_LIMIT_GB").map(String::as_str),
+            Some("8")
+        );
+
+        let request_only = b
+            .plan(
+                &t,
+                &LaunchRequest {
+                    fps: Some(120),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(request_only.env.get("NXRT_XC2_FPS").unwrap(), "120");
+        assert_eq!(
+            request_only
+                .env
+                .get("NXRT_NVN_PRESENT_INTERVAL_HZ")
+                .unwrap(),
+            "120"
+        );
+        let _ = std::fs::remove_dir_all(&t.run_dir);
+    }
+
+    #[test]
     fn umu_runner_sets_game_id_proton_path_and_prefix() {
         let t = target(InstallKind::Package);
         write_exe(&t);

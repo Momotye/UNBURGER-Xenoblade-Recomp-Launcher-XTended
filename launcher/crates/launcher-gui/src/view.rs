@@ -25,9 +25,10 @@ use crate::message::Message;
 use crate::model::{
     about_facts, action_groups, existing_install_heading, existing_install_next_step_label,
     filter_supported_actions, format_size, launch_request_lines, linux_native_play_guidance,
-    page_actions_with_downloads, play_card_order, setting_def, setting_matches_query, Action,
-    ActionGroup, LogLevelChoice, PlayCard, StepState, TranslationSelection, UNBURGER_FORCE_TOOLTIP,
-    UNBURGER_MOD_NAME, UNBURGER_VOICE_NAME, UNBURGER_VOICE_STEM,
+    page_actions_with_downloads, play_card_order, play_frame_limit_guidance, setting_def,
+    setting_matches_query, Action, ActionGroup, LogLevelChoice, PlayCard, StepState,
+    TranslationSelection, UNBURGER_FORCE_TOOLTIP, UNBURGER_MOD_NAME, UNBURGER_VOICE_NAME,
+    UNBURGER_VOICE_STEM,
 };
 use crate::nav::Tab;
 use crate::theme::{self, GameThemeChoice, MotionChoice, StatusTone, ThemeChoice};
@@ -1299,6 +1300,9 @@ fn play_intro_card(app: &App) -> Element<'_, Message> {
             text("3. Press Launch game. The launcher starts the game only after an explicit installation choice and an existing executable.")
                 .size(scale * 12.5),
         );
+    if let Some(guidance) = play_frame_limit_guidance(app.selected_game, app.selected_backend) {
+        body = body.push(text(guidance).size(scale * 12.0).color(muted(app)));
+    }
     let executable_present = app
         .readiness
         .check("executable")

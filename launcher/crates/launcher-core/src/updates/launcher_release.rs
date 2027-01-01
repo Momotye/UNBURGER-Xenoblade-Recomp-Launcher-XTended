@@ -3420,9 +3420,12 @@ mod tests {
         assert!(!fixture.paths.downloads().exists());
         assert!(!fixture.paths.scratch().exists());
         let index_path = fixture.root.0.join("index.json");
+        let (major, minor, patch, revision) =
+            parse_version(LAUNCHER_VERSION).expect("the product version is numeric");
+        let newer = format!("{major}.{minor}.{patch}.{}", revision + 1);
         write_index(
             &index_path,
-            vec![release("0.4.0.13", &image("newer-0.4.0.13"))],
+            vec![release(&newer, &image(&format!("newer-{newer}")))],
         );
         let session_installer = fixture.installer(new.clone());
         let mut session = LauncherReleaseSession::new(
@@ -3434,7 +3437,7 @@ mod tests {
         let snapshot = session.wait();
         assert_eq!(snapshot.state, LauncherReleaseRunState::Done);
         assert_eq!(snapshot.installed_version, LAUNCHER_VERSION);
-        assert_eq!(snapshot.available_version(), Some("0.4.0.13"));
+        assert_eq!(snapshot.available_version(), Some(newer.as_str()));
         assert_eq!(fixture.read(), target_before);
         assert_eq!(fs::read(fixture.paths.state_file()).unwrap(), state_before);
         assert!(!fixture.paths.downloads().exists());

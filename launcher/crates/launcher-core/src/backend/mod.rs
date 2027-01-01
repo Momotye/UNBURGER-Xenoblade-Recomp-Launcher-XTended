@@ -379,6 +379,14 @@ pub fn split_runner_words(input: &str) -> Vec<String> {
     out
 }
 
+/// The two Xenoblade 2 frame-rate environment variables.
+pub const FPS_ENVIRONMENT_KEYS: [&str; 2] = ["NXRT_XC2_FPS", "NXRT_NVN_PRESENT_INTERVAL_HZ"];
+
+/// True when `key` is one of the Xenoblade 2 frame-rate environment variables.
+pub fn is_fps_environment_key(key: &str) -> bool {
+    FPS_ENVIRONMENT_KEYS.contains(&key)
+}
+
 /// `[xc2] fps` -> `(NXRT_XC2_FPS, NXRT_NVN_PRESENT_INTERVAL_HZ)`.
 pub fn fps_environment(fps: Option<u32>) -> (String, String) {
     match fps {

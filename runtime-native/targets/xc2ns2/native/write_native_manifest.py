@@ -23,7 +23,7 @@ def main() -> int:
     parser.add_argument("--runtime-build", default="")
     parser.add_argument("--compiler", default=os.environ.get("CXX", "clang++"))
     parser.add_argument("--cpu-variant", default=None)
-    parser.add_argument("--nav-patch", default="")
+    parser.add_argument("--upstream-patch", action="append", default=[])
     args = parser.parse_args()
     install = pathlib.Path(args.install).resolve()
     exefs = pathlib.Path(args.exefs).resolve()
@@ -34,7 +34,7 @@ def main() -> int:
         "xc2ns2", install, exefs,
         pathlib.Path(args.runtime_native).resolve(),
         pathlib.Path(args.upstream).resolve(),
-        runtime_build, args.compiler, nav_patch_arg=args.nav_patch,
+        runtime_build, args.compiler, upstream_patch_args=args.upstream_patch,
         cpu_variant=args.cpu_variant,
     )
     M.write_manifest_document(install, document)

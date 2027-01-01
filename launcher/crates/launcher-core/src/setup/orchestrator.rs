@@ -11558,9 +11558,19 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 rt.join("targets/xc2ns2/native/boot_compat.cpp"),
                 b"// compat\n",
             );
+            for patch in [
+                "xc2_boot-frame-rate.diff",
+                "xc2_nav_overlay-ui-language.diff",
+                "xc2_party_switch-frame-menu.diff",
+            ] {
+                write(
+                    rt.join("targets/xc2ns2/native/patches").join(patch),
+                    b"diff\n",
+                );
+            }
             write(
-                rt.join("targets/xc2ns2/native/patches/xc2_nav_overlay-ui-language.diff"),
-                b"diff\n",
+                rt.join("games/xc2ns2/xc2_frame_policy.h"),
+                b"// frame policy\n",
             );
         }
         write(upstream.join("src/xc2_stub.cpp"), b"// stub\n");
@@ -11665,7 +11675,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         use crate::setup::native_build::{
             elf_identity_named, native_abi, native_compiler_identity_from_env, native_cpu_variant,
             native_lift, native_link_hash_for_cpu, native_link_hash_with_closure_for_cpu,
-            native_stub_hash, nav_patch_payload,
+            native_stub_hash, upstream_patches_payload,
         };
         let cpu: &str = match cpu {
             Some(cpu) => cpu,
@@ -11681,11 +11691,12 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 let lift = native_lift(install).unwrap();
                 let lifted = serde_json::to_value(&lift).unwrap();
                 let stub = native_stub_hash(upstream);
-                let nav_patch = nav_patch_payload(runtime_native);
+                let upstream_patches = upstream_patches_payload(runtime_native);
                 let closure =
                     crate::setup::native_build::Xb2LinkIdentity::compute(runtime_native, upstream)
                         .closure;
-                let link = native_link_hash_for_cpu(cpu, &abi, &stub, &lift, &nav_patch, &compiler);
+                let link =
+                    native_link_hash_for_cpu(cpu, &abi, &stub, &lift, &upstream_patches, &compiler);
                 serde_json::json!({
                     "version": 1_u64,
                     "lift": lifted,
@@ -11694,7 +11705,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                     "cpu": cpu,
                     "stub": stub,
                     "closure": closure,
-                    "nav_patch": nav_patch,
+                    "upstream_patches": upstream_patches,
                     "artifact": artifact,
                     "lift_reused_from": "build/install-manifest.json",
                     "compiler": compiler,

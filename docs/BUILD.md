@@ -199,8 +199,23 @@ absent or does not describe this CMake project, the script configures it with `N
 builds `nxrt_gfx` and `nxrt`, and verifies every header and archive the boot link consumes. A
 prepared directory is reused, and Ninja rebuilds only what a source or dependency change made
 stale. The launcher resolves the same directory, so a link identity always describes the archives
-the executable contains. `runtime-native/tests/native_runtime_prepare.sh` runs that preparation
-from an empty build directory and checks the closure; `scripts/run-acceptance.sh` includes it.
+the executable contains.
+
+When the runtime sources come from an installed package under
+`usr/share/xenoblade-launcher/runtime-native` or `usr/share/xc2-launcher/runtime-native` and the
+managed build directory is used, the package mount path can change across image mounts and
+package updates. Preparation synchronises that tree into a stable managed mirror beside the build
+directory, `$XDG_CACHE_HOME/xenoblade-launcher/runtime-native-source` (or `$HOME/.cache/...`),
+comparing file contents and permissions on every run. Unchanged mirror files keep their timestamps;
+changed file contents and added, removed or renamed entries update the mirror before CMake runs.
+CMake therefore configures from the mirror path, and a new mount with identical contents or an
+updated package reuses the same build tree. An explicit `NXRT_GFX_BUILD` that is not the managed
+directory, and a runtime-native source checkout, configure directly from their own source path.
+The packaged source tree must contain only regular files and directories; a symbolic link or other
+entry fails preparation. An interrupted mirror update is restored or discarded on the next run.
+
+`runtime-native/tests/native_runtime_prepare.sh` runs that preparation from an empty build
+directory and checks the closure; `scripts/run-acceptance.sh` includes it.
 
 The runtime archives are rebuilt through the same managed CMake tree the title build script
 prepares. Changes to runtime C++ implementation files rebuild only the affected runtime objects and

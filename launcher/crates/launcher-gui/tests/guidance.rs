@@ -16,7 +16,8 @@ use launcher_gui::app::{update, App};
 use launcher_gui::message::Message;
 use launcher_gui::model::{
     existing_install_heading, existing_install_next_step_label, existing_install_view,
-    launch_request_lines, linux_native_play_guidance, ExistingInstallView, GameKind,
+    launch_request_lines, linux_native_play_guidance, play_frame_limit_guidance,
+    ExistingInstallView, GameKind,
 };
 use launcher_gui::services::GuiServices;
 
@@ -93,8 +94,69 @@ fn xc3_launch_request_separates_f1_frame_limit_from_legacy_fps() {
         launch_request_lines(GameKind::Xc3, &unset)[1],
         "Legacy [xc2] fps request (not used for the Xenoblade 3 frame limit): 60/60 default"
     );
-    for game in [GameKind::Xc2, GameKind::Xc1, GameKind::Xcx] {
-        assert_eq!(launch_request_lines(game, &request)[0], "FPS request: 120");
+    for game in [GameKind::Xc1, GameKind::Xcx] {
+        let lines = launch_request_lines(game, &request);
+        assert_eq!(lines[0], "FPS request: 120");
+        assert_eq!(lines[1], "Language request: Japanese");
+        assert_eq!(lines[2], "launch.env entries: 1");
+    }
+}
+
+#[test]
+fn xb2_launch_request_and_play_guidance_show_one_native_f1_hint_only() {
+    let request = LaunchRequest {
+        fps: Some(165),
+        language: Some("Japanese".into()),
+        launch_env: BTreeMap::from([("X".into(), "1".into())]),
+        ..LaunchRequest::default()
+    };
+    let lines = launch_request_lines(GameKind::Xc2, &request);
+    assert_eq!(lines, ["Language request: Japanese"]);
+    let joined = lines.join("\n");
+    for forbidden in [
+        "FPS request",
+        "NXRT_",
+        "165",
+        "60",
+        "[xc2]",
+        "warning",
+        "Warning",
+        "Frame limit",
+        "launch.env",
+    ] {
+        assert!(!joined.contains(forbidden), "{joined}");
+    }
+
+    let unset = LaunchRequest::default();
+    assert_eq!(
+        launch_request_lines(GameKind::Xc2, &unset),
+        ["Language request: not set"]
+    );
+    assert_eq!(
+        play_frame_limit_guidance(GameKind::Xc2, BackendId::NativeLinux),
+        Some("Frame limit: F1 > Display > Frame limit")
+    );
+    assert_eq!(
+        play_frame_limit_guidance(GameKind::Xc2, BackendId::NativeWindows),
+        Some("Frame limit: F1 > Display > Frame limit")
+    );
+    assert_eq!(
+        play_frame_limit_guidance(GameKind::Xc2, BackendId::Proton),
+        None
+    );
+    for game in [GameKind::Xc3, GameKind::Xc1, GameKind::Xcx] {
+        for backend in [
+            BackendId::Proton,
+            BackendId::NativeLinux,
+            BackendId::NativeWindows,
+        ] {
+            assert_eq!(
+                play_frame_limit_guidance(game, backend),
+                None,
+                "{} {backend:?}",
+                game.label()
+            );
+        }
     }
 }
 

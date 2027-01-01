@@ -1,0 +1,513 @@
+--- a/xc2_boot.cpp
++++ b/xc2_boot.cpp
+@@ -22,6 +22,7 @@
+ #include <cstdarg>
+ #include <string>
+ 
++#include "nxrt/cheats.h"
+ #include "nxrt/config.h"
+ #include "nxrt/display_plan.h"
+ #include "nxrt/diag.h"
+@@ -60,6 +61,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "xc2ns2/xc2_frame_policy.h"
+ #include "xc2ns2/xc2ns2_game.h"
+ #include "xc2_modules.h"
+ #include "xc2_gfx_enhance.h"
+@@ -1227,6 +1229,21 @@
+ static std::atomic<float> g_fps_limiter_step{1.0f / 60.0f};
+ static std::atomic<float> g_fps_game_step{1.0f / 60.0f};
+ static uint64_t g_fps_main_base = 0;
++// Retail 3.0.1 frame limit state. The frame boundary applies the latest F1 target, the game step and the
++// teardown cadence; a movie, cutscene or menu cap applies only while that condition is active.
++static std::atomic<bool> g_fps_301_active{false};
++static std::atomic<bool> g_fps_301_ready{false};
++static std::atomic<bool> g_fps_301_follow{true};
++static std::atomic<int64_t> g_fps_301_cutscene_limit{60};
++static std::atomic<int64_t> g_fps_301_active_hz{0};
++
++// Gameplay transition guard. The GameApplet tick samples the verified read-only gameplay fields and
++// publishes a single packed snapshot; the frame boundary allows requests above 60 Hz only while a
++// fresh snapshot reports stable gameplay. An absent, invalid or stale snapshot returns to 60 Hz.
++static std::atomic<uint64_t> g_fps_301_play_state{0};
++static std::atomic<bool> g_fps_301_observer_ok{false};
++static uint64_t g_fps_301_observer_base = 0;
++static nxrt::GuestFn g_fps_301_orig_applet_update = nullptr;
+ 
+ // Retail 3.0.1 vsync-period virtual override (main+0xba1320, vtable slot +0xc8 at main+0xe62780; zero direct BL callers).
+ // Separates NS1-style dual words without binary patching:
+@@ -3146,17 +3163,323 @@
+     }
+ }
+ 
+-static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {
+-    if (fps <= 60) return;
+-    g_teardown_fps.store(fps, std::memory_order_relaxed);
+-    arm_seam_grass_hook_301(main_base);
++static bool xc2_301_build_id_matches(const std::string& build_id) {
++    static constexpr char kMainBuildId[] = "8bef68ed1eebc24bf7278040e63b83f6e417e2e2";
++    return build_id.size() >= 40 && build_id.compare(0, 40, kMainBuildId) == 0;
++}
++
++static std::atomic<bool> g_teardown_cadence_armed{false};
++static std::atomic<bool> g_fps_301_teardown_ok{false};
++
++// Resolves and wraps all three teardown originals once, before guest threads start. The 821b40 wrapper
++// and original come from arm_seam_grass_hook_301(); this adds the two indirect-dispatch wrappers.
++static void arm_teardown_cadence_301(uint64_t main_base) {
++    if (g_teardown_cadence_armed.exchange(true, std::memory_order_acq_rel)) return;
+     g_orig_822570 = nxrt::fn_lookup(main_base + 0x822570ull);
+     g_orig_822600 = nxrt::fn_lookup(main_base + 0x822600ull);
+     if (g_orig_822570) nxrt::fn_register(main_base + 0x822570ull, wrap_teardown_822570);
+     if (g_orig_822600) nxrt::fn_register(main_base + 0x822600ull, wrap_teardown_822600);
+-    NXLOG_I("xc2", "teardown cadence: wrapped indirect dispatch 821b40=%d 822570=%d 822600=%d for >60 fps safety (target %lld fps, scale %lldx)",
+-            g_orig_821b40 != nullptr, g_orig_822570 != nullptr, g_orig_822600 != nullptr,
+-            static_cast<long long>(fps), static_cast<long long>((fps + 59) / 60));
++    const bool ok = g_orig_821b40 && g_orig_822570 && g_orig_822600;
++    g_fps_301_teardown_ok.store(ok, std::memory_order_release);
++    if (ok) {
++        NXLOG_I("xc2", "teardown cadence: wrapped indirect dispatch 821b40=1 822570=1 822600=1 before guest start for >60 fps safety");
++    } else {
++        NXLOG_W("xc2", "teardown cadence: original hook missing (821b40=%d 822570=%d 822600=%d); F1 frame rate held at 60 fps",
++                g_orig_821b40 != nullptr, g_orig_822570 != nullptr, g_orig_822600 != nullptr);
++    }
++}
++
++static int64_t steady_ms_301() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++static bool read_u8_301(uint64_t addr, uint8_t& out) {
++    if (!addr || !nxrt::mem::is_mapped(addr, 1)) return false;
++    std::memcpy(&out, reinterpret_cast<const void*>(addr), 1);
++    return true;
++}
++
++static bool read_u32_301(uint64_t addr, uint32_t& out) {
++    if (!addr || !nxrt::mem::is_mapped(addr, 4)) return false;
++    std::memcpy(&out, reinterpret_cast<const void*>(addr), 4);
++    return true;
++}
++
++static bool read_u64_301(uint64_t addr, uint64_t& out) {
++    if (!addr || !nxrt::mem::is_mapped(addr, 8)) return false;
++    std::memcpy(&out, reinterpret_cast<const void*>(addr), 8);
++    return true;
++}
++
++// Sample outcomes reported on the first sample and on transitions. No raw guest values are logged.
++enum class PlayProbeReason : uint8_t {
++    kNoState,
++    kPaused,
++    kNoCamera,
++    kNoMap,
++    kNoEventInfo,
++    kEvent,
++    kNoCutsceneInfo,
++    kCutscene,
++    kMovie,
++    kActive,
++};
++
++static const char* play_probe_reason_name(PlayProbeReason reason) {
++    switch (reason) {
++        case PlayProbeReason::kNoState: return "no-state";
++        case PlayProbeReason::kPaused: return "paused";
++        case PlayProbeReason::kNoCamera: return "no-camera";
++        case PlayProbeReason::kNoMap: return "no-map";
++        case PlayProbeReason::kNoEventInfo: return "no-event-info";
++        case PlayProbeReason::kEvent: return "event";
++        case PlayProbeReason::kNoCutsceneInfo: return "no-cutscene-info";
++        case PlayProbeReason::kCutscene: return "cutscene";
++        case PlayProbeReason::kMovie: return "movie";
++        case PlayProbeReason::kActive: return "active";
++    }
++    return "unknown";
++}
++
++// Reads the verified 3.0.1 read-only gameplay fields on the game thread. GameMain must be active and
++// unpaused, GfInfoViewProj finite and nonzero, the current map id nonzero, and no event, real-time
++// cutscene or movie may be running. The battle flag is reported as evidence; battles stay gameplay.
++static PlayProbeReason probe_ordinary_gameplay_301(uint64_t mb, bool& in_battle) {
++    in_battle = false;
++    if (!mb) return PlayProbeReason::kNoState;
++
++    uint64_t game_state = 0;
++    if (!read_u64_301(mb + 0x11a9000ull + 2944ull, game_state) || !game_state)
++        return PlayProbeReason::kNoState;
++    uint8_t state_active = 0, state_paused = 0;
++    if (!read_u8_301(game_state + 72ull, state_active) || state_active != 1u)
++        return PlayProbeReason::kNoState;
++    if (!read_u8_301(game_state + 97ull, state_paused) || (state_paused & 1u) != 0u)
++        return PlayProbeReason::kPaused;
++
++    const uint64_t vp_addr = mb + 0x11a9ae0ull;
++    float vp[16];
++    if (!nxrt::mem::is_mapped(vp_addr, sizeof vp)) return PlayProbeReason::kNoCamera;
++    std::memcpy(vp, reinterpret_cast<const void*>(vp_addr), sizeof vp);
++    float vp_norm = 0.f;
++    for (int i = 0; i < 16; ++i) {
++        if (!std::isfinite(vp[i])) return PlayProbeReason::kNoCamera;
++        vp_norm += std::fabs(vp[i]);
++    }
++    if (vp_norm < 1e-3f) return PlayProbeReason::kNoCamera;
++
++    uint64_t map_mgr = 0;
++    uint32_t map_id = 0;
++    if (!read_u64_301(mb + 0x1070f88ull, map_mgr) || !map_mgr)
++        return PlayProbeReason::kNoMap;
++    if (!read_u32_301(map_mgr + 0x0Cull, map_id) || map_id == 0u)
++        return PlayProbeReason::kNoMap;
++
++    uint64_t event_obj = 0;
++    uint32_t event_flags = 0;
++    if (!read_u64_301(mb + 0x11a8db8ull, event_obj) || !event_obj)
++        return PlayProbeReason::kNoEventInfo;
++    if (!read_u32_301(event_obj + 0x78ull, event_flags))
++        return PlayProbeReason::kNoEventInfo;
++    if ((event_flags & 2u) != 0u) return PlayProbeReason::kEvent;
++
++    uint8_t rt_cutscene = 0;
++    if (!read_u8_301(mb + 0xedf1a0ull, rt_cutscene))
++        return PlayProbeReason::kNoCutsceneInfo;
++    if ((rt_cutscene & 1u) != 0u) return PlayProbeReason::kCutscene;
++
++    if (nxrt::media::is_movie_playing()) return PlayProbeReason::kMovie;
++
++    uint64_t battle_obj = 0;
++    uint8_t battle_flags = 0;
++    if (read_u64_301(mb + 0x10708e8ull, battle_obj) && battle_obj &&
++        read_u8_301(battle_obj + 0x148ull, battle_flags)) {
++        in_battle = ((battle_flags >> 1) & 1u) != 0u;
++    }
++    return PlayProbeReason::kActive;
++}
++
++// Runs on the game logic thread. Sampling is skipped and state reset while F1 is at or below
++// 60 Hz, so default runs perform no additional guest reads and a live switch above 60 Hz starts
++// a fresh stable window. Otherwise the probe runs once every fourth GameApplet tick. A gap
++// longer than the freshness window resets the stable marker, so resuming after an applet pause
++// starts a new stable window.
++static void publish_gameplay_state_301() {
++    if (!g_fps_301_observer_base) return;
++    static uint32_t ticks = 0;
++    static int64_t last_sample_ms = 0;
++    static nxrt::games::xc2ns2::TransitionGate gate;
++    static bool has_sample = false;
++    static PlayProbeReason last_reason = PlayProbeReason::kNoState;
++    static bool last_ready = false;
++    static int log_count = 0;
++
++    const int f1_limit = nxrt::play::xc2_requested_frame_limit();
++    if (f1_limit <= 60) {
++        if (has_sample || last_sample_ms > 0) {
++            gate.lapse();
++            g_fps_301_play_state.store(0, std::memory_order_release);
++            ticks = 0;
++            last_sample_ms = 0;
++            has_sample = false;
++            last_ready = false;
++        }
++        return;
++    }
++    if ((++ticks & 3u) != 0u) return;
++
++    const int64_t now_ms = steady_ms_301();
++    if (last_sample_ms > 0 && now_ms - last_sample_ms > nxrt::games::xc2ns2::kGameplayFreshMs) gate.lapse();
++    last_sample_ms = now_ms;
++
++    bool in_battle = false;
++    const PlayProbeReason reason = probe_ordinary_gameplay_301(g_fps_301_observer_base, in_battle);
++    const bool valid = reason == PlayProbeReason::kActive;
++    const bool ready = gate.update(valid, now_ms, nxrt::games::xc2ns2::kGameplayStableMs);
++    g_fps_301_play_state.store(nxrt::games::xc2ns2::pack_gameplay_state(ready, now_ms), std::memory_order_release);
++
++    if (!has_sample || reason != last_reason || ready != last_ready) {
++        has_sample = true;
++        last_reason = reason;
++        last_ready = ready;
++        if (log_count < 64) {
++            ++log_count;
++            const int64_t stable_ms = (valid && gate.valid_since_ms >= 0) ? now_ms - gate.valid_since_ms : 0;
++            NXLOG_I("xc2", "transition state: reason %s, release %s, battle %d, stable_ms %lld, F1 %d",
++                    play_probe_reason_name(reason), ready ? "open" : "held", in_battle ? 1 : 0,
++                    static_cast<long long>(stable_ms), f1_limit);
++        } else if (log_count == 64) {
++            ++log_count;
++            NXLOG_I("xc2", "transition state: further changes suppressed");
++        }
++    }
++}
++
++static void wrap_fps_301_applet_update(::Ctx* c) {
++    if (g_fps_301_orig_applet_update) g_fps_301_orig_applet_update(c);
++    publish_gameplay_state_301();
++}
++
++static void arm_gameplay_state_observer_301(uint64_t main_base) {
++    g_fps_301_observer_base = main_base;
++    static std::atomic<bool> armed{false};
++    if (armed.exchange(true, std::memory_order_acq_rel)) return;
++    const uint64_t va = main_base + 0x149250ull;  // GameApplet::update
++    g_fps_301_orig_applet_update = nxrt::fn_lookup(va);
++    if (g_fps_301_orig_applet_update) {
++        nxrt::fn_register(va, wrap_fps_301_applet_update);
++        g_fps_301_observer_ok.store(true, std::memory_order_release);
++        NXLOG_I("xc2", "transition guard: gameplay state observer armed on GameApplet::update");
++    } else {
++        g_fps_301_observer_ok.store(false, std::memory_order_release);
++        NXLOG_W("xc2", "transition guard: GameApplet::update not found; F1 frame rate held at 60 fps");
++    }
++}
++
++// Called from the existing frame-boundary hook before play::frame_boundary_tick(). The F1 target is
++// read every frame so a movie, cutscene or menu cap restores the latest selection when it lifts.
++static void update_frame_rate_301() {
++    if (!g_fps_301_active.load(std::memory_order_acquire)) return;
++    const uint64_t main_base = g_fps_main_base;
++    if (!main_base) return;
++
++    const int f1_limit = nxrt::play::xc2_requested_frame_limit();
++    const bool in_movie = nxrt::media::is_movie_playing();
++    bool in_rt_cutscene = false;
++    thread_local bool was_rt_cutscene = false;
++    const uint64_t flag_addr = main_base + 0xedf1a0ull;
++    if (nxrt::mem::is_mapped(flag_addr, 1)) {
++        uint8_t flag = 0;
++        std::memcpy(&flag, reinterpret_cast<const void *>(flag_addr), 1);
++        in_rt_cutscene = (flag & 1u) != 0;
++        if (in_rt_cutscene != was_rt_cutscene) {
++            was_rt_cutscene = in_rt_cutscene;
++            NXLOG_I("xc2", "real-time cutscene %s", in_rt_cutscene ? "starts" : "ends");
++        }
++    } else if (was_rt_cutscene) {
++        was_rt_cutscene = false;
++        NXLOG_I("xc2", "real-time cutscene ends (flag unavailable)");
++    }
++
++    const bool game_menu = xc2::party::main_menu_open();
++    const bool movie_or_cutscene = in_movie || in_rt_cutscene;
++    const int cutscene_limit = static_cast<int>(g_fps_301_cutscene_limit.load(std::memory_order_relaxed));
++    const bool ready = g_fps_301_ready.load(std::memory_order_acquire);
++
++    const uint64_t packed_state = g_fps_301_play_state.load(std::memory_order_acquire);
++    const int64_t now_ms = steady_ms_301();
++    const bool gameplay_fresh = nxrt::games::xc2ns2::gameplay_state_fresh(packed_state, now_ms, nxrt::games::xc2ns2::kGameplayFreshMs);
++    const bool gameplay_ready = nxrt::games::xc2ns2::gameplay_state_ready(packed_state, now_ms, nxrt::games::xc2ns2::kGameplayFreshMs);
++    thread_local bool was_gameplay_ready = false;
++    thread_local int gate_log_count = 0;
++    if (gameplay_ready != was_gameplay_ready) {
++        was_gameplay_ready = gameplay_ready;
++        if (gate_log_count < 32) {
++            ++gate_log_count;
++            const int64_t stamp_ms = packed_state ? static_cast<int64_t>(packed_state >> 8) : 0;
++            const int64_t age_ms = stamp_ms > 0 ? now_ms - stamp_ms : -1;
++            NXLOG_I("xc2", "gameplay gate %s: state %s, age_ms %lld, F1 %d",
++                    gameplay_ready ? "released" : "held", gameplay_fresh ? "fresh" : "stale",
++                    static_cast<long long>(age_ms), f1_limit);
++        }
++    }
++    const int active = nxrt::games::xc2ns2::active_frame_hz(f1_limit, ready, gameplay_ready, movie_or_cutscene, cutscene_limit, game_menu);
++    const int64_t active_hz = active;
++    const int64_t previous_hz = g_fps_301_active_hz.load(std::memory_order_relaxed);
++    if (previous_hz != active_hz) {
++        g_fps_301_active_hz.store(active_hz, std::memory_order_relaxed);
++        g_teardown_fps.store(active_hz, std::memory_order_relaxed);
++        nxrt::set_present_interval_hz(static_cast<double>(active_hz));
++        nxrt::services::viapi::set_display_vsync_hz(static_cast<double>(active_hz));
++        if (g_frame_limiter) g_frame_limiter->set_target_fps(static_cast<double>(active_hz));
++        const char* reason = !ready ? "safe 60" :
++                             !gameplay_ready ? (gameplay_fresh ? "transition hold" : "transition state stale") :
++                             in_movie ? "AV1 movie" : game_menu ? "menu" : in_rt_cutscene ? "real-time cutscene" : "gameplay";
++        NXLOG_I("xc2", "frame rate -> %lld fps (%s, F1 limit %d)",
++                static_cast<long long>(active_hz), reason, f1_limit);
++    }
++
++    const double target = 1.0 / static_cast<double>(active_hz);
++    g_fps_limiter_step.store(static_cast<float>(target), std::memory_order_relaxed);
++    double step = target;
++    if (g_fps_301_follow.load(std::memory_order_relaxed) && g_frame_limiter) {
++        const double recent_ms = g_frame_limiter->recent_mean_ms(5, 250.0);
++        if (recent_ms > 0.0) step = (std::max)(target, recent_ms / 1000.0);
++        step = (std::min)(step, 1.0 / 15.0);
++    }
++    g_fps_game_step.store(static_cast<float>(step), std::memory_order_relaxed);
++
++    // Bounded samples report the sampled guest steps separately from the measured wall rate.
++    thread_local int64_t sample_hz = -1;
++    thread_local int64_t sample_frames = 0;
++    thread_local int64_t sample_start_ns = 0;
++    thread_local int samples = 0;
++    constexpr int64_t kSampleFrames = 240;
++    const auto steady_now_ns = []() {
++        return std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now().time_since_epoch()).count();
++    };
++    if (sample_hz != active_hz) {
++        sample_hz = active_hz;
++        sample_frames = 0;
++        sample_start_ns = steady_now_ns();
++    }
++    if (++sample_frames >= kSampleFrames && samples < 8) {
++        const int64_t now_ns = steady_now_ns();
++        const double elapsed_ms = static_cast<double>(now_ns - sample_start_ns) / 1e6;
++        if (elapsed_ms >= 2000.0) {
++            const double wall_ms = elapsed_ms / static_cast<double>(sample_frames);
++            const double limiter_ms = static_cast<double>(g_fps_limiter_step.load(std::memory_order_relaxed)) * 1000.0;
++            const double game_ms = static_cast<double>(g_fps_game_step.load(std::memory_order_relaxed)) * 1000.0;
++            NXLOG_I("xc2", "frame rate sample: active %lld fps, guest limiter %.2f ms, guest game %.2f ms, wall %.2f ms (%.1f fps) over %lld frames",
++                    static_cast<long long>(active_hz), limiter_ms, game_ms, wall_ms,
++                    wall_ms > 0.0 ? 1000.0 / wall_ms : 0.0, static_cast<long long>(sample_frames));
++            ++samples;
++            sample_frames = 0;
++            sample_start_ns = now_ns;
++        }
++    }
+ }
+ 
+ // Retail 3.0.1 manual-exposure ring-buffer clear fix (Issue #113):
+@@ -3287,70 +3610,34 @@
+     const bool has_300_slot = nxrt::mem::is_mapped(period_addr, 4) &&
+                               (std::memcpy(&old, reinterpret_cast<const void*>(period_addr), 4), std::fabs(old - (1.0f / 60.0f)) <= 1e-4f);
+     if (!has_300_slot) {
++        const std::string build_id = nxrt::cheats::main_build_id();
++        if (!xc2_301_build_id_matches(build_id)) {
++            NXLOG_W("xc2", "frame rate: main build id '%s' is not the supported Xenoblade 2 3.0.1 build; frame rate hooks disabled",
++                    build_id.empty() ? "unknown" : build_id.c_str());
++            return;
++        }
+         arm_seam_grass_hook_301(main_base);
+         arm_csm_shadow_hooks_301(main_base);
+-    }
+-    if (fps <= 0) return;
+-    if (!has_300_slot) {
+         arm_manual_exposure_ring_fix_301(main_base);
+-    }
+-    if (fps <= 0) return;
+-    if (!has_300_slot) {
+         g_fps_main_base = main_base;
+-        const float init_step = static_cast<float>(1.0 / static_cast<double>(fps));
+-        g_fps_limiter_step.store(init_step, std::memory_order_relaxed);
+-        g_fps_game_step.store(init_step, std::memory_order_relaxed);
+-        nxrt::fn_register(main_base + 0xba1320, host_vsync_period_301);
+-        arm_teardown_cadence_301(main_base, fps);
+-        const int64_t cutscene_fps = nxrt::config_get_int("xc2", "cutscene_fps", fps > 60 ? 60 : 0);
+-        NXLOG_I("xc2", "frame rate: hooked retail 3.0.1 vsync_period virtual at main+0xba1320 (target %lld fps, cutscene %lld fps, step %.2f ms)",
+-                static_cast<long long>(fps), static_cast<long long>(cutscene_fps), static_cast<double>(init_step) * 1000.0);
+-        nxrt::set_present_interval_hz(static_cast<double>(fps));
+-        nxrt::services::viapi::set_display_vsync_hz(static_cast<double>(fps));
+-        const bool follow = nxrt::config_get_bool("xc2", "fps_follow", true);
+-        if ((!follow && cutscene_fps <= 0) || !g_frame_limiter) return;
+-        std::thread([main_base, fps, cutscene_fps, follow] {
+-            constexpr uint64_t kCutsceneFlagOff = 0xedf1a0ull;
+-            int64_t cur_fps = fps;
+-            bool was_rt_cutscene = false;
+-            for (;;) {
+-                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+-                const bool in_movie = nxrt::media::is_movie_playing();
+-                bool in_rt_cutscene = false;
+-                const uint64_t flag_addr = main_base + kCutsceneFlagOff;
+-                if (nxrt::mem::is_mapped(flag_addr, 1)) {
+-                    uint8_t flag = 0;
+-                    std::memcpy(&flag, reinterpret_cast<const void *>(flag_addr), 1);
+-                    in_rt_cutscene = (flag & 1u) != 0;
+-                    if (in_rt_cutscene != was_rt_cutscene) {
+-                        was_rt_cutscene = in_rt_cutscene;
+-                        NXLOG_I("xc2", "real-time cutscene %s (main+0xedf1a0=0x%02x)", in_rt_cutscene ? "starts" : "ends", static_cast<unsigned>(flag));
+-                    }
+-                }
+-                const bool in_cutscene = in_movie || in_rt_cutscene;
+-                const int64_t want_fps = (in_cutscene && cutscene_fps > 0 && cutscene_fps < fps) ? cutscene_fps : fps;
+-                if (want_fps != cur_fps) {
+-                    cur_fps = want_fps;
+-                    g_teardown_fps.store(cur_fps, std::memory_order_relaxed);
+-                    nxrt::set_present_interval_hz(static_cast<double>(cur_fps));
+-                    nxrt::services::viapi::set_display_vsync_hz(static_cast<double>(cur_fps));
+-                    g_frame_limiter->set_target_fps(static_cast<double>(cur_fps));
+-                    NXLOG_I("xc2", "frame rate -> %lld fps (%s)", static_cast<long long>(cur_fps),
+-                            in_movie ? "AV1 movie" : in_rt_cutscene ? "real-time cutscene" : "gameplay");
+-                }
+-                const double target = 1.0 / static_cast<double>(cur_fps);
+-                g_fps_limiter_step.store(static_cast<float>(target), std::memory_order_relaxed);
+-                double step = target;
+-                if (follow) {
+-                    const double recent_ms = g_frame_limiter->recent_mean_ms(5, 250.0);
+-                    if (recent_ms > 0.0) step = (std::max)(target, recent_ms / 1000.0);
+-                    step = (std::min)(step, 1.0 / 15.0);
+-                }
+-                g_fps_game_step.store(static_cast<float>(step), std::memory_order_relaxed);
+-            }
+-        }).detach();
++        g_fps_301_follow.store(nxrt::config_get_bool("xc2", "fps_follow", true), std::memory_order_relaxed);
++        g_fps_301_cutscene_limit.store(nxrt::config_get_int("xc2", "cutscene_fps", 60), std::memory_order_relaxed);
++        g_fps_301_active_hz.store(0, std::memory_order_relaxed);
++        g_fps_301_ready.store(false, std::memory_order_release);
++        g_teardown_fps.store(60, std::memory_order_relaxed);
++        g_fps_limiter_step.store(1.0f / 60.0f, std::memory_order_relaxed);
++        g_fps_game_step.store(1.0f / 60.0f, std::memory_order_relaxed);
++        nxrt::fn_register(main_base + 0xba1320ull, host_vsync_period_301);
++        arm_teardown_cadence_301(main_base);
++        g_fps_301_play_state.store(0, std::memory_order_release);
++        arm_gameplay_state_observer_301(main_base);
++        g_fps_301_active.store(true, std::memory_order_release);
++        NXLOG_I("xc2", "frame rate: hooked retail 3.0.1 vsync_period virtual at main+0xba1320; F1 frame limit drives the rate (cutscene limit %lld fps, menu cap 60 fps, follow %s)",
++                static_cast<long long>(g_fps_301_cutscene_limit.load(std::memory_order_relaxed)),
++                g_fps_301_follow.load(std::memory_order_relaxed) ? "on" : "off");
+         return;
+     }
++    if (fps <= 0) return;
+     // [xc2] fps_interval (default 2): the game's "vsyncs per frame". 2 with period 1/(2 fps) is the shipping arrangement;
+     // 1 makes the period 1/fps itself, as the NS1 patch page does (frame_rate.c interval_store), which also changes what
+     // the code that counts vsyncs (present requests, lip sync) sees.
+@@ -4622,17 +4909,37 @@
+ // [xc2] frame_boundary = 1 (default true): drive play-mode frame pacing and low-latency markers
+ // from retail 3.0.1 ml::DevGraphNx::renderSyncSys (main+0xb8eaa0; 60 Hz, 1:1 with present).
+ static void arm_frame_boundary(uint64_t main_base) {
+-    if (!nxrt::config_get_bool("xc2", "frame_boundary", true)) return;
++    const bool drive_frame_boundary = nxrt::config_get_bool("xc2", "frame_boundary", true);
++    const bool fps_path = g_fps_301_active.load(std::memory_order_acquire);
++    if (!drive_frame_boundary && !fps_path) return;
++    static std::atomic<bool> pacing{false};
++    pacing.store(drive_frame_boundary, std::memory_order_relaxed);
+     static std::atomic<bool> first{false};
+     const uint32_t h = nxrt::hook_add_entry(main_base + 0xb8eaa0, [](Ctx *c, uint64_t, void *) -> int {
+         if (!first.exchange(true, std::memory_order_relaxed)) {
+             NXLOG_I("xc2", "frame_boundary: first boundary tick at main+0xb8eaa0 (lr=0x%llx)",
+                     static_cast<unsigned long long>(c->x[30]));
+         }
+-        nxrt::play::frame_boundary_tick();
++        update_frame_rate_301();
++        if (pacing.load(std::memory_order_relaxed)) nxrt::play::frame_boundary_tick();
+         return 0;
+     });
+-    NXLOG_I("xc2", "frame_boundary = 1: armed at main+0xb8eaa0 (hook %u)", h);
++    if (fps_path) {
++        const bool teardown_ok = g_fps_301_teardown_ok.load(std::memory_order_acquire);
++        const bool observer_ok = g_fps_301_observer_ok.load(std::memory_order_acquire);
++        const bool ready = h != 0 && teardown_ok && observer_ok;
++        g_fps_301_ready.store(ready, std::memory_order_release);
++        if (h == 0) {
++            NXLOG_W("xc2", "frame rate: frame boundary hook registration failed at main+0xb8eaa0; F1 frame rate held at 60 fps");
++        } else if (ready) {
++            if (drive_frame_boundary)
++                NXLOG_I("xc2", "frame_boundary = 1: armed at main+0xb8eaa0 (hook %u)", h);
++            else
++                NXLOG_I("xc2", "frame_boundary = 0: frame rate updates armed at main+0xb8eaa0 (hook %u)", h);
++        }
++    } else if (drive_frame_boundary) {
++        NXLOG_I("xc2", "frame_boundary = 1: armed at main+0xb8eaa0 (hook %u)", h);
++    }
+ }
+ 
+ // ---- graphics object scan (diagnostic, HANDOVER 57) ---------------------------------------------------------------------------
+@@ -5994,6 +6301,7 @@
+     arm_delta_scan(main_base);
+     arm_period_probe(main_base);
+     arm_frame_boundary(main_base);
++    update_frame_rate_301();
+     arm_obj_scan(main_base);
+     arm_ns1_probe(main_base);
+     arm_ns2_mem_probe(main_base);

@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Shared preparation of the native runtime build tree used by both title adapters.
+# Shared preparation of the native runtime build tree used by the title adapters.
 #
-# Both `build_native_boot.sh` targets source this file. It resolves one build directory, configures
-# it with the maintained CMake project when needed, builds the production graphics runtime and
-# proves that every header and archive the boot scripts include or link exists. The result is the
-# same tree the freshness contract and the Rust launcher resolve.
+# The title `build_native_boot.sh` scripts source this file. It resolves one build directory,
+# configures it with the maintained CMake project when needed, builds the production graphics
+# runtime and proves that every header and archive the boot scripts include or link exists. The
+# result is the same tree the freshness contract and the Rust launcher resolve.
 #
 # The caller sets RT to the runtime-native directory. The caller may set NXRT_GFX_BUILD to an
 # explicit build directory; otherwise the managed per-user cache is used. A value that names the
-# managed directory itself is still managed, so an invalid cache there can be replaced.
+# managed directory itself is still managed, so an invalid cache there can be replaced. A packaged
+# runtime-native source tree with the managed build directory is built from a stable mirror beside
+# it; an explicit build directory other than the managed one or a source checkout builds from RT
+# itself.
 #
-# The preparation is serialised by an advisory lock in the build directory. A second Setup waits
-# for the first to finish instead of racing it. The lock is released before the caller takes the
-# link lock, so the ordering is prepare -> link and cannot deadlock.
+# The preparation is serialised by an advisory lock in the build directory. It also holds the
+# link lock shared while it synchronises the packaged source mirror and updates the build tree, so
+# a link never reads sources that are being replaced. All locks are released before the caller
+# takes the link lock exclusively, so the ordering is prepare -> link and cannot deadlock.
 
 # Native build scripts use the launcher-managed interpreter. Inherited Python path overrides from
 # a user shell must not redirect its imports.
@@ -49,6 +53,36 @@ runtime_build_dir() {
   else
     managed_runtime_build_dir
   fi
+}
+
+# The stable source mirror for a packaged runtime-native tree under the managed cache. A packaged
+# launcher can mount its sources at a different path on each run, so CMake builds from this mirror
+# instead.
+managed_runtime_source_mirror_dir() {
+  local build dir
+  build="$(managed_runtime_build_dir)" || return 2
+  dir="$(dirname -- "$build")"
+  if [[ -d "$dir" ]]; then
+    dir="$(cd -- "$dir" >/dev/null 2>&1 && pwd -P)" || return 2
+  fi
+  printf '%s/runtime-native-source\n' "$dir"
+}
+
+runtime_source_is_packaged() {
+  local source="${1%/}"
+  [[ "$source" == */usr/share/xenoblade-launcher/runtime-native ||
+     "$source" == */usr/share/xc2-launcher/runtime-native ]]
+}
+
+runtime_build_is_managed() {
+  local build="$1" managed managed_abs build_abs
+  if [[ -z "${NXRT_GFX_BUILD:-}" ]]; then
+    return 0
+  fi
+  managed="$(managed_runtime_build_dir 2>/dev/null)" || return 1
+  managed_abs="$(cd -- "$managed" 2>/dev/null && pwd -P)" || return 1
+  build_abs="$(cd -- "$build" 2>/dev/null && pwd -P)" || return 1
+  [[ -n "$managed_abs" && "$build_abs" == "$managed_abs" ]]
 }
 
 # The NGX SDK directory. The launcher installs the official SDK into the same managed cache so a
@@ -97,12 +131,12 @@ runtime_header_paths() {
 }
 
 runtime_cache_matches() {
-  local build="$1" cache="$build/CMakeCache.txt"
+  local build="$1" source="${2:-$RT}" cache="$build/CMakeCache.txt"
   [[ -f "$cache" ]] || return 1
   local home gen
   home="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$cache" | head -n1)"
   gen="$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' "$cache" | head -n1)"
-  [[ "$home" == "$RT" ]] || return 1
+  [[ "$home" == "$source" ]] || return 1
   [[ "$gen" == "Ninja" ]] || return 1
   grep -q '^NXRT_BUILD_GFX:BOOL=ON$' "$cache" || return 1
   return 0
@@ -500,7 +534,7 @@ runtime_prereqs() {
 # managed even when `NXRT_GFX_BUILD` names it: a caller that pins the default must not turn a
 # recoverable cache mismatch into a hard failure.
 runtime_reset_invalid_tree() {
-  local build="$1" managed="" managed_abs="" build_abs=""
+  local build="$1" source="${2:-$RT}" managed="" managed_abs="" build_abs=""
   managed="$(managed_runtime_build_dir)" || managed=""
   if [[ -n "${NXRT_GFX_BUILD:-}" ]]; then
     if [[ -n "$managed" ]]; then
@@ -508,21 +542,22 @@ runtime_reset_invalid_tree() {
       build_abs="$(cd "$build" 2>/dev/null && pwd -P)" || build_abs=""
     fi
     if [[ -z "$managed_abs" || "$build_abs" != "$managed_abs" ]]; then
-      echo "ERROR: $build is not a usable CMake tree for $RT (wrong source directory, generator or options)" >&2
+      echo "ERROR: $build is not a usable CMake tree for $source (wrong source directory, generator or options)" >&2
       echo "ERROR: remove or reconfigure that explicit NXRT_GFX_BUILD directory, or unset it to use the managed cache" >&2
       return 2
     fi
   fi
-  echo "-- runtime: replacing the managed build tree (its CMake cache no longer matches $RT)"
-  # Keep the lock file so a waiting Setup still waits on the same inode.
-  find "$build" -mindepth 1 -maxdepth 1 ! -name '.nxrt-prepare.lock' -exec rm -rf -- {} +
+  echo "-- runtime: replacing the managed build tree (its CMake cache no longer matches $source)"
+  # Keep the lock files so a waiting Setup and link still wait on the same inodes.
+  find "$build" -mindepth 1 -maxdepth 1 ! -name '.nxrt-prepare.lock' ! -name '.nxrt-link.lock' \
+    -exec rm -rf -- {} +
 }
 
 runtime_configure() {
   nxrt_host_env_init
-  local build="$1"
+  local build="$1" source="${2:-$RT}"
   local -a args=(
-    -S "$RT" -B "$build" -G Ninja
+    -S "$source" -B "$build" -G Ninja
     -DCMAKE_BUILD_TYPE=Release
     -DNXRT_BUILD_GFX=ON
     -DNXRT_BUILD_TESTS=OFF
@@ -581,7 +616,41 @@ prepare_runtime_build() {
   fi
   if ! flock -w "${NXRT_PREPARE_LOCK_WAIT:-3600}" 8; then
     echo "timed out waiting for the runtime preparation lock $lock (another Setup is preparing the runtime)" >&2
-    return 2
+    exec 8>&-; return 2
+  fi
+  # Hold the link lock shared for the whole preparation so a packaged source mirror and the build
+  # tree cannot change while a link is reading them, and a link cannot start during a replacement.
+  local link_lock="$build/.nxrt-link.lock"
+  if ! exec 7>>"$link_lock"; then
+    echo "cannot create the runtime link lock $link_lock" >&2
+    exec 8>&-; return 2
+  fi
+  if ! flock -s -w "${NXRT_LINK_LOCK_WAIT:-1800}" 7; then
+    echo "timed out waiting for the runtime link lock $link_lock (another Setup is linking)" >&2
+    exec 7>&- 8>&-; return 2
+  fi
+
+  local runtime_source="$RT"
+  if runtime_source_is_packaged "$RT" && runtime_build_is_managed "$build"; then
+    runtime_source="$(managed_runtime_source_mirror_dir)" || { exec 7>&- 8>&-; return 2; }
+    local helper_dir helper report
+    helper_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd -P)" || {
+      echo "cannot locate the packaged runtime source mirror helper" >&2
+      exec 7>&- 8>&-; return 2
+    }
+    helper="$helper_dir/runtime_source_mirror.py"
+    if [[ ! -f "$helper" ]]; then
+      echo "missing packaged runtime source mirror helper: $helper" >&2
+      exec 7>&- 8>&-; return 2
+    fi
+    if ! report="$("${NXRT_BUILD_PYTHON:-python3}" -B "$helper" --source "$RT" --mirror "$runtime_source" 2>&1)"; then
+      echo "ERROR: cannot synchronise the packaged runtime source mirror $runtime_source from $RT" >&2
+      if [[ -n "$report" ]]; then printf '%s\n' "$report" >&2; fi
+      exec 7>&- 8>&-; return 2
+    fi
+    if [[ -n "$report" ]]; then
+      printf -- '-- runtime: %s\n' "$report"
+    fi
   fi
 
   # A runtime that gains or loses the NGX SDK must be configured again, or CMake would keep the
@@ -607,31 +676,31 @@ prepare_runtime_build() {
   host_recorded="$(cat "$build/.nxrt-host-env" 2>/dev/null || true)"
   if [[ "$host_fp" != "$host_recorded" ]]; then host_changed=1; fi
 
-  if ! runtime_cache_matches "$build"; then
+  if ! runtime_cache_matches "$build" "$runtime_source"; then
     if [[ -f "$build/CMakeCache.txt" ]]; then
-      runtime_reset_invalid_tree "$build" || { exec 8>&-; return 2; }
+      runtime_reset_invalid_tree "$build" "$runtime_source" || { exec 7>&- 8>&-; return 2; }
     fi
-    runtime_configure "$build" || { exec 8>&-; return 2; }
+    runtime_configure "$build" "$runtime_source" || { exec 7>&- 8>&-; return 2; }
     ngx_configured=1
   elif [[ "$ngx_changed" == 1 && ( -n "$ngx_recorded" || "$ngx_now" != "-" || "$ngx_built" != "$ngx_expected" ) ]]; then
     echo "-- runtime: NGX SDK availability changed ($ngx_now); reconfiguring"
-    runtime_configure "$build" || { exec 8>&-; return 2; }
+    runtime_configure "$build" "$runtime_source" || { exec 7>&- 8>&-; return 2; }
     ngx_configured=1
   elif [[ "$host_changed" == 1 ]]; then
     echo "-- runtime: host toolchain or media package discovery changed; reconfiguring"
-    runtime_configure "$build" || { exec 8>&-; return 2; }
+    runtime_configure "$build" "$runtime_source" || { exec 7>&- 8>&-; return 2; }
     ngx_configured=1
   fi
   if [[ "$ngx_changed" == 1 || "$ngx_configured" == 1 ]]; then
     printf '%s\n' "$ngx_now" >"$build/.nxrt-ngx-sdk" || {
       echo "cannot record the NGX SDK state in $build/.nxrt-ngx-sdk" >&2
-      exec 8>&-; return 2
+      exec 7>&- 8>&-; return 2
     }
   fi
   if [[ "$host_changed" == 1 || "$ngx_configured" == 1 ]]; then
     printf '%s\n' "$host_fp" >"$build/.nxrt-host-env" || {
       echo "cannot record the host discovery in $build/.nxrt-host-env" >&2
-      exec 8>&-; return 2
+      exec 7>&- 8>&-; return 2
     }
   fi
 
@@ -645,8 +714,8 @@ prepare_runtime_build() {
   fi
   echo "-- runtime: build production archives in $build (jobs $runtime_jobs)"
   cmake --build "$build" --target nxrt_gfx nxrt -- -j "$runtime_jobs" \
-    || { exec 8>&-; return 2; }
-  runtime_verify_outputs "$build" || { exec 8>&-; return 2; }
+    || { exec 7>&- 8>&-; return 2; }
+  runtime_verify_outputs "$build" || { exec 7>&- 8>&-; return 2; }
 
   # Judge freshness against Ninja's dependency graph after the build. The recorded input-set
   # fingerprint is not consulted here: a tree that was just configured has no record yet, and a
@@ -659,14 +728,14 @@ prepare_runtime_build() {
     if [[ -n "$stale" ]]; then
       echo "ERROR: the runtime build is still stale after building:" >&2
       printf '%s\n' "$stale" | sed 's/^/   /' >&2
-      exec 8>&-; return 2
+      exec 7>&- 8>&-; return 2
     fi
     printf '%s\n' "$(runtime_input_fingerprint)" >"$build/.nxrt-inputs.fingerprint" || {
       echo "cannot record the runtime input set in $build/.nxrt-inputs.fingerprint" >&2
-      exec 8>&-; return 2
+      exec 7>&- 8>&-; return 2
     }
   fi
-  exec 8>&-
+  exec 7>&- 8>&-
   echo "-- runtime: ready ($build)"
   return 0
 }

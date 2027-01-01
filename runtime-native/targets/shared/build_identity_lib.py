@@ -1988,6 +1988,883 @@ def _safe_reason(text: str) -> str:
     return (text or "").replace("\t", " ").replace("\n", " ").replace("\r", " ")
 
 
+class _ScopedReuseFailure(Exception):
+    """A scoped reuse proof could not be established."""
+
+
+def _scoped_require(condition, message: str) -> None:
+    if not condition:
+        raise _ScopedReuseFailure(message)
+
+
+_SCOPED_SHA256 = re.compile(r"[0-9a-f]{64}")
+_SCOPED_XC2_EXTRA_LABELS = frozenset({
+    "repo/runtime-native/targets/xc2ns2/native/apply_upstream_patch.py",
+    "repo/runtime-native/targets/xc2ns2/native/patches/xc2_boot-frame-rate.diff",
+    "repo/runtime-native/targets/xc2ns2/native/patches/xc2_nav_overlay-ui-language.diff",
+    "repo/runtime-native/targets/xc2ns2/native/patches/xc2_party_switch-frame-menu.diff",
+    "repo/runtime-native/games/xc2ns2/xc2_frame_policy.h",
+})
+_SCOPED_XC3_SITES_PREFIX = "repo/runtime-native/targets/xc3ns2/native/sites/"
+
+
+def _scoped_is_sha(value) -> bool:
+    return isinstance(value, str) and bool(_SCOPED_SHA256.fullmatch(value))
+
+
+def _scoped_load_json(path, label: str) -> dict:
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise _ScopedReuseFailure("%s is not readable JSON: %s" % (label, exc))
+    _scoped_require(isinstance(document, dict), "%s is not an object" % label)
+    return document
+
+
+def _scoped_file_entries(files, label: str) -> dict:
+    _scoped_require(isinstance(files, list), "%s file list is not an array" % label)
+    mapping = {}
+    labels = []
+    for entry in files:
+        _scoped_require(isinstance(entry, dict), "%s has an invalid entry" % label)
+        name = entry.get("label")
+        digest = entry.get("sha256")
+        _scoped_require(
+            isinstance(name, str) and bool(name),
+            "%s has an invalid file label" % label,
+        )
+        _scoped_require(_scoped_is_sha(digest), "%s has an invalid file digest" % label)
+        _scoped_require(name not in mapping, "%s has a duplicate file label" % label)
+        mapping[name] = digest
+        labels.append(name)
+    _scoped_require(labels == sorted(labels), "%s file list is not sorted" % label)
+    return mapping
+
+
+def _scoped_extra_inventory(files, digest, label: str):
+    mapping = _scoped_file_entries(files, label)
+    document = {
+        "schema": "nxrt.extra-file-inventory/1",
+        "platform_namespace": platform_namespace(),
+        "files": files,
+    }
+    _scoped_require(
+        _scoped_is_sha(digest) and canonical_digest(document) == digest,
+        "%s digest does not match its file list" % label,
+    )
+    document["digest"] = digest
+    return document, mapping
+
+
+def _scoped_check_extra_changes(title: str, prior: dict, current: dict, modules: list[str]) -> None:
+    changed = sorted(
+        name for name in set(prior) | set(current)
+        if prior.get(name) != current.get(name)
+    )
+    if title == "xc2ns2":
+        for name in changed:
+            _scoped_require(
+                name in _SCOPED_XC2_EXTRA_LABELS,
+                "extra file is not a scoped XB2 boot input: %s" % name,
+            )
+        return
+    if title == "xc3ns2":
+        module_set = set(modules)
+        for name in changed:
+            prefix = _SCOPED_XC3_SITES_PREFIX
+            _scoped_require(name.startswith(prefix), "extra file is not a scoped XB3 site file: %s" % name)
+            rest = name[len(prefix):]
+            _scoped_require(
+                rest.startswith("sites-") and rest.endswith(".txt"),
+                "extra file is not a scoped XB3 site file: %s" % name,
+            )
+            owner = rest[len("sites-"):-len(".txt")]
+            _scoped_require(
+                owner in module_set,
+                "extra file is not a scoped XB3 module site file: %s" % name,
+            )
+        return
+    _scoped_require(
+        not changed,
+        "extra file changes are not eligible for scoped reuse for %s" % title,
+    )
+
+
+def _scoped_validate_current_context(context: dict) -> None:
+    title = context.get("title")
+    _scoped_require(context.get("schema") == SCHEMA_CONTEXT, "identity context schema is not supported")
+    _scoped_require(isinstance(title, str) and bool(title), "identity context has no title")
+    _scoped_require(context.get("platform_namespace") == platform_namespace(), "identity context namespace differs")
+    extras = context.get("extra_files")
+    _scoped_require(isinstance(extras, dict), "identity context has no extra-file inventory")
+    _scoped_require(extras.get("schema") == "nxrt.extra-file-inventory/1", "extra-file inventory schema is not supported")
+    _scoped_require(extras.get("platform_namespace") == platform_namespace(), "extra-file inventory namespace differs")
+    _scoped_extra_inventory(extras.get("files"), extras.get("digest"), "current extra inventory")
+    compile_actions = context.get("compile_actions")
+    _scoped_require(isinstance(compile_actions, dict), "identity context has no compile actions")
+    scoped = compile_actions.get("lift_scoped")
+    _scoped_require(isinstance(scoped, dict) and isinstance(scoped.get("spec"), dict), "identity context has no scoped lift compile action")
+    _scoped_require(
+        canonical_digest(scoped["spec"]) == scoped.get("digest") == scoped.get("signature"),
+        "current scoped lift compile action is not self-consistent",
+    )
+    base = context.get("lift_action_base")
+    _scoped_require(isinstance(base, dict) and isinstance(base.get("spec"), dict), "identity context has no scoped lift action")
+    _scoped_require(
+        canonical_digest(base["spec"]) == base.get("digest") == base.get("signature"),
+        "current scoped lift action is not self-consistent",
+    )
+    _scoped_require(base["spec"].get("schema") == SCHEMA_LIFT_ACTION, "scoped lift action schema is not supported")
+    _scoped_require(base["spec"].get("compile_action") == scoped.get("digest"), "scoped lift action does not bind its compile action")
+    _scoped_require(base["spec"].get("compile_action_spec") == scoped, "scoped lift action compile spec differs")
+    _scoped_require(base["spec"].get("extra_files") == extras, "scoped lift action extra inventory differs")
+    lifter = context.get("lifter_inputs")
+    _scoped_require(isinstance(lifter, dict), "identity context has no lifter inputs")
+    _scoped_require(lifter.get("status") == "ok", "current lifter inputs are not complete")
+    _scoped_require(isinstance(lifter.get("lifter"), str) and bool(lifter.get("lifter")), "current lifter identity is empty")
+    bucket = lifter.get("bucket")
+    _scoped_require(isinstance(bucket, str), "current lifter bucket is invalid")
+    computed_identity = canonical_digest({
+        "schema": "nxrt.lifter-identity/1",
+        "platform_namespace": platform_namespace(),
+        "lifter": lifter["lifter"],
+        "bucket": bucket,
+    })
+    _scoped_require(lifter.get("lifter_identity") == computed_identity, "current lifter identity is not self-consistent")
+
+
+def _scoped_prior_lifter(doc: dict, context: dict):
+    modules = context["modules"]
+    namespace = platform_namespace()
+    current = context["lifter_inputs"]
+    summary = doc.get("lifter_inputs")
+    _scoped_require(isinstance(summary, dict), "prior lifter inputs are missing")
+    _scoped_require(summary.get("status") == "ok", "prior lifter inputs are not complete")
+    summary_modules = summary.get("modules")
+    _scoped_require(isinstance(summary_modules, dict), "prior lifter module table is missing")
+    _scoped_require(set(summary_modules) == set(modules), "prior lifter modules differ from the current modules")
+    lifter_identity = summary.get("lifter_identity")
+    _scoped_require(_scoped_is_sha(lifter_identity), "prior lifter identity is invalid")
+    _scoped_require(
+        lifter_identity == current.get("lifter_identity"),
+        "lifter identity changed since the published generation",
+    )
+    module_inputs = {}
+    module_digests = {}
+    module_entries = []
+    for module in sorted(modules):
+        entry = summary_modules.get(module)
+        _scoped_require(isinstance(entry, dict), "prior lifter input for %s is invalid" % module)
+        value = entry.get("input")
+        digest = entry.get("digest")
+        _scoped_require(isinstance(value, str) and bool(value), "prior lifter input for %s is empty" % module)
+        _scoped_require(_scoped_is_sha(digest), "prior lifter input digest for %s is invalid" % module)
+        expected_digest = canonical_digest({
+            "schema": SCHEMA_LIFTER_MODULE,
+            "platform_namespace": namespace,
+            "lifter_identity": lifter_identity,
+            "module": module,
+            "input": value,
+        })
+        _scoped_require(expected_digest == digest, "prior lifter module digest for %s is inconsistent" % module)
+        module_inputs[module] = value
+        module_digests[module] = digest
+        module_entries.append({"module": module, "input": value, "digest": digest})
+    module_inputs_digest = canonical_digest({
+        "schema": "nxrt.lifter-module-inputs/1",
+        "platform_namespace": namespace,
+        "entries": module_entries,
+    })
+    _scoped_require(
+        summary.get("module_inputs_sha256") == module_inputs_digest,
+        "prior lifter module-input table digest is inconsistent",
+    )
+    kind = current.get("kind")
+    lifter = current.get("lifter")
+    bucket = current.get("bucket")
+    _scoped_require(isinstance(kind, str) and bool(kind), "current lifter kind is invalid")
+    _scoped_require(isinstance(lifter, str) and bool(lifter), "current lifter name is invalid")
+    _scoped_require(isinstance(bucket, str), "current lifter bucket is invalid")
+    reconstructed = {
+        "schema": SCHEMA_LIFTER,
+        "platform_namespace": namespace,
+        "kind": kind,
+        "status": "ok",
+        "reason": "",
+        "lifter": lifter,
+        "bucket": bucket,
+        "modules": module_inputs,
+        "module_digests": module_digests,
+        "lifter_identity": lifter_identity,
+        "module_inputs_sha256": module_inputs_digest,
+    }
+    _scoped_require(
+        _scoped_is_sha(summary.get("digest")) and canonical_digest(reconstructed) == summary.get("digest"),
+        "prior lifter inputs do not match the reconstructed lifter identity or module table",
+    )
+    reconstructed["digest"] = summary.get("digest")
+    return reconstructed
+
+
+def _scoped_generated_document_inventory(inventory, root_label: str, label: str) -> dict:
+    namespace = platform_namespace()
+    _scoped_require(isinstance(inventory, dict), "%s is missing" % label)
+    _scoped_require(inventory.get("status") == "ok", "%s is not readable" % label)
+    files = inventory.get("files")
+    _scoped_require(isinstance(files, list), "%s file list is invalid" % label)
+    seen = set()
+    for item in files:
+        _scoped_require(isinstance(item, dict), "%s has an invalid file entry" % label)
+        _scoped_require(set(item.keys()) == {"path", "sha256"}, "%s file entry has unexpected fields" % label)
+        path = item.get("path")
+        _scoped_require(
+            isinstance(path, str) and bool(path) and not path.startswith("/")
+            and ".." not in path.split("/"),
+            "%s has an invalid relative path" % label,
+        )
+        _scoped_require(_scoped_is_sha(item.get("sha256")), "%s has an invalid file hash" % label)
+        _scoped_require(path not in seen, "%s has a duplicate file path" % label)
+        seen.add(path)
+    _scoped_require(inventory.get("count") == len(files), "%s file count is inconsistent" % label)
+    expected_digest = canonical_digest({
+        "schema": SCHEMA_INVENTORY,
+        "platform_namespace": namespace,
+        "root_label": root_label,
+        "files": files,
+    })
+    _scoped_require(
+        _scoped_is_sha(inventory.get("digest")) and inventory.get("digest") == expected_digest,
+        "%s digest is inconsistent" % label,
+    )
+    return {"files": files, "digest": expected_digest, "count": len(files)}
+
+
+def _scoped_generated_full_inventory(inventory, root_label: str, label: str) -> dict:
+    namespace = platform_namespace()
+    _scoped_require(isinstance(inventory, dict), "%s is missing" % label)
+    _scoped_require(inventory.get("schema") == SCHEMA_INVENTORY, "%s schema is not supported" % label)
+    _scoped_require(inventory.get("platform_namespace") == namespace, "%s namespace differs" % label)
+    _scoped_require(inventory.get("root_label") == root_label, "%s root label differs" % label)
+    _scoped_require(inventory.get("status") == "ok", "%s is not readable" % label)
+    parsed = _scoped_generated_document_inventory(inventory, root_label, label)
+    _scoped_require(inventory.get("files") == parsed["files"], "%s file list differs" % label)
+    _scoped_require(inventory.get("count") == parsed["count"], "%s count differs" % label)
+    _scoped_require(inventory.get("digest") == parsed["digest"], "%s digest differs" % label)
+    return parsed
+
+
+def _scoped_object_entries(objects, label: str) -> dict:
+    _scoped_require(isinstance(objects, list) and bool(objects), "%s object list is missing or empty" % label)
+    mapping = {}
+    names = []
+    for entry in objects:
+        _scoped_require(isinstance(entry, dict), "%s has an invalid object entry" % label)
+        _scoped_require(set(entry.keys()) == {"name", "sha256"}, "%s object entry has unexpected fields" % label)
+        name = entry.get("name")
+        digest = entry.get("sha256")
+        _scoped_require(
+            isinstance(name, str) and name.endswith(".o") and bool(name)
+            and "/" not in name and "\\" not in name,
+            "%s has an invalid object name" % label,
+        )
+        _scoped_require(_scoped_is_sha(digest), "%s has an invalid object hash" % label)
+        _scoped_require(name not in mapping, "%s has a duplicate object name" % label)
+        mapping[name] = digest
+        names.append(name)
+    _scoped_require(names == sorted(names), "%s object list is not sorted by name" % label)
+    return mapping
+
+
+def _scoped_hash_map(values, keys, label: str) -> dict:
+    _scoped_require(isinstance(values, dict), "%s is not an object" % label)
+    _scoped_require(set(values) == set(keys), "%s keys do not match the object set" % label)
+    for name, digest in values.items():
+        _scoped_require(_scoped_is_sha(digest), "%s has an invalid hash for %s" % (label, name))
+    return values
+
+
+def _scoped_prior_proof_inner(context: dict, roots: Roots, args, pointer, pointer_source,
+                              lift_primary_value: str) -> dict:
+    _scoped_validate_current_context(context)
+    title = context["title"]
+    namespace = platform_namespace()
+    modules = list(context["modules"])
+    generated_root = Path(context["generated_root"])
+    _scoped_require(pointer_source == "pointer", "no published generation pointer")
+    _scoped_require(isinstance(pointer, dict), "published generation pointer is missing")
+    identity_path = getattr(args, "build_identity", "") or ""
+    _scoped_require(isinstance(identity_path, str) and bool(identity_path), "published build identity path is missing")
+    _scoped_require(os.path.isfile(identity_path), "published build identity is missing")
+    doc = _scoped_load_json(identity_path, "published build identity")
+    _scoped_require(doc.get("schema") == "nxrt.native-build-identity/2", "published build identity schema is not supported")
+    _scoped_require(doc.get("title") == title, "published build identity title differs")
+    _scoped_require(doc.get("platform_namespace") == namespace, "published build identity namespace differs")
+    _scoped_require(doc.get("cpu_variant") == context.get("cpu_variant"), "CPU variant changed since the published generation")
+    state = doc.get("state")
+    _scoped_require(isinstance(state, dict), "published state is missing")
+    _scoped_require(pointer == state, "generation pointer does not match the published build identity state")
+    _scoped_require(state.get("schema") == SCHEMA_STATE, "published state schema is not supported")
+    _scoped_require(state.get("title") == title, "published state title differs")
+    _scoped_require(state.get("platform_namespace") == namespace, "published state namespace differs")
+    generation = state.get("generation")
+    _scoped_require(_scoped_is_sha(generation), "published state generation is invalid")
+    _scoped_require(
+        canonical_digest({key: value for key, value in state.items() if key != "generation"}) == generation,
+        "published state generation does not match its contents",
+    )
+
+    prior_lifter = _scoped_prior_lifter(doc, context)
+
+    patches_doc = doc.get("lifter_title_patches")
+    _scoped_require(isinstance(patches_doc, dict), "published lifter title patch record is missing")
+    prior_extra, prior_extra_map = _scoped_extra_inventory(
+        patches_doc.get("files"), patches_doc.get("digest"), "prior extra inventory"
+    )
+    current_extra_map = _scoped_file_entries(context["extra_files"].get("files"), "current extra inventory")
+    _scoped_check_extra_changes(title, prior_extra_map, current_extra_map, modules)
+    lifter_record = patches_doc.get("lifter_record")
+    _scoped_require(isinstance(lifter_record, str) and bool(lifter_record), "published lifter record label is invalid")
+    _scoped_require(lifter_record == context.get("lifter_record_label"), "lifter record label differs")
+
+    helper = doc.get("helper_headers")
+    _scoped_require(isinstance(helper, dict), "published helper header inventory is missing")
+    _scoped_require(helper.get("schema") == "nxrt.helper-header-inventory/1", "published helper header schema is not supported")
+    _scoped_require(helper.get("platform_namespace") == namespace, "published helper header namespace differs")
+    _scoped_require(isinstance(helper.get("files"), list), "published helper header file list is missing")
+    helper_digest = canonical_digest({
+        "schema": "nxrt.helper-header-inventory/1",
+        "platform_namespace": namespace,
+        "files": helper["files"],
+    })
+    _scoped_require(helper.get("digest") == helper_digest, "published helper header digest is inconsistent")
+
+    compile_actions = doc.get("compile_actions")
+    _scoped_require(isinstance(compile_actions, dict), "published compile actions are missing")
+    old_lift = compile_actions.get("lift")
+    _scoped_require(isinstance(old_lift, dict) and isinstance(old_lift.get("spec"), dict), "published lift action is missing")
+    old_spec = old_lift["spec"]
+    old_compile_wrapper = old_spec.get("compile_action_spec")
+    _scoped_require(isinstance(old_compile_wrapper, dict), "published lift compile action spec is missing")
+    old_compile = old_compile_wrapper.get("spec")
+    _scoped_require(isinstance(old_compile, dict), "published lift compile spec is missing")
+    _scoped_require(old_compile.get("schema") == SCHEMA_COMPILE, "published lift compile action schema is not supported")
+    _scoped_require(old_compile.get("platform_namespace") == namespace, "published lift compile action namespace differs")
+    _scoped_require(old_compile.get("kind") == "lift", "published lift compile action kind differs")
+    _scoped_require(old_compile.get("title") == title, "published lift compile action title differs")
+    _scoped_require(old_compile.get("compiler") == doc.get("compiler"), "published lift compile action compiler differs")
+    _scoped_require(old_compile.get("flags") == doc.get("lift_flags"), "published lift compile action flags differ")
+    _scoped_require(old_compile.get("defines") == [], "published lift compile action defines differ")
+    _scoped_require(old_compile.get("include_args") == doc.get("lift_include_args"), "published lift compile action includes differ")
+    _scoped_require(old_compile.get("profile") == doc.get("profile"), "published lift compile action profile differs")
+    _scoped_require(
+        old_compile.get("helper_headers") == {"digest": helper["digest"], "files": helper["files"]},
+        "published lift compile action helper headers differ",
+    )
+    old_compile_digest = canonical_digest(old_compile)
+    _scoped_require(
+        old_compile_wrapper.get("digest") == old_compile_wrapper.get("signature") == old_compile_digest,
+        "published lift compile action wrapper is inconsistent",
+    )
+    _scoped_require(old_spec.get("compile_action") == old_compile_digest, "published lift action compile digest is inconsistent")
+    _scoped_require(old_spec.get("schema") == SCHEMA_LIFT_ACTION, "published lift action schema is not supported")
+    _scoped_require(old_spec.get("platform_namespace") == namespace, "published lift action namespace differs")
+    _scoped_require(old_spec.get("title") == title, "published lift action title differs")
+    _scoped_require(old_spec.get("extra_files") == prior_extra, "published lift action extra inventory is inconsistent")
+    _scoped_require(old_spec.get("lifter_identity") == prior_lifter["lifter_identity"], "published lift action lifter identity differs")
+    _scoped_require(old_spec.get("lifter_status") == "ok", "published lift action lifter status is not complete")
+    _scoped_require(old_spec.get("lifter_record") == lifter_record, "published lift action lifter record differs")
+    old_full_lift_digest = canonical_digest(old_spec)
+    _scoped_require(old_lift.get("spec_digest") == old_full_lift_digest, "published full lift action digest is inconsistent")
+    _scoped_require(old_lift.get("signature") == old_full_lift_digest, "published full lift action signature is inconsistent")
+
+    old_boot = compile_actions.get("boot")
+    _scoped_require(isinstance(old_boot, dict) and isinstance(old_boot.get("spec"), dict), "published boot action is missing")
+    old_boot_spec = old_boot["spec"]
+    _scoped_require(old_boot_spec.get("schema") == SCHEMA_COMPILE, "published boot compile action schema is not supported")
+    _scoped_require(old_boot_spec.get("platform_namespace") == namespace, "published boot compile action namespace differs")
+    _scoped_require(old_boot_spec.get("kind") == "boot", "published boot compile action kind differs")
+    _scoped_require(old_boot_spec.get("title") == title, "published boot compile action title differs")
+    _scoped_require(old_boot_spec.get("compiler") == doc.get("compiler"), "published boot compile action compiler differs")
+    _scoped_require(old_boot_spec.get("flags") == doc.get("flags"), "published boot compile action flags differ")
+    _scoped_require(old_boot_spec.get("defines") == doc.get("defines"), "published boot compile action defines differ")
+    _scoped_require(old_boot_spec.get("include_args") == doc.get("include_args"), "published boot compile action includes differ")
+    _scoped_require(old_boot_spec.get("profile") == doc.get("profile"), "published boot compile action profile differs")
+    _scoped_require(
+        old_boot_spec.get("helper_headers") == {"digest": helper["digest"], "files": helper["files"]},
+        "published boot compile action helper headers differ",
+    )
+    old_boot_digest = canonical_digest(old_boot_spec)
+    _scoped_require(old_boot.get("spec_digest") == old_boot.get("signature") == old_boot_digest, "published boot compile action signature is inconsistent")
+
+    prior_scoped_compile = dict(old_compile)
+    prior_scoped_compile["helper_headers"] = {"digest": "object-depfile", "files": []}
+    prior_scoped_compile_digest = canonical_digest(prior_scoped_compile)
+    prior_scoped_compile_wrapper = {
+        "spec": prior_scoped_compile,
+        "digest": prior_scoped_compile_digest,
+        "signature": prior_scoped_compile_digest,
+    }
+    current_scoped_compile = context["compile_actions"]["lift_scoped"]
+    _scoped_require(
+        _scoped_is_sha(current_scoped_compile.get("digest"))
+        and prior_scoped_compile_wrapper["spec"] == current_scoped_compile.get("spec")
+        and prior_scoped_compile_wrapper == current_scoped_compile,
+        "lift compiler, CPU flags or scoped compile settings changed since the published generation",
+    )
+    prior_scoped_spec = dict(old_spec)
+    prior_scoped_spec["compile_action"] = prior_scoped_compile_digest
+    prior_scoped_spec["compile_action_spec"] = prior_scoped_compile_wrapper
+    prior_scoped_digest = canonical_digest(prior_scoped_spec)
+    _scoped_require(
+        _scoped_is_sha(lift_primary_value) and lift_primary_value == prior_scoped_digest,
+        "recorded lift primary marker is not the reconstructed prior scoped lift action",
+    )
+    expected_prior_spec = dict(context["lift_action_base"]["spec"])
+    expected_prior_spec["extra_files"] = prior_extra
+    _scoped_require(
+        canonical_digest(expected_prior_spec) == prior_scoped_digest,
+        "the current scoped lift action differs outside the verified prior extra inventory",
+    )
+
+    linked_closure = doc.get("linked_closure")
+    _scoped_require(isinstance(linked_closure, dict), "published linked closure is missing")
+    _scoped_require(linked_closure.get("schema") == "nxrt.linked-closure/1", "published linked closure schema is not supported")
+    _scoped_require(linked_closure.get("platform_namespace") == namespace, "published linked closure namespace differs")
+    _scoped_require(linked_closure.get("title") == title, "published linked closure title differs")
+    _scoped_require(linked_closure.get("lift_action") == old_lift["signature"], "published linked closure lift action differs")
+    _scoped_require(linked_closure.get("boot_compile_action") == old_boot["signature"], "published linked closure boot action differs")
+    closure_digest = linked_closure.get("digest")
+    _scoped_require(_scoped_is_sha(closure_digest), "published linked closure digest is invalid")
+    _scoped_require(
+        canonical_digest({key: value for key, value in linked_closure.items() if key != "digest"}) == closure_digest,
+        "published linked closure digest is inconsistent",
+    )
+    _scoped_require(state.get("linked_closure_digest") == closure_digest, "published state linked closure digest differs")
+    _scoped_require(state.get("lift_signature") == old_lift["signature"], "published state lift signature differs")
+    _scoped_require(state.get("boot_signature") == old_boot["signature"], "published state boot signature differs")
+
+    provenance = doc.get("provenance")
+    _scoped_require(isinstance(provenance, dict), "published provenance is missing")
+    _scoped_require(provenance.get("status") in VERIFIED_PROVENANCE_STATUSES, "published provenance is not verified")
+    _scoped_require(provenance.get("adoption") == "verified", "published provenance adoption is not verified")
+    module_status = provenance.get("module_status")
+    _scoped_require(isinstance(module_status, dict), "published provenance module table is missing")
+    _scoped_require(set(module_status) == set(modules), "published provenance modules differ from the current modules")
+    for module in modules:
+        _scoped_require(
+            provenance_is_verified(module_status.get(module)),
+            "published provenance for %s is not verified" % module,
+        )
+    verified_modules = provenance.get("verified_modules")
+    _scoped_require(isinstance(verified_modules, list), "published verified-module list is missing")
+    _scoped_require(
+        sorted(verified_modules) == sorted(modules),
+        "published verified-module list does not cover the current modules",
+    )
+    isolated_modules = provenance.get("isolated_modules")
+    _scoped_require(isinstance(isolated_modules, list) and not isolated_modules, "published provenance has isolated modules")
+    reproduced_modules = provenance.get("reproduced_modules", [])
+    _scoped_require(isinstance(reproduced_modules, list), "published reproduced-module list is invalid")
+    _scoped_require(
+        all(isinstance(name, str) and name in modules for name in reproduced_modules)
+        and len(set(reproduced_modules)) == len(reproduced_modules),
+        "published reproduced-module list is invalid",
+    )
+    reproduction_proof = provenance.get("reproduction_proof")
+    if reproduction_proof is not None:
+        _scoped_require(
+            bool(reproduced_modules) and valid_reproduction_proof(reproduction_proof),
+            "published reproduction proof is invalid",
+        )
+    else:
+        _scoped_require(not reproduced_modules, "published reproduction proof is missing")
+    _scoped_require(state.get("provenance_status") == provenance["status"], "published state provenance status differs")
+    _scoped_require(state.get("provenance_module_status") == module_status, "published state module provenance differs")
+    _scoped_require(state.get("generated_sources_adopted") is True, "published state did not adopt generated sources")
+    _scoped_require(state.get("provenance_adoption") == "verified", "published state provenance adoption differs")
+
+    executable = doc.get("executable")
+    _scoped_require(isinstance(executable, dict) and _scoped_is_sha(executable.get("sha256")), "published executable identity is invalid")
+    _scoped_require(state.get("executable_sha256") == executable["sha256"], "published state executable hash differs")
+    _scoped_require(state.get("executable_build_id") == executable.get("build_id"), "published state executable build-id differs")
+    _scoped_require(
+        state.get("executable_build_id_status") == executable.get("build_id_status", ""),
+        "published state executable build-id status differs",
+    )
+    manifest = doc.get("manifest")
+    if manifest is None:
+        _scoped_require(state.get("manifest_sha256") is None, "published state manifest hash differs")
+    else:
+        _scoped_require(isinstance(manifest, dict) and _scoped_is_sha(manifest.get("sha256")), "published manifest identity is invalid")
+        _scoped_require(state.get("manifest_sha256") == manifest["sha256"], "published state manifest hash differs")
+
+    boot_objects_doc = doc.get("boot_objects")
+    _scoped_require(isinstance(boot_objects_doc, dict), "published boot object table is missing")
+    boot_objects_map = boot_objects_doc.get("objects")
+    _scoped_require(isinstance(boot_objects_map, dict), "published boot object mapping is missing")
+    state_boot = state.get("boot_objects")
+    _scoped_require(isinstance(state_boot, dict), "published state boot object mapping is missing")
+    _scoped_require(set(state_boot) == set(boot_objects_map), "published state boot objects differ from the build identity")
+    for name, entry in state_boot.items():
+        _scoped_require(isinstance(entry, dict), "published state boot object entry is invalid")
+        _scoped_require(isinstance(entry.get("source"), str) and bool(entry.get("source")), "published boot object source is invalid")
+        reference = boot_objects_map[name]
+        _scoped_require(isinstance(reference, dict), "published boot object reference is invalid")
+        for key in ("identity", "object_sha256", "marker_sha256"):
+            _scoped_require(_scoped_is_sha(entry.get(key)), "published boot object %s is invalid" % key)
+            _scoped_require(entry.get(key) == reference.get(key), "published boot object %s differs" % key)
+
+    generated_top = doc.get("generated_sources")
+    _scoped_require(isinstance(generated_top, dict), "published generated source record is missing")
+    _scoped_require(
+        generated_top.get("root_label") == context["generated_sources"].get("root_label"),
+        "published generated root label differs",
+    )
+    generated_modules = generated_top.get("modules")
+    _scoped_require(isinstance(generated_modules, dict), "published generated module table is missing")
+    _scoped_require(set(generated_modules) == set(modules), "published generated modules differ from the current modules")
+
+    doc_modules = doc.get("modules")
+    state_modules = state.get("modules")
+    _scoped_require(isinstance(doc_modules, dict), "published module table is missing")
+    _scoped_require(isinstance(state_modules, dict), "published state module table is missing")
+    _scoped_require(set(doc_modules) == set(modules), "published modules differ from the current modules")
+    _scoped_require(set(state_modules) == set(modules), "published state modules differ from the current modules")
+
+    module_actions = {}
+    for module in modules:
+        root_label = roots.label(generated_root / module)
+        generated_doc = generated_modules[module]
+        generated_parsed = _scoped_generated_document_inventory(
+            generated_doc, root_label, "published generated inventory for %s" % module
+        )
+        doc_module = doc_modules[module]
+        state_module = state_modules[module]
+        _scoped_require(isinstance(doc_module, dict), "published module record for %s is invalid" % module)
+        _scoped_require(isinstance(state_module, dict), "published state module record for %s is invalid" % module)
+        _scoped_require(
+            doc_module.get("generated_source_inventory") == generated_doc,
+            "published module generated inventory for %s differs" % module,
+        )
+        _scoped_require(
+            state_module.get("inventory_digest") == generated_parsed["digest"],
+            "published state inventory digest for %s differs" % module,
+        )
+        provenance_status = module_status[module]
+        adoption = provenance_status if provenance_is_verified(provenance_status) else "isolated-unverified"
+        _scoped_require(doc_module.get("provenance_status") == provenance_status, "published module provenance differs for %s" % module)
+        _scoped_require(doc_module.get("generated_source_adoption") == adoption, "published module adoption differs for %s" % module)
+        _scoped_require(doc_module.get("fresh_reuse_eligible") is provenance_is_verified(provenance_status), "published module eligibility differs for %s" % module)
+        _scoped_require(state_module.get("generated_source_adoption") == adoption, "published state adoption differs for %s" % module)
+        _scoped_require(state_module.get("fresh_reuse_eligible") is provenance_is_verified(provenance_status), "published state eligibility differs for %s" % module)
+
+        object_generation = doc_module.get("object_generation")
+        _scoped_require(isinstance(object_generation, dict), "published object generation for %s is missing" % module)
+        objects = state_module.get("objects")
+        object_map = _scoped_object_entries(objects, "published state objects for %s" % module)
+        _scoped_require(object_generation.get("objects") == objects, "published object list for %s differs" % module)
+        object_generation_digest = canonical_digest({
+            "schema": "nxrt.lift-object-generation/1",
+            "platform_namespace": namespace,
+            "module": module,
+            "objects": objects,
+        })
+        _scoped_require(
+            object_generation.get("digest") == object_generation_digest
+            == state_module.get("object_generation_digest"),
+            "published object generation digest for %s is inconsistent" % module,
+        )
+        object_markers = _scoped_hash_map(
+            state_module.get("lift_object_markers"), object_map.keys(),
+            "published object marker table for %s" % module,
+        )
+        _scoped_require(
+            object_generation.get("object_markers") == object_markers,
+            "published object marker hashes for %s differ" % module,
+        )
+        _scoped_require(
+            _scoped_is_sha(state_module.get("marker_sha256"))
+            and object_generation.get("marker_sha256") == state_module.get("marker_sha256"),
+            "published module marker hash for %s differs" % module,
+        )
+
+        archive = doc_module.get("archive_membership")
+        _scoped_require(isinstance(archive, dict), "published archive membership for %s is missing" % module)
+        _scoped_require(isinstance(archive.get("label"), str) and bool(archive.get("label")), "published archive label for %s is invalid" % module)
+        _scoped_require(_scoped_is_sha(archive.get("sha256")), "published archive hash for %s is invalid" % module)
+        _scoped_require(archive.get("sha256") == state_module.get("archive_sha256"), "published state archive hash for %s differs" % module)
+        archive_members = archive.get("members")
+        expected_members = sorted(
+            [{"name": name, "sha256": digest} for name, digest in object_map.items()],
+            key=lambda item: item["name"],
+        )
+        _scoped_require(archive_members == expected_members, "published archive members for %s differ" % module)
+        membership_digest = canonical_digest({
+            "schema": "nxrt.archive-members/1",
+            "platform_namespace": namespace,
+            "module": module,
+            "members": archive_members,
+        })
+        _scoped_require(
+            archive.get("digest") == membership_digest == state_module.get("archive_membership_digest"),
+            "published archive membership digest for %s is inconsistent" % module,
+        )
+
+        expected_action = module_action_spec(
+            title, module, {"digest": old_lift["signature"]},
+            root_label,
+            {"digest": generated_parsed["digest"], "count": generated_parsed["count"]},
+            prior_lifter["module_digests"][module],
+            provenance_status,
+        )
+        compile_action = doc_module.get("compile_action")
+        _scoped_require(isinstance(compile_action, dict), "published module compile action for %s is missing" % module)
+        _scoped_require(
+            compile_action.get("identity") == expected_action["identity"]
+            == state_module.get("module_identity"),
+            "published module identity for %s is inconsistent" % module,
+        )
+        _scoped_require(
+            compile_action.get("spec_digest") == expected_action["spec"]["lift_action"]
+            == old_lift["signature"],
+            "published module lift action for %s is inconsistent" % module,
+        )
+        module_actions[module] = expected_action
+
+    return {
+        "doc": doc,
+        "state": state,
+        "title": title,
+        "modules": modules,
+        "prior_extra": prior_extra,
+        "prior_extra_map": prior_extra_map,
+        "current_extra_map": current_extra_map,
+        "prior_lifter": prior_lifter,
+        "prior_scoped_lift_digest": prior_scoped_digest,
+        "prior_module_actions": module_actions,
+        "module_status": module_status,
+    }
+
+
+def _scoped_prior_proof(context: dict, roots: Roots, args, pointer, pointer_source,
+                        lift_primary_value: str):
+    try:
+        return _scoped_prior_proof_inner(context, roots, args, pointer, pointer_source, lift_primary_value), ""
+    except _ScopedReuseFailure as exc:
+        return None, str(exc)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+        return None, "scoped reuse proof is incomplete: %s" % exc
+
+
+def _scoped_lift_module_verify(module: str, module_dir: Path, context: dict, roots: Roots,
+                               proof: dict) -> dict:
+    namespace = platform_namespace()
+    title = proof["title"]
+    doc = proof["doc"]
+    state = proof["state"]
+    generated_root = Path(context["generated_root"])
+    module_root_label = roots.label(generated_root / module)
+    if title == "xc3ns2":
+        own_site = _SCOPED_XC3_SITES_PREFIX + "sites-%s.txt" % module
+        if proof["prior_extra_map"].get(own_site) != proof["current_extra_map"].get(own_site):
+            raise _ScopedReuseFailure("module site file changed for %s" % module)
+
+    prior_lifter = proof["prior_lifter"]
+    prior_lifter_module = doc["lifter_inputs"]["modules"][module]
+    current_lifter = context["lifter_inputs"]
+    current_input = (current_lifter.get("modules") or {}).get(module)
+    current_digest = (current_lifter.get("module_digests") or {}).get(module)
+    if current_input != prior_lifter_module["input"] or current_digest != prior_lifter_module["digest"]:
+        raise _ScopedReuseFailure("lifter module input changed for %s" % module)
+
+    current_inventory = (context.get("generated_sources", {}).get("modules") or {}).get(module)
+    parsed_current = _scoped_generated_full_inventory(
+        current_inventory, module_root_label, "current generated inventory for %s" % module
+    )
+    prior_generated = doc["generated_sources"]["modules"][module]
+    if (
+        current_inventory.get("status") != prior_generated.get("status")
+        or current_inventory.get("count") != prior_generated.get("count")
+        or current_inventory.get("digest") != prior_generated.get("digest")
+        or current_inventory.get("files") != prior_generated.get("files")
+    ):
+        raise _ScopedReuseFailure("generated sources changed for %s" % module)
+    actual_inventory = generated_inventory(generated_root / module, roots)
+    if (
+        actual_inventory.get("status") != "ok"
+        or actual_inventory.get("digest") != parsed_current["digest"]
+        or actual_inventory.get("files") != parsed_current["files"]
+    ):
+        raise _ScopedReuseFailure("generated sources on disk changed for %s" % module)
+
+    state_module = state["modules"][module]
+    doc_module = doc["modules"][module]
+    marker_path = module_dir / ".generated-source"
+    if not marker_path.is_file():
+        raise _ScopedReuseFailure("lift module marker is missing for %s" % module)
+    try:
+        marker_sha = sha256_file(marker_path)
+    except OSError as exc:
+        raise _ScopedReuseFailure("lift module marker cannot be read for %s: %s" % (module, exc))
+    if marker_sha != state_module["marker_sha256"] or marker_sha != doc_module["object_generation"]["marker_sha256"]:
+        raise _ScopedReuseFailure("lift module marker hash differs for %s" % module)
+    marker = _scoped_load_json(marker_path, "lift module marker for %s" % module)
+    if marker.get("generated_source_inventory") != current_inventory:
+        raise _ScopedReuseFailure("lift module marker generated inventory differs for %s" % module)
+
+    expected_objects = (context.get("lift_objects") or {}).get(module)
+    if not isinstance(expected_objects, dict) or not expected_objects:
+        raise _ScopedReuseFailure("no lift objects are described for %s" % module)
+    prior_objects = _scoped_object_entries(
+        state_module.get("objects"), "published state objects for %s" % module
+    )
+    if set(prior_objects) != set(expected_objects):
+        raise _ScopedReuseFailure("lift object set changed for %s" % module)
+    if not module_dir.is_dir():
+        raise _ScopedReuseFailure("lift object directory is missing for %s" % module)
+    actual_names = sorted(path.name for path in module_dir.glob("*.o"))
+    if actual_names != sorted(expected_objects):
+        raise _ScopedReuseFailure("lift object set on disk differs for %s" % module)
+
+    prior_object_markers = state_module["lift_object_markers"]
+    object_decisions = {}
+    actual_objects = []
+    actual_marker_hashes = {}
+    for obj_name in sorted(expected_objects):
+        info = expected_objects[obj_name]
+        if not isinstance(info, dict) or not isinstance(info.get("spec"), dict):
+            raise _ScopedReuseFailure("lift object description is invalid for %s/%s" % (module, obj_name))
+        current_spec = info["spec"]
+        if current_spec.get("schema") != SCHEMA_LIFT_OBJECT:
+            raise _ScopedReuseFailure("lift object schema is not supported for %s/%s" % (module, obj_name))
+        if (
+            not _scoped_is_sha(info.get("identity"))
+            or info.get("identity") != info.get("digest")
+            or canonical_digest(current_spec) != info.get("identity")
+        ):
+            raise _ScopedReuseFailure("current lift object identity is inconsistent for %s/%s" % (module, obj_name))
+        if current_spec.get("lift_action") != context["lift_action_base"]["digest"]:
+            raise _ScopedReuseFailure("current lift object action is inconsistent for %s/%s" % (module, obj_name))
+        if not isinstance(info.get("depfile"), dict) or info.get("depfile", {}).get("digest") != current_spec.get("depfile", {}).get("digest"):
+            raise _ScopedReuseFailure("lift object dependency identity is invalid for %s/%s" % (module, obj_name))
+        obj_path = module_dir / obj_name
+        if not obj_path.is_file():
+            raise _ScopedReuseFailure("lift object is missing for %s/%s" % (module, obj_name))
+        try:
+            actual_sha = sha256_file(obj_path)
+        except OSError as exc:
+            raise _ScopedReuseFailure("lift object cannot be read for %s/%s: %s" % (module, obj_name, exc))
+        if actual_sha != prior_objects[obj_name]:
+            raise _ScopedReuseFailure("lift object bytes differ from the published object for %s/%s" % (module, obj_name))
+
+        old_spec = dict(current_spec)
+        old_spec["lift_action"] = proof["prior_scoped_lift_digest"]
+        old_identity = canonical_digest(old_spec)
+        old_info = dict(info)
+        old_info["spec"] = old_spec
+        old_info["identity"] = old_identity
+        old_info["digest"] = old_identity
+        reuse = _lift_object_reuse(
+            module_dir, obj_name, old_info, True, False,
+            proof["module_status"][module],
+        )
+        if not reuse["fresh"]:
+            raise _ScopedReuseFailure("%s: %s" % (obj_name, reuse["reason"]))
+        marker_obj_path = module_dir / (obj_name + ".identity.json")
+        if not marker_obj_path.is_file():
+            raise _ScopedReuseFailure("lift object marker is missing for %s/%s" % (module, obj_name))
+        actual_marker_sha = sha256_file(marker_obj_path)
+        if actual_marker_sha != prior_object_markers[obj_name]:
+            raise _ScopedReuseFailure("lift object marker hash differs for %s/%s" % (module, obj_name))
+        marker_obj = _scoped_load_json(marker_obj_path, "lift object marker for %s/%s" % (module, obj_name))
+        source_path = old_info.get("source_path", "")
+        if not isinstance(source_path, str) or not source_path:
+            source_path = str(generated_root / module / old_info.get("source_name", ""))
+        expected_marker_obj = lift_object_marker_document(
+            title, module, obj_name,
+            {"identity": old_identity, "depfile": old_info["depfile"]},
+            actual_sha, source_path, roots,
+        )
+        if marker_obj != expected_marker_obj:
+            raise _ScopedReuseFailure("lift object marker differs for %s/%s" % (module, obj_name))
+        actual_marker_hashes[obj_name] = actual_marker_sha
+        actual_objects.append({"name": obj_name, "sha256": actual_sha})
+        object_decisions[obj_name] = {
+            "fresh": True,
+            "reason": "",
+            "marker_sha256": actual_marker_sha,
+            "actual_sha": actual_sha,
+        }
+
+    if actual_objects != doc_module["object_generation"]["objects"]:
+        raise _ScopedReuseFailure("lift object bytes differ from the published object set for %s" % module)
+    if actual_marker_hashes != prior_object_markers or actual_marker_hashes != doc_module["object_generation"]["object_markers"]:
+        raise _ScopedReuseFailure("lift object marker set differs for %s" % module)
+
+    archive_entry = (context.get("module_archives") or {}).get(module)
+    if not isinstance(archive_entry, dict) or not archive_entry.get("path"):
+        raise _ScopedReuseFailure("lift archive path is not configured for %s" % module)
+    archive_path = Path(archive_entry["path"])
+    if not archive_path.is_file():
+        raise _ScopedReuseFailure("lift archive is missing for %s" % module)
+    try:
+        archive_actual_sha = sha256_file(archive_path)
+    except OSError as exc:
+        raise _ScopedReuseFailure("lift archive cannot be read for %s: %s" % (module, exc))
+    archive_doc = doc_module["archive_membership"]
+    if (
+        archive_actual_sha != archive_doc["sha256"]
+        or archive_actual_sha != state_module["archive_sha256"]
+        or archive_actual_sha != archive_entry.get("sha256")
+    ):
+        raise _ScopedReuseFailure("lift archive hash differs for %s" % module)
+    archive_label = archive_entry.get("label")
+    if (
+        archive_label != archive_doc["label"]
+        or roots.label(archive_path) != archive_doc["label"]
+    ):
+        raise _ScopedReuseFailure("lift archive label differs for %s" % module)
+    archive_info = parse_ar_archive(archive_path)
+    if archive_info.get("status") != "ok":
+        raise _ScopedReuseFailure("lift archive is malformed for %s: %s" % (module, archive_info.get("reason", "")))
+    archive_members = sorted(
+        [{"name": item["name"], "sha256": item["sha256"]} for item in archive_info["members"]],
+        key=lambda item: item["name"],
+    )
+    expected_archive_members = sorted(actual_objects, key=lambda item: item["name"])
+    if archive_members != expected_archive_members or archive_members != archive_doc["members"]:
+        raise _ScopedReuseFailure("lift archive membership differs for %s" % module)
+    archive_expected = {
+        "schema": SCHEMA_ARCHIVE,
+        "platform_namespace": namespace,
+        "module": module,
+        "archive": archive_doc["label"],
+        "archive_sha256": archive_actual_sha,
+        "members": archive_members,
+    }
+    archive_expected["membership_digest"] = canonical_digest({
+        "schema": "nxrt.archive-members/1",
+        "platform_namespace": namespace,
+        "module": module,
+        "members": archive_members,
+    })
+    if (
+        archive_expected["membership_digest"] != archive_doc["digest"]
+        or archive_expected["membership_digest"] != state_module["archive_membership_digest"]
+    ):
+        raise _ScopedReuseFailure("lift archive membership digest differs for %s" % module)
+
+    expected_marker = module_marker_document(
+        title, module, proof["prior_module_actions"][module],
+        current_inventory, prior_lifter,
+        proof["module_status"][module], actual_objects, archive_expected,
+        mode="generated", lift_object_markers=actual_marker_hashes,
+    )
+    if marker != expected_marker:
+        raise _ScopedReuseFailure("lift module marker differs from the verified prior generation for %s" % module)
+    return object_decisions
+
+
 def _load_reuse_pointer(args, title: str):
     pointer = None
     source = "missing"
@@ -2153,6 +3030,11 @@ def check_reuse(args) -> dict:
             "objects": {},
         },
     }
+    scoped_proof = None
+    if lift_primary_status == "conflict" and lift_primary_value and not args.recovered:
+        scoped_proof, _ = _scoped_prior_proof(
+            context, roots, args, pointer, pointer_source, lift_primary_value
+        )
     for module in context["modules"]:
         decision = {"fresh": False, "reason": "", "archive_fresh": False, "archive_reason": "", "objects": {}}
         module_dir = Path(args.lift_obj_root) / module
@@ -2162,15 +3044,35 @@ def check_reuse(args) -> dict:
         )
         provenance_verified = provenance_is_verified(expected_provenance)
         primary_conflict = lift_primary_status == "conflict"
+        scoped_objects = None
+        scoped_module_reason = "lift primary marker conflicts with the current lift action"
+        if primary_conflict and scoped_proof is not None:
+            if not provenance_verified:
+                scoped_module_reason = "generated-source provenance is %s" % expected_provenance
+            else:
+                try:
+                    scoped_objects = _scoped_lift_module_verify(
+                        module, module_dir, context, roots, scoped_proof
+                    )
+                    if sorted(scoped_objects) != sorted(expected_objects):
+                        scoped_objects = None
+                        scoped_module_reason = "scoped lift object proof does not cover every expected object"
+                except _ScopedReuseFailure as exc:
+                    scoped_module_reason = str(exc)
+                except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+                    scoped_module_reason = "scoped reuse proof is incomplete: %s" % exc
         object_reasons = []
         for obj_name, info in sorted(expected_objects.items()):
             if primary_conflict:
-                obj_decision = {
-                    "fresh": False,
-                    "reason": "lift primary marker conflicts with the current lift action",
-                    "marker_sha256": "",
-                    "actual_sha": "",
-                }
+                if scoped_objects is not None:
+                    obj_decision = scoped_objects[obj_name]
+                else:
+                    obj_decision = {
+                        "fresh": False,
+                        "reason": scoped_module_reason,
+                        "marker_sha256": "",
+                        "actual_sha": "",
+                    }
             else:
                 obj_decision = _lift_object_reuse(
                     module_dir, obj_name, info, provenance_verified, args.recovered, expected_provenance

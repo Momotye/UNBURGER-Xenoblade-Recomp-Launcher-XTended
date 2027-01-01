@@ -50,6 +50,7 @@
 #include "extras/overlay_composite.h"
 #include "extras/pbr_overlay.h"
 #include "fps_stats.h"
+#include "fps_diag.h"
 
 namespace nxrt::gfx {
 namespace {
@@ -617,6 +618,7 @@ void Overlay::Impl::build_ui() {
                 }
                 ImGui::EndCombo();
             }
+            ImGui::TextDisabled("%s", format_limiter_diagnostics({ctx.limiter->target_fps(), ctx.limiter->game_fps(), ctx.limiter->effective_fps()}).c_str());
             const float hz = platform::has_window() ? platform::display_refresh_hz() : 0.f;
             if (hz > 0) {
                 ImGui::TextDisabled("display %.2f Hz; VRR-friendly cap %.1f fps", hz, suggest_vrr_cap(hz));
@@ -643,7 +645,7 @@ void Overlay::Impl::build_ui() {
         const float dt_ms = ImGui::GetIO().DeltaTime * 1000.f;
         frame_ms[frame_ms_pos] = dt_ms;
         frame_ms_pos = (frame_ms_pos + 1) % 120;
-        ImGui::Text("CPU frame %.2f ms (%.0f fps)   GPU %.2f ms (avg %.2f)", dt_ms, dt_ms > 0 ? 1000.f / dt_ms : 0.f, rs.gpu_ms_last, rs.gpu_ms_avg);
+        ImGui::Text("UI frame delta %.2f ms (%.0f fps; overlay cadence, not game or display rate)   GPU %.2f ms (avg %.2f)", dt_ms, dt_ms > 0 ? 1000.f / dt_ms : 0.f, rs.gpu_ms_last, rs.gpu_ms_avg);
         ImGui::PlotLines("##ft", frame_ms, 120, frame_ms_pos, nullptr, 0.f, 33.f, ImVec2(0, 48));
         ImGui::Text("frames %llu, swapchains %llu, out-of-date %llu, screenshots %llu", static_cast<unsigned long long>(rs.frames),
                     static_cast<unsigned long long>(rs.swapchain_creates), static_cast<unsigned long long>(rs.out_of_date),
@@ -2102,10 +2104,24 @@ void Overlay::Impl::draw_perf_hud(const FrameInfo& f, double now_s) {
         draw_kv(y, cCyan, zh ? "帧生成" : "Frame gen", buf1); y += line_h;
     }
 
-    const double cap = ctx.limiter ? ctx.limiter->target_fps() : 0.0;
-    if (cap > 0.5) std::snprintf(buf1, sizeof buf1, "%.0f FPS", std::round(cap));
-    else std::snprintf(buf1, sizeof buf1, zh ? "无上限" : "Unlimited");
-    draw_kv(y, cCyan, zh ? "帧率上限" : "Frame limit", buf1); y += line_h;
+    const double target = ctx.limiter ? ctx.limiter->target_fps() : 0.0;
+    const double effective = ctx.limiter ? ctx.limiter->effective_fps() : 0.0;
+    std::string limit_text;
+    if (effective > 0.0) {
+        const int decimals = std::fabs(effective - std::round(effective)) > 0.005 ? 2 : 1;
+        limit_text = format_limiter_hud_value(effective, decimals);
+        if (std::fabs(target - effective) > 0.01) {
+            if (target > 0.0) {
+                char tbuf[64];
+                if (std::fabs(target - std::round(target)) < 0.005) std::snprintf(tbuf, sizeof tbuf, zh ? " (目标 %.0f)" : " (target %.0f)", target);
+                else std::snprintf(tbuf, sizeof tbuf, zh ? " (目标 %.2f)" : " (target %.2f)", target);
+                limit_text += tbuf;
+            } else limit_text += zh ? " (目标无上限)" : " (target unlimited)";
+        }
+    } else {
+        limit_text = zh ? "无上限" : "Unlimited";
+    }
+    draw_kv(y, cCyan, zh ? "帧率上限" : "Frame limit", limit_text.c_str()); y += line_h;
 
     const PresentMode pm = ctx.renderer ? ctx.renderer->present_mode() : PresentMode::Fifo;
     const char* pm_str = (pm == PresentMode::Fifo || pm == PresentMode::FifoRelaxed) ? "VSync"

@@ -7,3 +7,5 @@ SHARED_TESTS="$(cd "$HERE/../../../shared/tests" && pwd)"
 PYTHONDONTWRITEBYTECODE=1 python3 -B "$SHARED_TESTS/diagnostic_contract.py" xc2ns2
 PYTHONDONTWRITEBYTECODE=1 python3 -B "$HERE/test_boot_mouse_source.py"
 PYTHONDONTWRITEBYTECODE=1 python3 -B "$HERE/test_boot_display_wardrobe_source.py"
+PYTHONDONTWRITEBYTECODE=1 python3 -B "$HERE/test_xc2_patch_wiring.py"
+PYTHONDONTWRITEBYTECODE=1 python3 -B "$HERE/test_windows_frame_sources.py"

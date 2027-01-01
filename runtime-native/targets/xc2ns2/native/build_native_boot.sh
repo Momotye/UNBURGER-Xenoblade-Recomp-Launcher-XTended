@@ -64,20 +64,22 @@ boot_paths() {
   OBJ_LIFT="$WORK/obj/lift"
   LIFT_SIG_FILE="$WORK/obj/lift.flags"
   LOG="$WORK/logs"
+  BOOT_SRC="$WORK/src/xc2_boot.cpp"
   NAV_SRC="$WORK/src/xc2_nav_overlay.cpp"
+  PARTY_SRC="$WORK/src/xc2_party_switch.cpp"
   EXEFS_LINKS="$WORK"
   PROV_PATH="${NXRT_LIFT_PROVENANCE:-$LOG/lift-provenance.json}"
 }
 
 boot_sources() {
   printf '%s\n' \
-    "$UP/xc2_boot.cpp" \
+    "$BOOT_SRC" \
     "$UP/x2_opus301.cpp" \
     "$UP/x2_audio301.cpp" \
     "$NAV_SRC" \
     "$UP/xc2_nav_mesh.cpp" \
     "$UP/xc2_party_overlay.cpp" \
-    "$UP/xc2_party_switch.cpp" \
+    "$PARTY_SRC" \
     "$UP/xc2_prompts.cpp" \
     "$UP/xc2_game_state.cpp" \
     "$UP/xc2_gfx_enhance.cpp" \
@@ -160,7 +162,10 @@ codegen_flags() {
 codegen_identity_files() {
   printf '%s\n' \
     "$HERE/apply_upstream_patch.py" \
-    "$HERE/patches/xc2_nav_overlay-ui-language.diff"
+    "$HERE/patches/xc2_boot-frame-rate.diff" \
+    "$HERE/patches/xc2_nav_overlay-ui-language.diff" \
+    "$HERE/patches/xc2_party_switch-frame-menu.diff" \
+    "$RT/games/xc2ns2/xc2_frame_policy.h"
 }
 
 codegen_prepare_env() {
@@ -427,13 +432,27 @@ done
 setup_toolchain
 need() { [[ -e "$1" ]] || { echo "missing: $1" >&2; exit 1; }; }
 
-# ---- maintained upstream patch: runtime UI language -------------------------------------------
+# ---- maintained upstream patches ---------------------------------------------------------------
+# Each patch is applied to a generated copy under work/native/src; the vendored source is never
+# edited. A missing patch or a hunk mismatch stops the build before any object is compiled.
+BOOT_PATCH="$HERE/patches/xc2_boot-frame-rate.diff"
 NAV_PATCH="$HERE/patches/xc2_nav_overlay-ui-language.diff"
+PARTY_PATCH="$HERE/patches/xc2_party_switch-frame-menu.diff"
+need "$HERE/apply_upstream_patch.py"
+need "$BOOT_PATCH"
 need "$NAV_PATCH"
+need "$PARTY_PATCH"
+need "$RT/games/xc2ns2/xc2_frame_policy.h"
+need "$UP/xc2_boot.cpp"
 need "$UP/xc2_nav_overlay.cpp"
+need "$UP/xc2_party_switch.cpp"
 mkdir -p "$WORK/src"
+echo "-- upstream patch: xc2_boot frame rate"
+"$PY" "$HERE/apply_upstream_patch.py" --source "$UP/xc2_boot.cpp" --patch "$BOOT_PATCH" --output "$BOOT_SRC"
 echo "-- upstream patch: xc2_nav_overlay UI language"
 "$PY" "$HERE/apply_upstream_patch.py" --source "$UP/xc2_nav_overlay.cpp" --patch "$NAV_PATCH" --output "$NAV_SRC"
+echo "-- upstream patch: xc2_party_switch frame menu"
+"$PY" "$HERE/apply_upstream_patch.py" --source "$UP/xc2_party_switch.cpp" --patch "$PARTY_PATCH" --output "$PARTY_SRC"
 
 # ---- pre-context and reuse decisions ----------------------------------------------------------
 fill_common_identity_args
@@ -629,7 +648,7 @@ mkdir -p "$STAGE_INSTALL/build/native"
 ln -sfn "$GAME/app" "$STAGE_INSTALL/app"
 ln -sfn "$GAME/build/lift" "$STAGE_INSTALL/build/lift"
 ln -sfn "$GAME/build/install-manifest.json" "$STAGE_INSTALL/build/install-manifest.json"
-"$PY" "$HERE/write_native_manifest.py" --install "$STAGE_INSTALL" --exefs "$EXEFS" --runtime-native "$RT" --upstream "$RT/vendor/xc2" --runtime-build "$RUNTIME_BUILD" --compiler "$CXX" --cpu-variant "$CPU_VARIANT" --nav-patch "$NAV_PATCH"
+"$PY" "$HERE/write_native_manifest.py" --install "$STAGE_INSTALL" --exefs "$EXEFS" --runtime-native "$RT" --upstream "$RT/vendor/xc2" --runtime-build "$RUNTIME_BUILD" --compiler "$CXX" --cpu-variant "$CPU_VARIANT" --upstream-patch "$BOOT_PATCH" --upstream-patch "$NAV_PATCH" --upstream-patch "$PARTY_PATCH"
 verify_archives_unchanged "between the link and the manifest write"
 
 # ---- final identity context and markers -------------------------------------------------------

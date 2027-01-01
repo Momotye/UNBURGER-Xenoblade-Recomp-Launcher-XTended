@@ -8,6 +8,10 @@
 //! shared `NXRT_*` environment without any Proton/Wine variable or POSIX loader path. It returns a
 //! direct argv (never a shell string). Play reaches it through
 //! [`crate::backend::native_windows`].
+//!
+//! Xenoblade 2 keeps its frame-rate pair at 60/60: `[xc2] fps` and both frame-rate keys in
+//! `launch.env` are ignored there, while every other `launch.env` entry and explicit overrides
+//! apply in order.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,8 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::backend::native_linux::{is_proton_only_variable, NATIVE_BASE_ENV};
 use crate::backend::proton::read_launch_env;
 use crate::backend::{
-    fps_environment, BackendError, ExefsResolution, GfxMode, InstallKind, LaunchRequest,
-    LaunchTarget,
+    fps_environment, is_fps_environment_key, BackendError, ExefsResolution, GfxMode, InstallKind,
+    LaunchRequest, LaunchTarget,
 };
 use crate::game::GameKind;
 
@@ -602,9 +606,11 @@ impl NativeWindowsBackend {
         {
             env.insert("NXRT_SYSTEM_LANGUAGE".into(), language.clone());
         }
-        let (fps, present_hz) = fps_environment(request.fps);
-        env.insert("NXRT_XC2_FPS".into(), fps);
-        env.insert("NXRT_NVN_PRESENT_INTERVAL_HZ".into(), present_hz);
+        if verified.game != GameKind::Xc2 {
+            let (fps, present_hz) = fps_environment(request.fps);
+            env.insert("NXRT_XC2_FPS".into(), fps);
+            env.insert("NXRT_NVN_PRESENT_INTERVAL_HZ".into(), present_hz);
+        }
         // The native Windows content root is `<install>/romfs` for every title, the same path
         // ingest, nxrt.ini, shader preparation and Setup use. The Proton `game/romfs-301` mount
         // is not served here.
@@ -645,6 +651,9 @@ impl NativeWindowsBackend {
             request.launch_env.clone()
         };
         for (key, value) in launch_env {
+            if verified.game == GameKind::Xc2 && is_fps_environment_key(&key) {
+                continue;
+            }
             env.insert(key, value);
         }
         for (key, value) in &request.extra_env {

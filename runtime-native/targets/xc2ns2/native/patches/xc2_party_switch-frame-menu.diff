@@ -1,0 +1,117 @@
+--- a/xc2_party_switch.cpp
++++ b/xc2_party_switch.cpp
+@@ -12,11 +12,14 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstring>
+-
++#include <string>
++
++#include "nxrt/cheats.h"
+ #include "nxrt/config.h"
+ #include "nxrt/dispatch.h"
+ #include "nxrt/log.h"
+ #include "nxrt/memory.h"
++#include "nxrt/play.h"
+ #include "nxrt/services_api.h"
+ 
+ #include "xc2_prompts.h"
+@@ -28,6 +31,7 @@
+ 
+ uint64_t g_main_base = 0;
+ std::atomic<bool> g_enabled{false};  // [xc2] party_switch (default off); F1 toggles live via sync_enabled()
++std::atomic<bool> g_high_rate_supported{false};  // verified 3.0.1 build; enables the F1 high-rate menu observer
+ std::atomic<int> g_cycle_req{0};
+ std::atomic<bool> g_chord_ready{false};
+ std::atomic<bool> g_lb_held{false};
+@@ -61,8 +65,10 @@
+ using game::write_guest;
+ 
+ // The + main menu does not pause GameMain, so it is detected through its UI windows (kinds 0x5f / 0x60, which get a new
+-// window id every time the menu opens). Updated once per GameApplet tick by update_game_menu_state().
+-bool g_game_menu_open = false;
++// window id every time the menu opens). Updated once per GameApplet tick by update_game_menu_state(); the F1
++// high-rate frame limit reads it from the frame boundary to cap the in-game menu. Cleared when the probe cannot
++// run or no consumer needs the state.
++std::atomic<bool> g_game_menu_open{false};
+ 
+ bool is_cycle_state_ready(bool log_reason) {
+     if (!g_main_base) return false;
+@@ -72,7 +78,7 @@
+         if (log_reason) NXLOG_I("party", "cycle skipped: Mercenary Assault in progress");
+         return false;
+     }
+-    if (g_game_menu_open) {
++    if (g_game_menu_open.load(std::memory_order_relaxed)) {
+         if (log_reason) NXLOG_I("party", "cycle skipped: main menu open");
+         return false;
+     }
+@@ -888,13 +894,19 @@
+ 
+ void update_game_menu_state(::Ctx* c) {
+     const uint64_t scratch = request_buffer_below_sp(c);
+-    if (!scratch) return;
++    if (!scratch) {
++        if (g_game_menu_open.exchange(false, std::memory_order_acq_rel)) {
++            g_pre_battle.valid = false;
++            NXLOG_I("party", "main menu state cleared: UI window probe unavailable");
++        }
++        return;
++    }
+     const ::Ctx saved = *c;
+     c->x[31] = scratch;
+     const bool open = ui_window_alive(c, scratch, 0x5fu) || ui_window_alive(c, scratch, 0x60u);
+     *c = saved;
+-    if (open != g_game_menu_open) {
+-        g_game_menu_open = open;
++    const bool was_open = g_game_menu_open.exchange(open, std::memory_order_acq_rel);
++    if (open != was_open) {
+         g_pre_battle.valid = false;   // the menu can change the party
+         NXLOG_I("party", "main menu %s: leader switching %s", open ? "open" : "closed", open ? "blocked" : "allowed");
+     }
+@@ -996,8 +1008,13 @@
+                             std::memory_order_relaxed);
+     g_was_enabled = feature_on;
+     // The keyboard/mouse prompt style also needs the menu state: it is what decides whether the binding context is Menu or Play, and that
+-    // is what lets one physical key mean "select" in a menu and "move" in the field. Gamepad styles do not ask, so they pay nothing.
+-    if (c && (feature_on || g_restore_pending.load(std::memory_order_relaxed) || xc2::prompts::keyboard_style_active())) {
++    // is what lets one physical key mean "select" in a menu and "move" in the field. A high-rate F1 frame limit on the verified 3.0.1
++    // build also needs it to cap the in-game + menu, including with a gamepad.
++    const bool high_rate = g_high_rate_supported.load(std::memory_order_acquire) &&
++                           nxrt::play::xc2_requested_frame_limit() > 60;
++    const bool need_menu = feature_on || g_restore_pending.load(std::memory_order_relaxed) ||
++                           xc2::prompts::keyboard_style_active() || high_rate;
++    if (c && need_menu) {
+         // What this costs, measured: two guest calls per frame. Logged every 300 frames (~5 s at 60 fps) so the number is not a guess.
+         const auto t0 = std::chrono::steady_clock::now();
+         update_game_menu_state(c);
+@@ -1021,6 +1038,9 @@
+             total_ns = 0;
+             max_ns = 0;
+         }
++    } else if (g_game_menu_open.exchange(false, std::memory_order_acq_rel)) {
++        g_pre_battle.valid = false;
++        NXLOG_I("party", "main menu state cleared: observer inactive");
+     }
+     const bool ready = feature_on && is_cycle_state_ready(false);
+     g_chord_ready.store(ready, std::memory_order_relaxed);
+@@ -1060,7 +1080,7 @@
+     return g_enabled.load(std::memory_order_relaxed);
+ }
+ 
+-bool main_menu_open() { return g_game_menu_open; }
++bool main_menu_open() { return g_game_menu_open.load(std::memory_order_acquire); }
+ 
+ void sync_enabled() {
+     g_enabled.store(nxrt::config_get_bool("xc2", "party_switch", false), std::memory_order_relaxed);
+@@ -1100,6 +1120,10 @@
+ void arm_301(uint64_t main_base) {
+     g_main_base = main_base;
+     game::set_main_base(main_base);
++    const std::string build_id = nxrt::cheats::main_build_id();
++    g_high_rate_supported.store(
++        build_id.size() >= 40 && build_id.compare(0, 40, "8bef68ed1eebc24bf7278040e63b83f6e417e2e2") == 0,
++        std::memory_order_release);
+     sync_enabled();
+     NXLOG_I("party", "party_switch=%s ([xc2] party_switch; F1 > Gameplay toggles it live)",
+             enabled() ? "on" : "off");

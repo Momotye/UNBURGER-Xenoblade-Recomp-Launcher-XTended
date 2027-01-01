@@ -279,6 +279,17 @@ pub fn linux_native_play_guidance(
     )
 }
 
+/// The frame-limit line shown on Xenoblade 2's Play card when the selected backend is native.
+/// The Proton compatibility route keeps its legacy launch behavior and omits the hint.
+pub const XB2_FRAME_LIMIT_GUIDANCE: &str = "Frame limit: F1 > Display > Frame limit";
+
+/// The Play card frame-limit line for the selected title and backend. Xenoblade 2 shows the F1
+/// line on native backends only; the Proton route keeps its legacy behavior without claiming the
+/// F1 limit applies.
+pub fn play_frame_limit_guidance(game: GameKind, backend: BackendId) -> Option<&'static str> {
+    (game == GameKind::Xc2 && backend.is_native()).then_some(XB2_FRAME_LIMIT_GUIDANCE)
+}
+
 /// One required (or informational) installation fact behind the single Play decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadinessCheck {
@@ -1517,7 +1528,9 @@ pub use launcher_core::game::GameKind;
 
 /// Display lines for the advanced Launch request card. Xenoblade 3's effective frame limit is
 /// F1's Display Frame limit in `controls.ini`; the legacy `[xc2] fps` request is shown separately
-/// and is not presented as the effective Xenoblade 3 cap.
+/// and is not presented as the effective Xenoblade 3 cap. Xenoblade 2 has no launcher frame-rate
+/// request: on native backends its Play card carries the only frame-limit hint, and this card
+/// omits both an FPS line and the launch.env entry count.
 pub fn launch_request_lines(game: GameKind, request: &LaunchRequest) -> Vec<String> {
     let fps = request
         .fps
@@ -1529,14 +1542,16 @@ pub fn launch_request_lines(game: GameKind, request: &LaunchRequest) -> Vec<Stri
         lines.push(format!(
             "Legacy [xc2] fps request (not used for the Xenoblade 3 frame limit): {fps}"
         ));
-    } else {
+    } else if game != GameKind::Xc2 {
         lines.push(format!("FPS request: {fps}"));
     }
     lines.push(format!(
         "Language request: {}",
         request.language.as_deref().unwrap_or("not set")
     ));
-    lines.push(format!("launch.env entries: {}", request.launch_env.len()));
+    if game != GameKind::Xc2 {
+        lines.push(format!("launch.env entries: {}", request.launch_env.len()));
+    }
     lines
 }
 
@@ -3113,7 +3128,12 @@ pub fn graphics_setting_ids(game: GameKind) -> Vec<&'static str> {
             "settings.xb3_ao_grid_fix",
             "settings.xb3_shadow_edge_fix",
         ]);
-    } else if game != GameKind::Xc2 {
+    } else if game == GameKind::Xc2 {
+        // Xenoblade 2 hides both launcher frame-rate rows. On native backends its plans keep
+        // 60/60 and F1 Display's Frame limit sets the rate; the Proton route keeps its legacy
+        // launch behavior without offering a launcher frame-rate row.
+        ids.retain(|id| !["settings.fps", "settings.vsync_cap"].contains(id));
+    } else {
         // `[upscale] lock_render_size` and `[xc2] ultrawide` are read by Xenoblade 2 only.
         ids.retain(|id| !["settings.lock_render_size", "settings.ultrawide"].contains(id));
     }

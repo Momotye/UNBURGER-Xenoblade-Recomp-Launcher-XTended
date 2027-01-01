@@ -33,6 +33,7 @@ std::vector<std::unique_ptr<Module>> g_modules;
 std::unordered_map<std::string, uint64_t> g_data;
 std::set<std::string> g_overrides;
 uint64_t g_next_base = 0;
+uint64_t g_next_generation = 1;   // never reset on unload: a new module at the same address gets a new token
 TlsInfo g_tls;
 
 // ---- gauges (include/nxrt/gauge.h); each callback takes g_lock, the lock of the data it counts ----
@@ -79,7 +80,20 @@ struct LoaderAccess {
     static void protect(Module& m);
     static bool has_relr(const Module& m) { return m.relr_ && m.relr_sz_; }
     static uint64_t resolve(Module& m, const std::vector<elf::Sym>& raw, uint32_t symidx, bool* is_weak_null);
+    static bool readable(const Module& m, uint64_t addr, uint64_t size);
 };
+
+bool LoaderAccess::readable(const Module& m, uint64_t addr, uint64_t size) {
+    if (!size || addr > UINT64_MAX - size || !m.contains(addr) || !m.contains(addr + size - 1)) return false;
+    for (const Module::Seg& s : m.segs_) {
+        if (!(s.flags & elf::PF_R) || !s.memsz || m.bias_ > UINT64_MAX - s.vaddr) continue;
+        const uint64_t lo = m.bias_ + s.vaddr;
+        if (addr < lo) continue;
+        const uint64_t off = addr - lo;
+        if (off <= s.memsz && size <= s.memsz - off) return true;
+    }
+    return false;
+}
 
 // ---- Module ----------------------------------------------------------------------------------------------------------
 
@@ -168,6 +182,7 @@ Module* LoaderAccess::create_and_map(const uint8_t* d, size_t n, const LoadOptio
     }
     m.base_ = base;
     m.size_ = hi - lo;
+    m.generation_ = g_next_generation++;
     if (m.name_.empty()) m.name_ = "module" + std::to_string(g_modules.size());
     m.entry_ = eh.entry ? m.bias_ + eh.entry : 0;
     if (m.tls_.present()) m.tls_.init_addr += m.bias_;
@@ -659,6 +674,41 @@ Module* module_at(uint64_t addr) {
     for (auto& m : g_modules)
         if (m->contains(addr)) return m.get();
     return nullptr;
+}
+
+ModulePin module_pin_readable_range(const char* name, uint64_t base, uint64_t addr, uint64_t size, uint64_t* token) {
+    if (token) *token = 0;
+    if (!name) return ModulePin::Missing;
+    if (!base || !addr || !size || !token || addr > UINT64_MAX - size) return ModulePin::Unreadable;
+    std::lock_guard<std::recursive_mutex> lk(g_lock);
+    const Module* found = nullptr;
+    for (auto& m : g_modules)
+        if (m->name() == name) {
+            found = m.get();
+            break;
+        }
+    if (!found) return ModulePin::Missing;
+    if (found->base() != base || !LoaderAccess::readable(*found, addr, size) || !mem::is_mapped(addr, size))
+        return ModulePin::Unreadable;
+    for (auto& other : g_modules)
+        if (other.get() != found && (other->contains(addr) || other->contains(addr + size - 1)))
+            return ModulePin::Unreadable;
+    *token = found->generation();
+    return *token ? ModulePin::Pinned : ModulePin::Unreadable;
+}
+
+bool module_read_pinned_u32(uint64_t token, const char* name, uint64_t base, uint64_t addr, uint32_t* out) {
+    if (!token || !name || !base || !addr || !out || addr > UINT64_MAX - sizeof *out) return false;
+    std::lock_guard<std::recursive_mutex> lk(g_lock);
+    for (auto& m : g_modules) {
+        if (m->generation() != token) continue;
+        if (m->name() != name || m->base() != base || !LoaderAccess::readable(*m, addr, sizeof *out)) return false;
+        uint32_t word = 0;
+        std::memcpy(&word, reinterpret_cast<const void*>(addr), sizeof word);
+        *out = word;
+        return true;
+    }
+    return false;
 }
 
 Module* module_by_name(const char* name) {

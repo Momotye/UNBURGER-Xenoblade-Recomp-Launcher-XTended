@@ -214,8 +214,10 @@ contract from `setup::xb3::boot_plan`:
   active, otherwise `exefs`), run from the install root (the XB3 build does not create the literal
   `work/native/exefs/<module>` links the XB2 boot opens);
 - the retail launch set (`XC2_301_BOOTPARAM`, `XC2_301_VAMM`, `NXRT_NVN_FRONT_FACE_MODE=2`), the
-  Japanese language slot and `NXRT_AOC_DIR` are applied; `[xc2] fps` sets the present rate so
-  Xenoblade 3 does not fall back to 30 Hz;
+  Japanese language slot and `NXRT_AOC_DIR` are applied; the legacy `[xc2] fps` value sets the
+  `NXRT_XC2_FPS` and `NXRT_NVN_PRESENT_INTERVAL_HZ` bootstrap environment values so the boot
+  body's 30 Hz fallback does not apply; F1 Display's `[display] fps_limit` is the effective frame
+  limit;
 - RomFS is resolved from the player's own `romfs_source()`, not the XB2 `game/romfs-301` junction.
 
 ### Native Linux backend, Xenoblade 1 Definitive Edition
@@ -247,10 +249,10 @@ package identity and shader readiness checks must also pass. The plan runs from 
 with an absolute effective `--exefs`, `<install>/romfs`, and logs under
 `work/native-windows/logs`. It sets the shared `NXRT_*` paths and the native base environment
 (skipping the Xenoblade 2 display-version, supported-language and quad-subdivision
-(`NXRT_NVN_QUAD_SPLIT`) keys for the other titles), then applies `launch.env` and explicit
-overrides, removes POSIX loader variables, `XC2_SHADER_HARNESS` and Proton/Wine switches, and
-exports `NXRT_NVN_SHADER_HARNESS` when a verified win-x64 harness is found. No Wine, Proton or UMU
-process or prefix is used; `prepare` creates only
+(`NXRT_NVN_QUAD_SPLIT`) keys for the other titles), then applies `launch.env` (for Xenoblade 2,
+skipping both frame-rate keys) and explicit overrides, removes POSIX loader variables,
+`XC2_SHADER_HARNESS` and Proton/Wine switches, and exports `NXRT_NVN_SHADER_HARNESS` when a verified
+win-x64 harness is found. No Wine, Proton or UMU process or prefix is used; `prepare` creates only
 `work/native-windows/state`. The exact arguments and precedence are in
 [`LAUNCH_CONTRACT.md`](LAUNCH_CONTRACT.md).
 
