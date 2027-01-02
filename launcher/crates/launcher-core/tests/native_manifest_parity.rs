@@ -153,9 +153,19 @@ fn fixture(title: &str, root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, Pat
             &rt.join("targets/xc2ns2/native/boot_compat.cpp"),
             b"// compat\n",
         );
+        for patch in [
+            "xc2_boot-frame-rate.diff",
+            "xc2_nav_overlay-ui-language.diff",
+            "xc2_party_switch-frame-menu.diff",
+        ] {
+            write(
+                &rt.join("targets/xc2ns2/native/patches").join(patch),
+                b"diff\n",
+            );
+        }
         write(
-            &rt.join("targets/xc2ns2/native/patches/xc2_nav_overlay-ui-language.diff"),
-            b"diff\n",
+            &rt.join("games/xc2ns2/xc2_frame_policy.h"),
+            b"// frame policy\n",
         );
     }
     write(&upstream.join("src/xc2_stub.cpp"), b"// stub\n");
@@ -375,12 +385,21 @@ fn python_writer(
         .arg("--compiler")
         .arg(compiler)
         .args(if title == "xc2ns2" {
-            vec![
-                "--nav-patch".to_string(),
-                rt.join("targets/xc2ns2/native/patches/xc2_nav_overlay-ui-language.diff")
-                    .to_string_lossy()
-                    .into_owned(),
-            ]
+            let mut args = Vec::new();
+            for patch in [
+                "xc2_boot-frame-rate.diff",
+                "xc2_nav_overlay-ui-language.diff",
+                "xc2_party_switch-frame-menu.diff",
+            ] {
+                args.push("--upstream-patch".to_string());
+                args.push(
+                    rt.join("targets/xc2ns2/native/patches")
+                        .join(patch)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            args
         } else {
             Vec::new()
         })

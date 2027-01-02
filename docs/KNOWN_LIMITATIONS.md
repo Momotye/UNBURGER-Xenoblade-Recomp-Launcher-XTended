@@ -108,11 +108,39 @@ or Steam Deck-specific build exists. The upstream pin remains
   Above 1080p the ambient-occlusion grid and shadow-edge passes still use their 1080p sampling
   layout unless the corresponding shader-fix opt-ins are enabled, so the AO grid can look coarser
   and shadow edges can show gaps without them; the host-scaled path is supported on NVIDIA GPUs and
-  has not been tested on AMD or other Vulkan drivers. Frame limits above 60 fps are opt-in, apply
-  only when the title's verified hook sites and main build id match, and fall back to 60 fps
-  otherwise; at limits above 60, films remain at 60 fps while an explicit 30 fps limit applies to
-  films too. The optional scene-quality pin holds the title's highest quality level at extra GPU
-  cost in heavy scenes without changing the render resolution.
+  has not been tested on AMD or other Vulkan drivers.
+- Xenoblade 3's F1 Display frame limit defaults to 60 fps; `auto`, `0` and values outside 30..240
+  fall back to 60 fps, and a valid 30..240 value applies live. Every value other than 60 requires
+  the Xenoblade 3 3.0.0 build id and the verified high-rate hook sites; if the check fails, the
+  limit falls back to 60 fps and the log names the mismatch. The game's logic step follows the
+  recent average frame time when that average exceeds the selected limit's frame period by more
+  than 8%. At limits above 60, detected movie playback is capped at 60 fps; an explicit 30 fps
+  limit applies to detected playback too.
+- When the Xenoblade 3 limit is above 60, animation blending hooks blend animated map objects,
+  faces, and appearing Blades and Ouroboros between their 30 Hz logic ticks. Each hook group
+  verifies its own sites and installs independently; a failed check leaves that group's stock
+  behavior and does not disable the main frame-period, menu, effect and scene-unloading hooks. The
+  layout-rate hook changes only the layouts' step. The stored rate word that converts picked-up
+  item-name display time from frames into seconds stays at 60, so item-name timing keeps the stock
+  conversion. The rate word is read through the loader's pinned main-module mapping; with a
+  verified loader-owned main module there is no per-call memory-mapping query, and when that
+  mapping is unreadable or the pin is unusable the rate-word check declines rather than reading an
+  unverified mapping. The optional scene-quality pin holds the title's highest quality level at
+  extra GPU cost in heavy scenes without changing the render resolution, and is inactive when the
+  high-rate hooks are unavailable.
+- Xenoblade 2 on the native route uses F1 Display's Frame limit as its only frame-limit control.
+  The native launch plans ignore `[xc2] fps`, keep the frame-rate environment keys at 60/60 and
+  skip those keys in `launch.env`. `auto`, `0` and values outside 30..240 select 60 fps; a valid
+  30..240 value applies live when the supported Xenoblade 2 3.0.1 build and its verified hook,
+  teardown and gameplay-transition checks are active, and otherwise the game runs at 60 fps.
+  Requests above 60 are capped at 60 outside detected gameplay, including detected menus and
+  transitions, until fresh gameplay state has been valid continuously for 2.5 s; an absent,
+  invalid or stale sample restarts that wait and restores the cap. Not every menu or loading state
+  may be detected, so a scene stays capped while verified gameplay state is absent or stale. Movie
+  or cutscene playback adds a `cutscene_fps` cap (default 60; `0` or a negative value disables only
+  that additional cap); a positive `cutscene_fps` can also cap a request that is itself below 60.
+  The 60 fps fallback when the checks are not active and the outside-gameplay caps remain in
+  effect. The older Proton route keeps its separate legacy behavior described below.
 - Xenoblade 3 floors the guest scene it builds at 0.5x of the output (its DLSS network requires
   at least that scale), but that floor does not limit host scaling: when
   `[display] render_above_1080p` is enabled, a live 1/3 preset draws the published 1920x1080 guest
@@ -164,6 +192,11 @@ or Steam Deck-specific build exists. The upstream pin remains
   a release that only publishes another architecture. The launcher itself supports x86_64 hosts.
 - `umu-run` is a supported backend and its variables are explicit in the launch plan. In-game
   behaviour through UMU is unverified.
+- Xenoblade 2 on the Proton route keeps the legacy `[xc2] fps` and `launch.env` frame-rate
+  behavior. F1 Display's live frame limit depends on the compatibility runtime, so older Proton
+  runtimes that lack that support keep their existing behavior and the launcher does not claim the
+  limit applies there. The Play card omits the F1 hint on this route, and the Graphics page shows
+  no launcher frame-rate row.
 - Managed runners and Steam Proton are separate. The launcher does not modify Steam's own Proton
   installations, and it does not silently fall back to Steam when a managed runner is missing.
 - Each install that uses the Proton backend has its own Wine prefix under

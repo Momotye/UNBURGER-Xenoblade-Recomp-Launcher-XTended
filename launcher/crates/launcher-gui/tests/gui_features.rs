@@ -156,9 +156,12 @@ fn non_xc2_graphics_offer_off_and_leave_out_xc2_only_rows() {
             assert!(!ids.contains(&id), "{} lists {id}", game.label());
             assert!(launcher_gui::model::graphics_setting_ids(GameKind::Xc2).contains(&id));
         }
+    }
+    for game in GameKind::ALL {
+        let ids = launcher_gui::model::graphics_setting_ids(game);
         for id in ["settings.fps", "settings.vsync_cap"] {
-            if game == GameKind::Xc3 {
-                assert!(!ids.contains(&id), "Xc3 lists {id}");
+            if matches!(game, GameKind::Xc2 | GameKind::Xc3) {
+                assert!(!ids.contains(&id), "{} lists {id}", game.label());
             } else {
                 assert!(ids.contains(&id), "{} must keep {id}", game.label());
             }

@@ -91,6 +91,11 @@ The order is shared defaults (including safe mode when requested), then `launch.
 runner-owned variables from the compatibility selection, then explicit request overrides. Later
 entries replace earlier ones.
 
+Xenoblade 2 through Proton keeps this legacy mapping: `[xc2] fps` and the two frame-rate entries
+in `launch.env` still reach the process. F1 Display's live frame limit depends on the compatibility
+runtime; an older Proton runtime may not implement it for Xenoblade 2, so the Proton route keeps
+its existing behavior rather than claiming the F1 limit applies and omits the launcher's F1 hint.
+
 Package arguments are `--exefs <dir> --link host --gfx window --log <log>`. `PlaySession` creates
 the log directory and the `play-<stamp>.log` and `.err.txt` files before spawning the child.
 
@@ -120,8 +125,12 @@ Wine prefix.
   `NXRT_NVN_PRESENT_INTERVAL_HZ=60`, `NXRT_NVN_QUAD_SPLIT=16`, `NXRT_NVN_EARLYZ_FS=auto`,
   `NXRT_NVN_EARLYZ_MASK=1`, `NXRT_NVN_FRONT_FACE_MODE=2` and the supported-language list.
   `NXRT_PROCESS_SYSTEM_RESOURCE_SIZE` is load-bearing: without it `GetInfo(16)` is 0, VAMM's
-  allocator stays null and the boot faults before naming a block. `launch.env` and explicit
-  overrides still win over the defaults.
+  allocator stays null and the boot faults before naming a block.
+- The frame-rate pair stays at `NXRT_XC2_FPS=60` and `NXRT_NVN_PRESENT_INTERVAL_HZ=60`: the backend
+  ignores the legacy `[xc2] fps` request and skips both frame-rate keys in `launch.env`. Every
+  other `launch.env` entry applies after the base set, and explicit request overrides still apply
+  last. On this native route the launcher presents F1 Display's Frame limit as the only
+  frame-limit control.
 - `NXRT_FS_MODS` is absolute, because a relative `mods` would resolve under `work/native`.
 - Proton, UMU, Wine and `STEAM_COMPAT_*` assignments and `XC2_SHADER_HARNESS` are filtered from
   the environment the plan constructs; the inherited environment otherwise remains as described
@@ -153,12 +162,12 @@ Proton, Wine, UMU and `STEAM_COMPAT_*` assignments and `XC2_SHADER_HARNESS` from
 environment. Readiness requires the `xc3_boot` ELF, the native
 manifest `link`, and a workflow with no missing mandatory artifact. The backend exports
 `NXRT_XC2_FPS` and `NXRT_NVN_PRESENT_INTERVAL_HZ` from the legacy `[xc2] fps` value with the same
-mapping XB2 uses; those environment entries are the bootstrap values and outrank the boot body's
-30 Hz ini fallback. The effective Xenoblade 3 frame limit is F1 Display's Frame limit in
-`controls.ini` (`[display] fps_limit`): `auto` and `0` keep 60 fps, an explicit 30..240 value
-applies live, and values other than 60 require verified high-rate hooks and otherwise fall back to
-60. `[xc2] fps` is not the effective Xenoblade 3 cap; `play.cpp` applies the F1 limit to the
-present-interval and vsync rate and overrides the legacy request.
+mapping the Proton Xenoblade 2 route uses; those environment entries are the bootstrap values and
+outrank the boot body's 30 Hz ini fallback. The effective Xenoblade 3 frame limit is F1 Display's
+Frame limit in `controls.ini` (`[display] fps_limit`): `auto` and `0` keep 60 fps, an explicit
+30..240 value applies live, and values other than 60 require verified high-rate hooks and otherwise
+fall back to 60. `[xc2] fps` is not the effective Xenoblade 3 cap; `play.cpp` applies the F1 limit
+to the present-interval and vsync rate and overrides the legacy request.
 
 ## Native Linux backend, Xenoblade 1 Definitive Edition
 
@@ -217,6 +226,10 @@ a non-PE file are refused.
   `NXRT_NVN_PRESENT_INTERVAL_HZ`, `NXRT_FS_ROMFS` (`<install>/romfs`), `NXRT_FS_SAVE_DIR`,
   `NXRT_NVN_SHADER_CACHE`, `NXRT_NVN_DUMP_MISSING` (`work/native-windows/missing`),
   `NXRT_LAUNCHER_DIR` and `NXRT_FS_MODS` (`<install>/mods` or the safe-mode sentinel).
+- For Xenoblade 2 the frame-rate pair stays at the shared `60/60` base values: the legacy
+  `[xc2] fps` request is ignored and both frame-rate keys in `launch.env` are skipped. Every other
+  `launch.env` entry applies after the base set, and explicit request overrides apply last. Other
+  titles keep their existing `[xc2] fps` and `launch.env` precedence.
 - `NXRT_AOC_DIR` is set when the title's add-on root is found. For Xenoblade 2 a normalized
   `game/dlc-301` or raw add-on folder is accepted only when it contains a direct `<16-hex>/romfs`
   add-on and is not the Switch 2 upgrade pack. The other titles use their shared title helpers.
@@ -224,9 +237,10 @@ a non-PE file are refused.
   display-version, supported-language and quad-subdivision (`NXRT_NVN_QUAD_SPLIT`) keys are
   omitted for the other titles so their own runtime profiles remain in force.
 - `launch.env` is read when the caller supplies no map, then explicit request overrides are
-  applied. Proton, Wine, UMU and `STEAM_COMPAT_*` variables, `LD_LIBRARY_PATH`, `LD_PRELOAD`,
-  `LD_AUDIT` and `XC2_SHADER_HARNESS` are removed from the plan environment; the inherited
-  `LD_LIBRARY_PATH` and `LD_PRELOAD` names are removed at process creation.
+  applied. For Xenoblade 2 both frame-rate keys are skipped from that map; for the other titles the
+  map is applied unchanged. Proton, Wine, UMU and `STEAM_COMPAT_*` variables, `LD_LIBRARY_PATH`,
+  `LD_PRELOAD`, `LD_AUDIT` and `XC2_SHADER_HARNESS` are removed from the plan environment; the
+  inherited `LD_LIBRARY_PATH` and `LD_PRELOAD` names are removed at process creation.
 - `NXRT_NVN_SHADER_HARNESS` points at a verified win-x64 harness from
   `<install>/work/native-windows/harness`, the launcher's `share/shader-harness` or the package's
   `share/shader-harness` when one is present.

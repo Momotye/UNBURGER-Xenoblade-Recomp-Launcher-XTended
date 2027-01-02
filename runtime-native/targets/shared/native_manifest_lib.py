@@ -791,7 +791,7 @@ def lift_verified(title: str, install: pathlib.Path, exefs: pathlib.Path,
 
 
 def link_hash(title: str, abi: dict, stub: str, closure: str | None, lift: dict,
-              compiler: dict, nav_patch: dict | None = None,
+              compiler: dict, upstream_patches: list | None = None,
               cpu_variant: str | None = None) -> str:
     cpu = normalize_cpu_variant(cpu_variant)
     if title == "xc2ns2":
@@ -800,7 +800,7 @@ def link_hash(title: str, abi: dict, stub: str, closure: str | None, lift: dict,
             "cpu": cpu,
             "stub": stub,
             "lift": lift,
-            "nav_patch": nav_patch or {},
+            "upstream_patches": upstream_patches or [],
             "compiler": compiler,
         }
     else:
@@ -819,7 +819,7 @@ def link_hash(title: str, abi: dict, stub: str, closure: str | None, lift: dict,
 def build_document(title: str, install: pathlib.Path, exefs: pathlib.Path,
                    runtime_native: pathlib.Path, upstream: pathlib.Path,
                    runtime_build: pathlib.Path | None, compiler_cmd: str,
-                   nav_patch_arg: str = "", strict: bool = False,
+                   upstream_patch_args: list[str] | None = None, strict: bool = False,
                    cpu_variant: str | None = None) -> tuple[dict, dict | None]:
     if cpu_variant is None:
         cpu_variant = resolve_cpu_variant(None, compiler_cmd)
@@ -838,13 +838,20 @@ def build_document(title: str, install: pathlib.Path, exefs: pathlib.Path,
     if title != "xc2ns2":
         closure = closure_hash(title, runtime_native, upstream, runtime_build)
     compiler = compiler_identity(compiler_cmd)
-    nav_patch = {}
-    if title == "xc2ns2" and nav_patch_arg:
-        patch_path = pathlib.Path(nav_patch_arg).resolve()
-        if not patch_path.is_file():
-            raise SystemExit("nav patch: missing %s" % patch_path)
-        nav_patch = {"name": patch_path.name, "sha256": sha256_file(patch_path)}
-    link = link_hash(title, abi, stub, closure, lift, compiler, nav_patch, cpu_variant=cpu_variant)
+    upstream_patches = []
+    if title == "xc2ns2":
+        for raw in upstream_patch_args or []:
+            patch_path = pathlib.Path(raw).resolve()
+            if not patch_path.is_file():
+                raise SystemExit("upstream patch: missing %s" % patch_path)
+            upstream_patches.append(
+                {"name": patch_path.name, "sha256": sha256_file(patch_path)}
+            )
+        upstream_patches.sort(key=lambda item: item["name"])
+    link = link_hash(
+        title, abi, stub, closure, lift, compiler, upstream_patches,
+        cpu_variant=cpu_variant,
+    )
     exe = install / cfg["exe"]
     if not exe.is_file():
         raise SystemExit("artifact: %s is missing; run build_native_boot.sh first" % exe)
@@ -858,7 +865,7 @@ def build_document(title: str, install: pathlib.Path, exefs: pathlib.Path,
             "cpu": cpu_variant,
             "stub": stub,
             "closure": closure_hash(title, runtime_native, upstream, runtime_build),
-            "nav_patch": nav_patch,
+            "upstream_patches": upstream_patches,
             "artifact": artifact,
             "lift_reused_from": "build/install-manifest.json",
             "compiler": compiler,

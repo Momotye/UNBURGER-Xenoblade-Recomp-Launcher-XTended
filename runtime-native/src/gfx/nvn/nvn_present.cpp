@@ -31,6 +31,11 @@
 #include "nxrt/nvn_backend.h"
 #include "nxrt/screenshot.h"
 #include "nvn_gpu_internal.h"
+#include "fps_diag.h"
+
+namespace nxrt::media {
+bool media_film_active();   // video_codec.cpp: a film decoder is alive right now
+}  // namespace nxrt::media
 
 namespace nxrt::nvn::be::gpu {
 
@@ -76,29 +81,90 @@ bool shot_wanted(int64_t n) {
 // for at least n refreshes of its 60 Hz display. [nvn] present_interval_hz (default: the title's game::Info::present_interval_hz, 0 = off)
 // gives the frame limiter that rate / n as the game's rate, independent of the host display's refresh rate and of vsync. Interval 0
 // (present at once) sets no rate.
-double game_rate(Window* w) {
+int read_present_interval(Window* w) {
+    std::lock_guard<std::mutex> lk(w->lock);
+    return w->present_interval;
+}
+
+// [nvn] present_interval_hz is read once for the process; the bounded sample below and game_rate use the same cached
+// value, so they cannot disagree about the configured rate.
+double cached_present_interval_cfg_hz() {
     static const double cfg_hz = nxrt::config_get_double("nvn", "present_interval_hz", static_cast<double>(nxrt::game::info().present_interval_hz));
-    static const bool asked = cfg_hz > 0;
-    if (!asked) return 0;
+    return cfg_hz;
+}
+
+double game_rate(Window* w) {
+    const double cfg_hz = cached_present_interval_cfg_hz();
+    if (!(cfg_hz > 0.0)) return 0;   // the rate stays off for the process; the bounded sample reports an ignored override
     const double set_hz = nxrt::present_interval_hz_override();
-    const double hz = set_hz > 0 ? set_hz : cfg_hz;
-    int n;
-    {
-        std::lock_guard<std::mutex> lk(w->lock);
-        n = w->present_interval;
-    }
+    const int raw = read_present_interval(w);
     // A title that never asks for a present interval (no nvnWindowSetPresentInterval call) still gets the rate itself, so
     // [nvn] present_interval_hz can pace it: XC2 sets no interval and its own 30 Hz logic runs at whatever the host reaches
     // (48.9 Hz here), which is what makes the cloud layer judder. Interval 0 = the game asked for "present at once": leave it.
-    if (n <= 0) n = 1;
-    static int logged = -1;
-    static double logged_hz = 0;
-    if (n != logged || hz != logged_hz) {
-        logged = n;
-        logged_hz = hz;
-        NXLOG_I("nvn", "present interval %d: the game's frame rate is %.2f fps", n, hz / n);
+    const gfx::PresentIntervalDecision d = gfx::resolve_present_interval({cfg_hz, set_hz, raw});
+    static thread_local int logged = -1;
+    static thread_local double logged_hz = 0;
+    if (d.divisor != logged || d.effective_hz != logged_hz) {
+        logged = d.divisor;
+        logged_hz = d.effective_hz;
+        NXLOG_I("nvn", "present interval %d: the game's frame rate is %.2f fps", d.divisor, d.game_rate_fps);
     }
-    return hz / n;
+    return d.game_rate_fps;
+}
+
+// Delayed follow-up samples apply only to Xenoblade 2. The title id is fixed for the process, so the check is
+// evaluated once; it reads no config and takes no lock.
+bool xb2_followup_samples() {
+    static const bool enabled = [] {
+        const char* id = nxrt::game::info().id;
+        return id != nullptr && std::strcmp(id, "xc2ns2") == 0;
+    }();
+    return enabled;
+}
+
+// Bounded fresh-submission sample: a small fixed number of successfully submitted present calls that are not
+// repeats, after startup, after a limiter target/game rate or present-mode change, and (Xenoblade 2) in up to three
+// delayed follow-ups 30, 90 and 180 s after the startup or change sample. It shows the active limiter state beside
+// the renderer's actual and requested present mode and the wall-clock cadence of those submissions, which is
+// neither the display refresh rate nor the game's logic rate. Renderer::end_frame sets pre.submitted from its
+// vkQueueSubmit2 result in merged and unmerged modes alike; that reports submit success, not vkQueuePresentKHR or
+// display success. A repeated present (again == true) and a failed submission are not counted. The state machine
+// is fps_diag.h; no clock query, lock, config read or string work happens until a sample logs, and the frame_end
+// timestamp already taken for the CSV line is reused.
+void sample_fresh_present(FrameLimiter* lim, gfx::Renderer* rend, Window* w, uint64_t end_ns, bool again, bool submitted) {
+    if (!lim || !rend || !w) return;
+    static thread_local gfx::FrameRateSamplerState state;
+    gfx::FrameRateSamplerInputs in;
+    in.again = again;
+    in.submitted = submitted;
+    in.followups = xb2_followup_samples();
+    in.end_ns = end_ns;
+    in.limiter_target = lim->target_fps();
+    in.limiter_game = lim->game_fps();
+    in.limiter_effective = lim->effective_fps();
+    in.present_mode_actual = static_cast<int>(rend->present_mode());
+    in.present_mode_requested = static_cast<int>(rend->requested_present_mode());
+    const gfx::FrameRateSampleDecision due = gfx::frame_rate_sampler_observe(state, in);
+    if (!due.emit) return;
+
+    gfx::FrameRateSample s;
+    s.trigger = due.trigger;
+    s.limiter_target = in.limiter_target;
+    s.limiter_game = in.limiter_game;
+    s.limiter_effective = in.limiter_effective;
+    s.present_mode_actual = gfx::present_mode_name(rend->present_mode());
+    s.present_mode_requested = gfx::present_mode_name(rend->requested_present_mode());
+    s.fresh_presents = due.fresh_presents;
+    s.elapsed_ns = due.elapsed_ns;
+    s.interval.title_default_hz = static_cast<double>(nxrt::game::info().present_interval_hz);
+    s.interval.cfg_hz = cached_present_interval_cfg_hz();
+    s.interval.cfg_source = nxrt::config_source("nvn", "present_interval_hz");
+    s.interval.override_hz = nxrt::present_interval_hz_override();
+    s.interval.raw_interval = read_present_interval(w);
+    s.interval.decision = gfx::resolve_present_interval({s.interval.cfg_hz, s.interval.override_hz, s.interval.raw_interval});
+    s.movie_is_movie_playing = nxrt::media::is_movie_playing();
+    s.movie_film_active = nxrt::media::media_film_active();
+    NXLOG_I("nvn", "%s", gfx::format_frame_rate_sample(s).c_str());
 }
 
 // [nvn] frame_csv = <file> (default empty: off): one line per present for frame pacing analysis: the present's number, the time the
@@ -149,7 +215,8 @@ void present_on_render_thread(Window* w, int index, bool again) {
     extras::pace_note_present();
     uint64_t frame_wait = 0;
     double frame_rate = 0;
-    if (FrameLimiter* lim = limiter()) {
+    FrameLimiter* lim = limiter();
+    if (lim) {
         frame_rate = game_rate(w);
         lim->set_game_fps(frame_rate);
         // the pre-frame hook (present mode changes) always runs here; the wait runs here only when no frame boundary has paced this present (S18)
@@ -372,7 +439,15 @@ void present_on_render_thread(Window* w, int index, bool again) {
         }
     }
     apply_pending_render_quality();
-    if (!again) frame_csv_line(static_cast<int64_t>(counters().presents.load()), frame_start, FrameLimiter::now_ns(), frame_wait, frame_rate);
+    if (!again) {
+        const int64_t n = static_cast<int64_t>(counters().presents.load());
+        const uint64_t frame_end = FrameLimiter::now_ns();
+        frame_csv_line(n, frame_start, frame_end, frame_wait, frame_rate);
+        // pre.submitted is true only when Renderer::end_frame's vkQueueSubmit2 accepted this frame's submission
+        // (merged with the game batch or waiting on the unmerged batch); it does not report vkQueuePresentKHR or
+        // display success. The sample counts only a fresh call that is not a repeat and was submitted.
+        sample_fresh_present(lim, rend, w, frame_end, again, pre.submitted);
+    }
 }
 
 }  // namespace nxrt::nvn::be::gpu

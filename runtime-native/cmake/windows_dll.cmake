@@ -116,6 +116,58 @@ function(nxrt_xc3_boot_source out)
     set(${out} "${_generated}" PARENT_SCOPE)
 endfunction()
 
+# The XC2 boot body carries a maintained diff against the vendored source: frame rate handling.
+# Apply it to a build-tree copy, as the Linux boot does; the vendored file is not edited. A missing
+# source, patch or applier stops configuration, and the Python interpreter is required; a failed
+# patch application stops the build before the DLL compiles the body.
+function(nxrt_xc2_boot_source out)
+    set(_src "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_boot.cpp")
+    set(_patch "${CMAKE_CURRENT_SOURCE_DIR}/targets/xc2ns2/native/patches/xc2_boot-frame-rate.diff")
+    set(_tool "${CMAKE_CURRENT_SOURCE_DIR}/targets/xc2ns2/native/apply_upstream_patch.py")
+    set(_header "${CMAKE_CURRENT_SOURCE_DIR}/games/xc2ns2/xc2_frame_policy.h")
+    foreach(_file IN ITEMS "${_src}" "${_patch}" "${_tool}" "${_header}")
+        if(NOT EXISTS "${_file}")
+            message(FATAL_ERROR "nxrt_xc2_boot_source: missing ${_file}")
+        endif()
+    endforeach()
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(_generated "${CMAKE_CURRENT_BINARY_DIR}/xc2_upstream/xc2_boot.cpp")
+    add_custom_command(
+        OUTPUT "${_generated}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/xc2_upstream"
+        COMMAND "${Python3_EXECUTABLE}" "${_tool}" --source "${_src}" --patch "${_patch}" --output "${_generated}"
+        DEPENDS "${_src}" "${_patch}" "${_tool}"
+        COMMENT "Applying the maintained frame-rate patch to xc2_boot.cpp"
+        VERBATIM)
+    set(${out} "${_generated}" PARENT_SCOPE)
+endfunction()
+
+# The XC2 party switch source carries a maintained diff against the vendored source: the frame menu.
+# Apply it to a build-tree copy, as the Linux boot does; the vendored file is not edited. A missing
+# source, patch or applier stops configuration, and the Python interpreter is required; a failed
+# patch application stops the build before the DLL compiles the source.
+function(nxrt_xc2_party_switch_source out)
+    set(_src "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_party_switch.cpp")
+    set(_patch "${CMAKE_CURRENT_SOURCE_DIR}/targets/xc2ns2/native/patches/xc2_party_switch-frame-menu.diff")
+    set(_tool "${CMAKE_CURRENT_SOURCE_DIR}/targets/xc2ns2/native/apply_upstream_patch.py")
+    set(_header "${CMAKE_CURRENT_SOURCE_DIR}/games/xc2ns2/xc2_frame_policy.h")
+    foreach(_file IN ITEMS "${_src}" "${_patch}" "${_tool}" "${_header}")
+        if(NOT EXISTS "${_file}")
+            message(FATAL_ERROR "nxrt_xc2_party_switch_source: missing ${_file}")
+        endif()
+    endforeach()
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(_generated "${CMAKE_CURRENT_BINARY_DIR}/xc2_upstream/xc2_party_switch.cpp")
+    add_custom_command(
+        OUTPUT "${_generated}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/xc2_upstream"
+        COMMAND "${Python3_EXECUTABLE}" "${_tool}" --source "${_src}" --patch "${_patch}" --output "${_generated}"
+        DEPENDS "${_src}" "${_patch}" "${_tool}"
+        COMMENT "Applying the maintained frame-menu patch to xc2_party_switch.cpp"
+        VERBATIM)
+    set(${out} "${_generated}" PARENT_SCOPE)
+endfunction()
+
 # The XC2 navigation overlay carries one maintained diff against the vendored source: the runtime
 # UI-language correction. Apply it to a build-tree copy, as the Linux boot does; the vendored file is
 # not edited. A missing source, patch or applier stops configuration, and the Python interpreter is

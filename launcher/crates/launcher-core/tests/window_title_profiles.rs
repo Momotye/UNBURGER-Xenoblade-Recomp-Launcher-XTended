@@ -20,6 +20,8 @@ use launcher_core::backend::xcx_native::XcxNativeBackend;
 use launcher_core::backend::{
     BackendId, ExecutionBackend, GfxMode, InstallKind, LaunchPlan, LaunchRequest,
 };
+use launcher_core::config::launch::request_from_files;
+use launcher_core::config::writer::SettingsPaths;
 use launcher_core::game::GameKind;
 use launcher_core::platform::fs::SystemHostFs;
 use launcher_core::platform::manifests::{
@@ -494,6 +496,269 @@ fn launch_env_and_extra_env_override_in_the_same_order_on_both_targets() {
         assert!(!windows.env.contains_key("LD_AUDIT"));
         let _ = fs::remove_dir_all(windows_root);
         let _ = fs::remove_dir_all(linux_root);
+    }
+}
+
+#[test]
+fn xb2_native_plans_ignore_fps_request_and_launch_env_fps_keys() {
+    for platform in ["linux", "windows"] {
+        let root = temp_dir(&format!("xb2-fps-ignored-{platform}"));
+        let mut req = request();
+        req.fps = Some(165);
+        req.launch_env = BTreeMap::from([
+            ("NXRT_XC2_FPS".to_string(), "165".to_string()),
+            (
+                "NXRT_NVN_PRESENT_INTERVAL_HZ".to_string(),
+                "165".to_string(),
+            ),
+            ("XC2_301_BOOTPARAM".to_string(), "9".to_string()),
+            ("NXRT_MEMORY_LIMIT_GB".to_string(), "12".to_string()),
+        ]);
+        req.extra_env = BTreeMap::from([
+            ("NXRT_MEMORY_LIMIT_GB".to_string(), "16".to_string()),
+            (
+                "NXRT_PROCESS_SYSTEM_RESOURCE_SIZE".to_string(),
+                "0x2000".to_string(),
+            ),
+        ]);
+        let plan = if platform == "linux" {
+            linux_plan(GameKind::Xc2, &root, req).1
+        } else {
+            windows_plan(GameKind::Xc2, &root, req).1
+        };
+        assert_eq!(
+            plan.env.get("NXRT_XC2_FPS").map(String::as_str),
+            Some("60"),
+            "{platform}"
+        );
+        assert_eq!(
+            plan.env
+                .get("NXRT_NVN_PRESENT_INTERVAL_HZ")
+                .map(String::as_str),
+            Some("60"),
+            "{platform}"
+        );
+        assert_eq!(
+            plan.env.get("XC2_301_BOOTPARAM").map(String::as_str),
+            Some("9"),
+            "{platform}: a non-FPS launch.env entry stays applied"
+        );
+        assert_eq!(
+            plan.env.get("NXRT_MEMORY_LIMIT_GB").map(String::as_str),
+            Some("16"),
+            "{platform}: an explicit override beats launch.env"
+        );
+        assert_eq!(
+            plan.env
+                .get("NXRT_PROCESS_SYSTEM_RESOURCE_SIZE")
+                .map(String::as_str),
+            Some("0x2000"),
+            "{platform}: an explicit override beats the native base"
+        );
+        assert!(
+            !plan.env.values().any(|value| value == "165"),
+            "{platform}: the old 165 target is never injected"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn xb2_native_explicit_extra_env_still_overrides_after_launch_env_fps_is_skipped() {
+    for platform in ["linux", "windows"] {
+        let root = temp_dir(&format!("xb2-fps-override-{platform}"));
+        let mut req = request();
+        req.fps = Some(165);
+        req.launch_env = BTreeMap::from([
+            ("NXRT_XC2_FPS".to_string(), "120".to_string()),
+            (
+                "NXRT_NVN_PRESENT_INTERVAL_HZ".to_string(),
+                "120".to_string(),
+            ),
+            ("NXRT_MEMORY_LIMIT_GB".to_string(), "8".to_string()),
+        ]);
+        req.extra_env = BTreeMap::from([
+            ("NXRT_XC2_FPS".to_string(), "90".to_string()),
+            ("NXRT_NVN_PRESENT_INTERVAL_HZ".to_string(), "90".to_string()),
+            ("XC2_301_BOOTPARAM".to_string(), "5".to_string()),
+        ]);
+        let plan = if platform == "linux" {
+            linux_plan(GameKind::Xc2, &root, req).1
+        } else {
+            windows_plan(GameKind::Xc2, &root, req).1
+        };
+        assert_eq!(
+            plan.env.get("NXRT_XC2_FPS").map(String::as_str),
+            Some("90"),
+            "{platform}"
+        );
+        assert_eq!(
+            plan.env
+                .get("NXRT_NVN_PRESENT_INTERVAL_HZ")
+                .map(String::as_str),
+            Some("90"),
+            "{platform}"
+        );
+        assert_eq!(
+            plan.env.get("NXRT_MEMORY_LIMIT_GB").map(String::as_str),
+            Some("8"),
+            "{platform}: non-FPS launch.env entry remains"
+        );
+        assert_eq!(
+            plan.env.get("XC2_301_BOOTPARAM").map(String::as_str),
+            Some("5"),
+            "{platform}: explicit extra_env applies last"
+        );
+        assert!(
+            !plan
+                .env
+                .values()
+                .any(|value| value == "120" || value == "165"),
+            "{platform}: neither the launcher request nor launch.env fps values are injected"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn non_xb2_native_windows_keeps_the_existing_fps_precedence() {
+    for game in [GameKind::Xc3, GameKind::Xc1, GameKind::Xcx] {
+        let root = temp_dir(&format!("non-xb2-fps-{game}"));
+        let mut req = request();
+        req.fps = Some(120);
+        req.launch_env = BTreeMap::from([
+            ("NXRT_XC2_FPS".to_string(), "165".to_string()),
+            (
+                "NXRT_NVN_PRESENT_INTERVAL_HZ".to_string(),
+                "165".to_string(),
+            ),
+        ]);
+        let (_, plan) = windows_plan(game, &root, req);
+        assert_eq!(
+            plan.env.get("NXRT_XC2_FPS").map(String::as_str),
+            Some("165"),
+            "{game}: non-XB2 launch.env FPS precedence is unchanged"
+        );
+        assert_eq!(
+            plan.env
+                .get("NXRT_NVN_PRESENT_INTERVAL_HZ")
+                .map(String::as_str),
+            Some("165"),
+            "{game}"
+        );
+        let (_, request_only) = windows_plan(
+            game,
+            &root,
+            LaunchRequest {
+                fps: Some(120),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            request_only.env.get("NXRT_XC2_FPS").map(String::as_str),
+            Some("120"),
+            "{game}: non-XB2 fps request mapping is unchanged"
+        );
+        assert_eq!(
+            request_only
+                .env
+                .get("NXRT_NVN_PRESENT_INTERVAL_HZ")
+                .map(String::as_str),
+            Some("120"),
+            "{game}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn xb2_native_plan_from_files_ignores_saved_launcher_toggle_and_preserves_other_env() {
+    let launcher_json = b"{\n  \"use_launcher_fps\": true,\n  \"keep\": 7\n}\n";
+    for platform in ["linux", "windows"] {
+        let root = temp_dir(&format!("xb2-files-{platform}"));
+        let (request, plan) = if platform == "linux" {
+            ready_linux_install_for(&root, GameKind::Xc2);
+            fs::write(root.join("nxrt.ini"), "[xc2]\nfps = 120\n; keep\n").unwrap();
+            fs::write(
+                root.join("launch.env"),
+                "NXRT_XC2_FPS=165\nNXRT_NVN_PRESENT_INTERVAL_HZ=165\nNXRT_MEMORY_LIMIT_GB=8\nXC2_301_BOOTPARAM=1\n",
+            )
+            .unwrap();
+            fs::write(root.join("launcher.json"), launcher_json).unwrap();
+            let paths = SettingsPaths::from_install_root(&root);
+            let request = request_from_files(&paths).unwrap();
+            assert_eq!(fs::read(&paths.launcher_json).unwrap(), launcher_json);
+            let layout = StorageLayout::native_package_for(GameKind::Xc2, &root);
+            let target = layout.launch_target(InstallKind::Package);
+            let backend = NativeLinuxBackend::new();
+            backend.prepare(&target).unwrap();
+            let plan = backend.plan(&target, &request).unwrap();
+            (request, plan)
+        } else {
+            let layout = ready_windows_install_for(&root, GameKind::Xc2);
+            fs::write(root.join("nxrt.ini"), "[xc2]\nfps = 120\n; keep\n").unwrap();
+            fs::write(
+                root.join("launch.env"),
+                "NXRT_XC2_FPS=165\nNXRT_NVN_PRESENT_INTERVAL_HZ=165\nNXRT_MEMORY_LIMIT_GB=8\nXC2_301_BOOTPARAM=1\n",
+            )
+            .unwrap();
+            fs::write(root.join("launcher.json"), launcher_json).unwrap();
+            let paths = SettingsPaths::from_install_root(&root);
+            let request = request_from_files(&paths).unwrap();
+            assert_eq!(fs::read(&paths.launcher_json).unwrap(), launcher_json);
+            let target = layout.launch_target();
+            let plan = NativeWindowsBackend::new().plan(&target, &request).unwrap();
+            (
+                request,
+                LaunchPlan {
+                    backend: BackendId::NativeWindows,
+                    program: plan.program,
+                    args: plan.args,
+                    cwd: plan.cwd,
+                    env: plan.env,
+                    env_remove: plan.env_remove,
+                    notes: plan.notes,
+                },
+            )
+        };
+        assert_eq!(request.fps, Some(120), "{platform}");
+        assert_eq!(
+            request.launch_env.get("NXRT_XC2_FPS").map(String::as_str),
+            Some("165"),
+            "{platform}"
+        );
+        assert_eq!(
+            fs::read(root.join("launcher.json")).unwrap(),
+            launcher_json,
+            "{platform}: the old launcher.json is ignored and left byte-identical"
+        );
+        assert_eq!(
+            plan.env.get("NXRT_XC2_FPS").map(String::as_str),
+            Some("60"),
+            "{platform}"
+        );
+        assert_eq!(
+            plan.env
+                .get("NXRT_NVN_PRESENT_INTERVAL_HZ")
+                .map(String::as_str),
+            Some("60"),
+            "{platform}"
+        );
+        assert_eq!(
+            plan.env.get("NXRT_MEMORY_LIMIT_GB").map(String::as_str),
+            Some("8"),
+            "{platform}: non-FPS launch.env entry is preserved"
+        );
+        assert_eq!(
+            plan.env.get("XC2_301_BOOTPARAM").map(String::as_str),
+            Some("1"),
+            "{platform}: non-FPS launch.env entry is preserved"
+        );
+        assert!(
+            !plan.env.values().any(|value| value == "165"),
+            "{platform}: the old 165 launch.env target is ignored"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }
 

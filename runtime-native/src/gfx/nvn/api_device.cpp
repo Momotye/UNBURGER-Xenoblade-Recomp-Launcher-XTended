@@ -559,6 +559,7 @@ NVNboolean nvnWindowInitialize(NVNwindow* window, const NVNwindowBuilder* builde
     w->present_interval = info.present_interval;
     w->native_window = info.native_window;
     w->hdr = info.hdr;
+    NXLOG_I(kTag, "window present interval initialized to %d", info.present_interval);
     if (w->hdr.color_space >= 0 || w->hdr.has_display || w->hdr.has_content)   // the game asks for an HDR window: tell the HDR output
         extras::hdr_note_window_hdr(w->hdr.color_space, w->hdr.has_display ? w->hdr.display : nullptr, w->hdr.has_content ? w->hdr.content : nullptr);
     be::bind_guest(window, w);
@@ -593,8 +594,13 @@ int nvnWindowGetPresentInterval(const NVNwindow* window) {
 void nvnWindowSetPresentInterval(NVNwindow* window, int interval) {
     be::Window* w = be::host_of<be::Window>(window);
     if (!w) return;
-    std::lock_guard<std::mutex> lk(w->lock);
-    w->present_interval = interval;
+    int old;
+    {
+        std::lock_guard<std::mutex> lk(w->lock);
+        old = w->present_interval;
+        w->present_interval = interval;
+    }
+    if (old != interval) NXLOG_I(kTag, "window present interval set: %d -> %d", old, interval);
 }
 
 void nvnWindowSetCrop(NVNwindow* window, int x, int y, int width, int height) {

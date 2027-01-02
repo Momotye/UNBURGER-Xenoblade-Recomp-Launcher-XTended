@@ -14,6 +14,8 @@
 //! * `NXRT_FS_ROMFS` is `<install>/romfs`, the path the native boot reads (the Proton plan keeps
 //!   `<install>/game/romfs-301`);
 //! * the full retail switch set is present even when `launch.env` is absent or older;
+//! * the frame-rate pair stays at 60/60: `[xc2] fps` and both frame-rate keys in `launch.env` are
+//!   ignored, while every other `launch.env` entry and explicit overrides keep their order;
 //! * `launch.env` and user overrides are applied **after** the runtime base, then every
 //!   Proton/Wine-only variable is removed. A stale `WINEPREFIX`/`STEAM_COMPAT_*` entry in a
 //!   player's `launch.env` must never leak into a native process.
@@ -30,7 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::proton::read_launch_env;
 use super::{
-    effective_exefs_for, fps_environment, BackendError, BackendId, CapabilityReport,
+    effective_exefs_for, is_fps_environment_key, BackendError, BackendId, CapabilityReport,
     ExecutionBackend, GfxMode, InstallKind, LaunchPlan, LaunchRequest, LaunchTarget,
 };
 
@@ -62,8 +64,9 @@ pub const NATIVE_EXEFS_ARG: &str = "exefs";
 /// * `NXRT_MEMORY_LIMIT_GB`, the NVN pacing and render switches are part of the same retail set
 ///   (`docs/SETUP_PIPELINE.md`).
 ///
-/// `launch.env` and explicit overrides still win; Play's `[xc2] fps` already wins because the
-/// base entries are only inserted when absent.
+/// The plan keeps `NXRT_XC2_FPS` and `NXRT_NVN_PRESENT_INTERVAL_HZ` at 60/60 by skipping both
+/// keys in `launch.env`. Other `launch.env` entries are applied after the base, and explicit
+/// overrides are applied last.
 pub const NATIVE_BASE_ENV: [(&str, &str); 15] = [
     ("XC2_301_BOOTPARAM", "1"),
     ("XC2_301_VAMM", "1"),
@@ -288,9 +291,6 @@ impl ExecutionBackend for NativeLinuxBackend {
         {
             env.insert("NXRT_SYSTEM_LANGUAGE".into(), lang.clone());
         }
-        let (fps, present_hz) = fps_environment(request.fps);
-        env.insert("NXRT_XC2_FPS".into(), fps);
-        env.insert("NXRT_NVN_PRESENT_INTERVAL_HZ".into(), present_hz);
         // The native boot reads RomFS from `<install>/romfs`. The Proton plan keeps the
         // `game/romfs-301` junction; the native ELF must not borrow that Proton-only path.
         env.insert(
@@ -375,6 +375,9 @@ impl ExecutionBackend for NativeLinuxBackend {
             request.launch_env.clone()
         };
         for (key, value) in launch_env {
+            if is_fps_environment_key(&key) {
+                continue;
+            }
             env.insert(key, value);
         }
         env.extend(request.extra_env.clone());

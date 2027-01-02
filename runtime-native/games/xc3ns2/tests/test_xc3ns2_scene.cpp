@@ -62,6 +62,14 @@ struct HostImage {
     explicit HostImage(size_t size) : bytes(size, 0) {}
     uint64_t base() const { return reinterpret_cast<uint64_t>(bytes.data()); }
     void put(uint64_t offset, uint32_t word) { std::memcpy(bytes.data() + offset, &word, sizeof word); }
+    template <typename T> void store(uint64_t offset, T value) {
+        std::memcpy(bytes.data() + offset, &value, sizeof value);
+    }
+    template <typename T> T load(uint64_t offset) const {
+        T value{};
+        std::memcpy(&value, bytes.data() + offset, sizeof value);
+        return value;
+    }
 };
 
 void fill_scene_sites(HostImage& image, bool with_jitter) {
@@ -74,6 +82,11 @@ void fill_high_rate_sites(HostImage& image) {
     for (const SceneSiteWord& site : kFastRateSites) image.put(site.offset, site.word);
 }
 
+void fill_animation_sites(HostImage& image) {
+    image.put(kClipUpdateSite.offset, kClipUpdateSite.word);
+    for (const SceneSiteWord& site : kModelUpdateSites) image.put(site.offset, site.word);
+}
+
 uint32_t expected_high_rate_word(uint64_t offset) {
     if (offset == kFramePeriodSite.offset) return kFramePeriodSite.word;
     for (const SceneSiteWord& site : kFastRateSites)
@@ -82,6 +95,63 @@ uint32_t expected_high_rate_word(uint64_t offset) {
 }
 
 void original_frame_period(::Ctx*) {}
+
+int g_clip_calls = 0;
+float g_clip_seen = 0.0f;
+uint64_t g_clip_reenter_addr = 0;
+int g_clip_reenter_result = -1;
+void original_clip_update(::Ctx* c) {
+    ++g_clip_calls;
+    if (g_clip_reenter_addr) g_clip_reenter_result = nx_hook_entry(c, g_clip_reenter_addr);
+    if (!c || !c->x[0]) return;
+    std::memcpy(&g_clip_seen, reinterpret_cast<const void*>(c->x[0] + 0x64), sizeof g_clip_seen);
+}
+
+int g_model_calls[2] = {0, 0};
+float g_model_seen_from = 0.0f;
+float g_model_seen_factor = -1.0f;
+uint64_t g_model_reenter_addr = 0;
+int g_model_reenter_result = -1;
+void original_model_update0(::Ctx* c) {
+    ++g_model_calls[0];
+    if (g_model_reenter_addr) g_model_reenter_result = nx_hook_entry(c, g_model_reenter_addr);
+    if (!c || !c->x[0]) return;
+    uint64_t data = 0;
+    std::memcpy(&data, reinterpret_cast<const void*>(c->x[0] + 0x30), sizeof data);
+    if (data) {
+        uint64_t ring = 0;
+        std::memcpy(&ring, reinterpret_cast<const void*>(data + 0x1e8), sizeof ring);
+        if (ring) std::memcpy(&g_model_seen_from, reinterpret_cast<const void*>(ring + 0xc), sizeof g_model_seen_from);
+    }
+    uint64_t state = 0;
+    std::memcpy(&state, reinterpret_cast<const void*>(c->x[0] + 0x78), sizeof state);
+    if (state) std::memcpy(&g_model_seen_factor, reinterpret_cast<const void*>(state + 0x70), sizeof g_model_seen_factor);
+}
+void original_model_update1(::Ctx* c) {
+    ++g_model_calls[1];
+    if (!c || !c->x[0]) return;
+    uint64_t state = 0;
+    std::memcpy(&state, reinterpret_cast<const void*>(c->x[0] + 0x78), sizeof state);
+    if (state) std::memcpy(&g_model_seen_factor, reinterpret_cast<const void*>(state + 0x70), sizeof g_model_seen_factor);
+}
+
+// The lifter calls the entry hook first and runs the lifted body only when it returns 0. A nonzero
+// return means the hook already ran the original update itself.
+int run_clip_update(::Ctx* c, uint64_t addr) {
+    if (nx_hook_entry(c, addr)) return 1;
+    original_clip_update(c);
+    return 0;
+}
+int run_model_update0(::Ctx* c, uint64_t addr) {
+    if (nx_hook_entry(c, addr)) return 1;
+    original_model_update0(c);
+    return 0;
+}
+int run_model_update1(::Ctx* c, uint64_t addr) {
+    if (nx_hook_entry(c, addr)) return 1;
+    original_model_update1(c);
+    return 0;
+}
 
 // Restores the recorded main build id after a test changes it.
 struct BuildIdGuard {
@@ -92,7 +162,32 @@ struct BuildIdGuard {
 
 constexpr const char* kXc3BuildId = "d93b70bcb9347c11c815f29b6f18bda0c4acbef1";
 
-double near(double a, double b, double eps = 1e-9) { return std::fabs(a - b) <= eps; }
+double close_to(double a, double b, double eps = 1e-9) { return std::fabs(a - b) <= eps; }
+
+// An NSO0 image with one uncompressed text segment of `text_size` bytes and the XC3 build id in its
+// header. The text bytes in the returned file start at 0x100.
+std::vector<uint8_t> synthetic_nso(size_t text_size) {
+    std::vector<uint8_t> nso(0x100 + text_size, 0);
+    auto put32 = [](std::vector<uint8_t>& v, size_t at, uint32_t value) { std::memcpy(v.data() + at, &value, sizeof value); };
+    std::memcpy(nso.data(), "NSO0", 4);
+    put32(nso, 0x0c, 0);                      // segments stored uncompressed
+    put32(nso, 0x10, 0x100);                  // text file offset
+    put32(nso, 0x14, 0);
+    put32(nso, 0x18, static_cast<uint32_t>(text_size));
+    put32(nso, 0x60, static_cast<uint32_t>(text_size));
+    put32(nso, 0x20, static_cast<uint32_t>(0x100 + text_size));   // empty ro segment after text
+    put32(nso, 0x24, static_cast<uint32_t>(text_size));
+    put32(nso, 0x64, 0);
+    put32(nso, 0x30, static_cast<uint32_t>(0x100 + text_size));   // empty data segment
+    put32(nso, 0x34, static_cast<uint32_t>(text_size));
+    put32(nso, 0x68, 0);
+    put32(nso, 0x3c, 0);
+    for (size_t i = 0; i < 20; ++i) {
+        const auto hex = [](char c) -> unsigned { return c >= '0' && c <= '9' ? static_cast<unsigned>(c - '0') : static_cast<unsigned>(c - 'a' + 10); };
+        nso[0x40 + i] = static_cast<uint8_t>((hex(kXc3BuildId[2 * i]) << 4) | hex(kXc3BuildId[2 * i + 1]));
+    }
+    return nso;
+}
 
 }  // namespace
 
@@ -418,7 +513,7 @@ NXTEST(render_above_1080p_publishes_host_scale_only_when_opted_in_and_verified) 
     CHECK(tuning.fixed_scene_host_scale_enabled.load());
     CHECK_EQ(tuning.fixed_scene_width.load(), 1920);
     CHECK_EQ(tuning.fixed_scene_height.load(), 1080);
-    CHECK(near(nxrt::fixed_scene_host_scale(1440, 1.0, 1080), 4.0 / 3.0, 1e-5));
+    CHECK(close_to(nxrt::fixed_scene_host_scale(1440, 1.0, 1080), 4.0 / 3.0, 1e-5));
     {
         nxrt::play::Settings reset_to_default;
         reset_to_default.display.render_above_1080p = false;
@@ -602,7 +697,7 @@ NXTEST(release_queue_pacing_follows_the_configured_limit) {
     // Slow samples still leave the configured 120 fps limit pacing the first fast burst.
     const float slow_ms[] = {50.0f, 50.0f, 50.0f, 50.0f, 50.0f};
     const double slow_period = frame_step_period(120.0, slow_ms, 5);
-    CHECK(near(slow_period, 0.05));
+    CHECK(close_to(slow_period, 0.05));
     CHECK_EQ(high_rate_above_60(slow_period), 0);
     CHECK(release_queue_pacing_active(120.0));
 
@@ -734,13 +829,138 @@ NXTEST(high_rate_hooks_activate_through_the_module_load_register_play_order) {
     nxrt::GuestFn installed = nxrt::fn_lookup(frame_period_addr);
     REQUIRE(installed != nullptr);
     installed(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 120.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 120.0, 1e-6));
 
     play.remove();
     CHECK(!high_rate_ready());
     CHECK(nxrt::fn_lookup(frame_period_addr) == &original_frame_period);
     nxrt::modules_unload_all();
     nxrt::cheats::register_main_nso(previous_build_id, 0);
+    nxrt::set_present_interval_hz(0.0);
+    nxrt::config_clear();
+    nxrt::hooks_clear();
+}
+
+// The frame-rate word read follows one explicit loader state: the synthetic mapping-safe read when
+// no main module is registered, a failed pin declines the read without touching raw memory, and
+// teardown leaves the read disabled.
+NXTEST(rate_word_read_declines_failed_pin_and_teardown) {
+    nxrt::hooks_clear();
+    nxrt::config_clear();
+    nxrt::modules_unload_all();
+    nxrt::config_load_string("[upscale]\nrender_quality = console\n");
+    BuildIdGuard build_id(kXc3BuildId);
+    HostImage image(0x1b089a8);
+    fill_high_rate_sites(image);
+    image.put(kFrameRateWordOffset, 60);
+    const uint64_t base = image.base();
+    nxrt::fn_register(base + kFramePeriodSite.offset, &original_frame_period);
+    const auto& play = xc3_game_play();
+
+    // No loader-registered main: the synthetic state uses the mapping-safe read.
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    REQUIRE(high_rate_ready());
+    CHECK_EQ(frame_rate_word_for_test(base), 60u);
+    image.put(kFrameRateWordOffset, 30);
+    CHECK_EQ(frame_rate_word_for_test(base), 30u);
+    image.put(kFrameRateWordOffset, 60);
+
+    // Removal disables the read: the still-mapped host word must not be read through the fallback.
+    play.remove();
+    CHECK(!high_rate_ready());
+    CHECK_EQ(frame_rate_word_for_test(base), 0u);
+    CHECK_EQ(frame_rate_word_for_test(0), 0u);
+
+    // A loader-registered main at another base fails the pin (Unreadable). The host word stays
+    // mapped as 60; the failed pin must decline the read instead of falling back to raw memory.
+    constexpr uint64_t kOtherBase = 0x7100000000ull;
+    std::vector<uint8_t> nso = synthetic_nso(0x2000);
+    nxrt::LoadOptions opt;
+    opt.name = "main";
+    opt.base = kOtherBase;
+    std::string err;
+    nxrt::Module* m = nxrt::module_load_nso_memory(nso.data(), nso.size(), opt, &err);
+    if (!m) std::printf("    module load error: %s\n", err.c_str());
+    REQUIRE(m != nullptr);
+    nxrt::cheats::register_main_nso(kXc3BuildId, 0);   // the NSO header gives the verified build id
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    REQUIRE(high_rate_ready());
+    CHECK_EQ(frame_rate_word_for_test(base), 0u);
+    nxrt::set_present_interval_hz(120.0);
+    ::Ctx c{};
+    c.x[0] = 7;
+    CHECK_EQ(nx_hook_entry(&c, base + kFastRateSites[0].offset), 0);
+    CHECK_EQ(c.x[0], 7u);
+    play.remove();
+    CHECK_EQ(frame_rate_word_for_test(base), 0u);
+    nxrt::modules_unload_all();
+    nxrt::set_present_interval_hz(0.0);
+    nxrt::config_clear();
+    nxrt::hooks_clear();
+}
+
+// A readable main module pins the frame-rate word to its mapped instance; the read follows that
+// module's memory, stops when the instance unloads, and does not read a new module loaded at the
+// same base with the old token.
+NXTEST(rate_word_read_tracks_pinned_main_and_invalidates_on_unload) {
+    nxrt::hooks_clear();
+    nxrt::config_clear();
+    nxrt::modules_unload_all();
+    nxrt::config_load_string("[upscale]\nrender_quality = console\n");
+    BuildIdGuard build_id(kXc3BuildId);
+    constexpr uint64_t kBase = 0x7100000000ull;
+    constexpr size_t kTextSize = static_cast<size_t>(kFrameRateWordOffset) + 0x100;
+    std::vector<uint8_t> nso = synthetic_nso(kTextSize);
+    auto put_text = [&](uint64_t offset, uint32_t word) { std::memcpy(nso.data() + 0x100 + offset, &word, sizeof word); };
+    put_text(kFramePeriodSite.offset, kFramePeriodSite.word);
+    for (const SceneSiteWord& site : kFastRateSites) put_text(site.offset, site.word);
+    put_text(kFrameRateWordOffset, 60);
+    nxrt::LoadOptions opt;
+    opt.name = "main";
+    opt.base = kBase;
+    std::string err;
+    nxrt::Module* m = nxrt::module_load_nso_memory(nso.data(), nso.size(), opt, &err);
+    if (!m) std::printf("    module load error: %s\n", err.c_str());
+    REQUIRE(m != nullptr);
+    CHECK_EQ(m->base(), kBase);
+    nxrt::fn_register(kBase + kFramePeriodSite.offset, &original_frame_period);
+    const auto& play = xc3_game_play();
+    play.install_render(kBase, nxrt::play::DisplaySettings{}, 1280, 720);
+    REQUIRE(high_rate_ready());
+    CHECK_EQ(frame_rate_word_for_test(kBase), 60u);
+
+    // The pinned read follows the mapped word while that module instance lives.
+    nxrt::set_present_interval_hz(120.0);
+    ::Ctx c{};
+    c.x[0] = 7;
+    CHECK_EQ(nx_hook_entry(&c, kBase + kFastRateSites[0].offset), 1);
+    CHECK_EQ(c.x[0], 120u);
+    uint32_t thirty = 30;
+    std::memcpy(reinterpret_cast<void*>(kBase + kFrameRateWordOffset), &thirty, sizeof thirty);
+    CHECK_EQ(frame_rate_word_for_test(kBase), 30u);
+    c.x[0] = 7;
+    CHECK_EQ(nx_hook_entry(&c, kBase + kFastRateSites[0].offset), 0);
+    CHECK_EQ(c.x[0], 7u);
+    uint32_t sixty = 60;
+    std::memcpy(reinterpret_cast<void*>(kBase + kFrameRateWordOffset), &sixty, sizeof sixty);
+
+    // Unloading the instance invalidates its token; a new module at the same base with the word
+    // readable as 60 must not be read with the old token.
+    nxrt::modules_unload_all();
+    CHECK_EQ(frame_rate_word_for_test(kBase), 0u);
+    nso = synthetic_nso(kTextSize);
+    put_text(kFrameRateWordOffset, 60);
+    opt.name = "main";
+    opt.base = kBase;
+    nxrt::Module* m2 = nxrt::module_load_nso_memory(nso.data(), nso.size(), opt, &err);
+    if (!m2) std::printf("    module reload error: %s\n", err.c_str());
+    REQUIRE(m2 != nullptr);
+    CHECK_EQ(m2->base(), kBase);
+    CHECK_EQ(frame_rate_word_for_test(kBase), 0u);
+    play.remove();
+    CHECK(!high_rate_ready());
+    CHECK_EQ(frame_rate_word_for_test(kBase), 0u);
+    nxrt::modules_unload_all();
     nxrt::set_present_interval_hz(0.0);
     nxrt::config_clear();
     nxrt::hooks_clear();
@@ -792,29 +1012,29 @@ NXTEST(high_rate_site_table_checks_every_word) {
 }
 
 NXTEST(frame_rate_policy_handles_caps_movies_and_frame_samples) {
-    CHECK(near(frame_limit_hz(0.0, false), 60.0));
-    CHECK(near(frame_limit_hz(-5.0, false), 60.0));
-    CHECK(near(frame_limit_hz(std::numeric_limits<double>::quiet_NaN(), false), 60.0));
-    CHECK(near(frame_limit_hz(30.0, false), 30.0));
-    CHECK(near(frame_limit_hz(60.0, false), 60.0));
-    CHECK(near(frame_limit_hz(120.0, false), 120.0));
-    CHECK(near(frame_limit_hz(144.0, false), 144.0));
-    CHECK(near(frame_limit_hz(240.0, false), 240.0));
-    CHECK(near(frame_limit_hz(360.0, false), 240.0));
-    CHECK(near(frame_limit_hz(120.0, true), 60.0));   // films stay on the 60 Hz clock
-    CHECK(near(frame_limit_hz(30.0, true), 30.0));
-    CHECK(near(frame_limit_hz(60.0, true), 60.0));
+    CHECK(close_to(frame_limit_hz(0.0, false), 60.0));
+    CHECK(close_to(frame_limit_hz(-5.0, false), 60.0));
+    CHECK(close_to(frame_limit_hz(std::numeric_limits<double>::quiet_NaN(), false), 60.0));
+    CHECK(close_to(frame_limit_hz(30.0, false), 30.0));
+    CHECK(close_to(frame_limit_hz(60.0, false), 60.0));
+    CHECK(close_to(frame_limit_hz(120.0, false), 120.0));
+    CHECK(close_to(frame_limit_hz(144.0, false), 144.0));
+    CHECK(close_to(frame_limit_hz(240.0, false), 240.0));
+    CHECK(close_to(frame_limit_hz(360.0, false), 240.0));
+    CHECK(close_to(frame_limit_hz(120.0, true), 60.0));   // films stay on the 60 Hz clock
+    CHECK(close_to(frame_limit_hz(30.0, true), 30.0));
+    CHECK(close_to(frame_limit_hz(60.0, true), 60.0));
 
     const float fast[] = {8.0f, 8.0f};
-    CHECK(near(frame_step_period(120.0, fast, 2), 1.0 / 120.0));
+    CHECK(close_to(frame_step_period(120.0, fast, 2), 1.0 / 120.0));
     const float slow[] = {12.0f, 12.0f, 12.0f};
-    CHECK(near(frame_step_period(120.0, slow, 3), 0.012));
+    CHECK(close_to(frame_step_period(120.0, slow, 3), 0.012));
     const float loading[] = {500.0f, 100.0f};
-    CHECK(near(frame_step_period(120.0, loading, 2), 0.050));
+    CHECK(close_to(frame_step_period(120.0, loading, 2), 0.050));
     const float bad[] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -1.0f, 0.0f};
-    CHECK(near(frame_step_period(120.0, bad, 4), 1.0 / 120.0));
-    CHECK(near(frame_step_period(0.0, fast, 2), 1.0 / 60.0));
-    CHECK(near(frame_step_period(120.0, nullptr, 0), 1.0 / 120.0));
+    CHECK(close_to(frame_step_period(120.0, bad, 4), 1.0 / 120.0));
+    CHECK(close_to(frame_step_period(0.0, fast, 2), 1.0 / 60.0));
+    CHECK(close_to(frame_step_period(120.0, nullptr, 0), 1.0 / 120.0));
 
     CHECK_EQ(high_rate_above_60(1.0 / 120.0), 120);
     CHECK_EQ(high_rate_above_60(1.0 / 144.0), 144);
@@ -942,21 +1162,21 @@ NXTEST(high_rate_hooks_drive_menus_effects_unloading_and_scene_quality_pin) {
     ::Ctx c{};
     c.x[30] = base + kLimiterReturns[0];
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 120.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 120.0, 1e-6));
     c.x[30] = base + kLimiterReturns[1];
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 120.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 120.0, 1e-6));
     c.x[30] = base + 0x123456;
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 120.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 120.0, 1e-6));
     c.x[30] = base - 4;
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 120.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 120.0, 1e-6));
 
     // Scene quality pin is off by default; turning it on changes only the GPU-load caller.
     c.x[30] = base + kGpuLoadReturns[0];
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 120.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 120.0, 1e-6));
     {
         nxrt::play::Settings s;
         s.display.pin_scene_quality = true;
@@ -964,17 +1184,17 @@ NXTEST(high_rate_hooks_drive_menus_effects_unloading_and_scene_quality_pin) {
     }
     c.x[30] = base + kGpuLoadReturns[0];
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1000.0));
+    CHECK(close_to(c.v[0].f[0], 1000.0));
     c.x[30] = base + kLimiterReturns[0];
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 120.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 120.0, 1e-6));
     {
         nxrt::play::Settings s;
         play.settings_changed(s);
     }
     c.x[30] = base + kGpuLoadReturns[0];
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 120.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 120.0, 1e-6));
 
     const uint64_t layout = base + kFastRateSites[1].offset;
     const uint64_t effect = base + kFastRateSites[2].offset;
@@ -982,22 +1202,26 @@ NXTEST(high_rate_hooks_drive_menus_effects_unloading_and_scene_quality_pin) {
     const uint64_t release = base + kFastRateSites[3].offset;
 
     ::Ctx layout_ctx{};
-    layout_ctx.x[8] = 60;
+    layout_ctx.x[8] = 0x1234;
+    layout_ctx.v[0].f[0] = 60.0f;
+    layout_ctx.v[0].f[1] = 2.5f;
     nx_site_inline(&layout_ctx, layout);
-    CHECK_EQ(layout_ctx.x[8], 120ull);
+    CHECK_EQ(layout_ctx.v[0].f[0], 120.0f);
+    CHECK_EQ(layout_ctx.x[8], 0x1234ull);
+    CHECK_EQ(layout_ctx.v[0].f[1], 2.5f);
     ::Ctx layout_30{};
-    layout_30.x[8] = 30;
+    layout_30.v[0].f[0] = 30.0f;
     nx_site_inline(&layout_30, layout);
-    CHECK_EQ(layout_30.x[8], 30ull);
+    CHECK_EQ(layout_30.v[0].f[0], 30.0f);
 
     ::Ctx effect_ctx{};
     effect_ctx.v[1].f[0] = 1.0f / 60.0f;
     nx_site_inline(&effect_ctx, effect);
-    CHECK(near(effect_ctx.v[1].f[0], 1.0 / 120.0, 1e-6));
+    CHECK(close_to(effect_ctx.v[1].f[0], 1.0 / 120.0, 1e-6));
     ::Ctx effect_long{};
     effect_long.v[1].f[0] = 0.02f;
     nx_site_inline(&effect_long, effect);
-    CHECK(near(effect_long.v[1].f[0], 0.02, 1e-6));
+    CHECK(close_to(effect_long.v[1].f[0], 0.02, 1e-6));
     ::Ctx effect_nan{};
     effect_nan.v[1].f[0] = std::numeric_limits<float>::quiet_NaN();
     nx_site_inline(&effect_nan, effect);
@@ -1023,18 +1247,20 @@ NXTEST(high_rate_hooks_drive_menus_effects_unloading_and_scene_quality_pin) {
     nxrt::set_present_interval_hz(60.0);
     c.x[30] = base + kLimiterReturns[0];
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 60.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 60.0, 1e-6));
     c.x[30] = base + 0x123456;
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 60.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 60.0, 1e-6));
     ::Ctx layout_60{};
-    layout_60.x[8] = 60;
+    layout_60.x[8] = 0x55;
+    layout_60.v[0].f[0] = 60.0f;
     nx_site_inline(&layout_60, layout);
-    CHECK_EQ(layout_60.x[8], 60ull);
+    CHECK_EQ(layout_60.v[0].f[0], 60.0f);
+    CHECK_EQ(layout_60.x[8], 0x55ull);
     ::Ctx effect_60{};
     effect_60.v[1].f[0] = 0.02f;
     nx_site_inline(&effect_60, effect);
-    CHECK(near(effect_60.v[1].f[0], 0.02, 1e-6));
+    CHECK(close_to(effect_60.v[1].f[0], 0.02, 1e-6));
     rate_ctx.x[0] = 9;
     CHECK_EQ(nx_hook_entry(&rate_ctx, frame_rate), 0);
     CHECK_EQ(rate_ctx.x[0], 9ull);
@@ -1045,18 +1271,18 @@ NXTEST(high_rate_hooks_drive_menus_effects_unloading_and_scene_quality_pin) {
     nxrt::set_present_interval_hz(30.0);
     c.x[30] = base + kLimiterReturns[0];
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 30.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 30.0, 1e-6));
     c.x[30] = base + 0x123456;
     frame_fn(&c);
-    CHECK(near(c.v[0].f[0], 1.0 / 30.0, 1e-6));
+    CHECK(close_to(c.v[0].f[0], 1.0 / 30.0, 1e-6));
     ::Ctx layout_30b{};
-    layout_30b.x[8] = 60;
+    layout_30b.v[0].f[0] = 60.0f;
     nx_site_inline(&layout_30b, layout);
-    CHECK_EQ(layout_30b.x[8], 60ull);
+    CHECK_EQ(layout_30b.v[0].f[0], 60.0f);
     ::Ctx effect_30{};
     effect_30.v[1].f[0] = 0.02f;
     nx_site_inline(&effect_30, effect);
-    CHECK(near(effect_30.v[1].f[0], 0.02, 1e-6));
+    CHECK(close_to(effect_30.v[1].f[0], 0.02, 1e-6));
     rate_ctx.x[0] = 9;
     CHECK_EQ(nx_hook_entry(&rate_ctx, frame_rate), 0);
     CHECK_EQ(rate_ctx.x[0], 9ull);
@@ -1144,6 +1370,712 @@ NXTEST(high_rate_hooks_fail_closed_on_build_or_site_mismatch) {
             CHECK_EQ(nxrt::hook_count_at(scene_bad.base() + site.offset, site.offset == 0x143d4e0 || site.offset == 0x0063380 ? nxrt::HookKind::Entry : nxrt::HookKind::Inline), 0u);
         play.remove();
     }
+    nxrt::config_clear();
+    nxrt::hooks_clear();
+}
+
+// The time an animated map object shows between two 30 Hz ticks.
+NXTEST(clip_time_moves_evenly_between_ticks) {
+    CHECK_EQ(clip_time_between(10.0f, 11.0f, 0.25f, 100.0f), 10.25f);
+    CHECK_EQ(clip_time_between(10.0f, 11.0f, 1.0f, 100.0f), 11.0f);
+    CHECK_EQ(clip_time_between(10.0f, 9.0f, 0.5f, 100.0f), 9.5f);        // backwards
+    CHECK_EQ(clip_time_between(99.5f, 0.5f, 0.25f, 100.0f), 99.75f);     // a loop
+    CHECK_EQ(clip_time_between(99.5f, 0.5f, 0.75f, 100.0f), 0.25f);
+    CHECK_EQ(clip_time_between(0.5f, 99.5f, 0.75f, 100.0f), 99.75f);     // a loop backwards
+    CHECK_EQ(clip_time_between(99.5f, 100.0f, 1.5f, 100.0f), 100.0f);    // stays inside the clip at its end
+    CHECK_EQ(clip_time_between(60.0f, 0.0f, 0.5f, 100.0f), 60.0f);       // a restart is not motion
+    CHECK_EQ(clip_time_between(10.0f, 11.0f, 0.5f, 0.0f), 10.5f);        // no known length
+    CHECK_EQ(clip_time_between(10.0f, 11.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f), 10.0f);
+    CHECK_EQ(clip_time_between(10.0f, 11.0f, 0.5f, -1.0f), 10.0f);
+}
+
+NXTEST(tick_values_move_between_ticks) {
+    CHECK_EQ(tick_value_between(0.25f, 0.75f, 0.0f), 0.25f);
+    CHECK_EQ(tick_value_between(0.25f, 0.75f, 0.5f), 0.5f);
+    CHECK_EQ(tick_value_between(0.25f, 0.75f, 1.0f), 0.75f);
+    CHECK_EQ(tick_value_between(0.25f, 0.5f, 1.5f), 0.625f);
+    CHECK_EQ(tick_value_between(0.75f, 1.0f, 1.5f), 1.0f);     // an amount stays between 0 and 1
+    CHECK_EQ(tick_value_between(0.25f, 0.0f, 1.5f), 0.0f);
+    CHECK_EQ(tick_value_between(1.0f, 2.0f, 1.5f), 2.5f);
+    CHECK_EQ(tick_value_between(-1.0f, 1.0f, 0.25f), -0.5f);
+    CHECK_EQ(tick_value_between(1.0f, std::numeric_limits<float>::max(), 0.5f), 1.0f);   // a "not set" mark
+    CHECK_EQ(tick_value_between(1.4e-45f, 1.0f, 0.5f), 1.4e-45f);                        // an integer
+    CHECK_EQ(tick_value_between(1.0f, 2.0f, std::numeric_limits<float>::quiet_NaN()), 1.0f);
+
+    for (const TickRing& ring : kTickRings) {
+        uint64_t bits = 0;
+        uint32_t end = 0;
+        for (int i = 0; i < ring.count; ++i) {
+            const TickField& f = ring.fields[i];
+            CHECK(f.bit < ring.bits);
+            CHECK_EQ(bits >> f.bit & 1, uint64_t{0});
+            CHECK(f.offset >= end);
+            bits |= uint64_t{1} << f.bit;
+            end = f.offset + f.floats * 4u;
+        }
+        CHECK(end <= ring.flags);
+        CHECK(ring.flags + (ring.bits > 6 ? 8u : 4u) <= ring.stride);
+    }
+}
+
+// Clip blending interpolates between two ticks only above an effective 60 fps. At stock 60 or 30,
+// with the guest word still 60, and with the guest word 30, it leaves registers and fields stock
+// and runs the game's own update exactly once. Invalid state and missing input fall back once too.
+NXTEST(clip_blend_interpolates_and_falls_back_to_stock) {
+    nxrt::hooks_clear();
+    nxrt::config_clear();
+    nxrt::config_load_string("[upscale]\nrender_quality = console\n");
+    BuildIdGuard build_id(kXc3BuildId);
+    HostImage image(0x1be6ca0);
+    fill_high_rate_sites(image);
+    fill_animation_sites(image);
+    image.store<uint32_t>(kFrameRateWordOffset, 60);
+    image.store<uint32_t>(kTickSlotOffset, 0);
+    image.store<uint8_t>(kTickFlagOffset, 0);
+    image.store<float>(kTickFractionOffset, 0.025f);   // 1 - 0.025 * 30 = 0.25
+    const uint64_t base = image.base();
+    HostImage clip(0x100);
+    clip.store<uint8_t>(0xc, 1);
+    clip.store<uint8_t>(0xd, 1);
+    clip.store<float>(0x64, 10.0f);
+    clip.store<float>(0x68, 11.0f);
+    nxrt::fn_register(base + kFramePeriodSite.offset, &original_frame_period);
+    nxrt::fn_register(base + kClipUpdateSite.offset, &original_clip_update);
+    nxrt::fn_register(base + kModelUpdateSites[0].offset, &original_model_update0);
+    nxrt::fn_register(base + kModelUpdateSites[1].offset, &original_model_update1);
+    const auto& play = xc3_game_play();
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    REQUIRE(high_rate_ready());
+    const uint64_t clip_addr = base + kClipUpdateSite.offset;
+    CHECK_EQ(nxrt::hook_count_at(clip_addr, nxrt::HookKind::Entry), 1u);
+    CHECK(nxrt::fn_lookup(clip_addr) == &original_clip_update);
+
+    ::Ctx c{};
+    c.x[0] = clip.base();
+    c.x[8] = 0x1234;
+    c.v[0].f[0] = 9.5f;
+    nxrt::set_present_interval_hz(120.0);
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.25, 1e-6));
+    CHECK(close_to(clip.load<float>(0x64), 10.0, 1e-6));
+    CHECK_EQ(clip.load<uint8_t>(0xc), uint8_t{1});
+    CHECK_EQ(c.x[8], 0x1234ull);
+    CHECK_EQ(c.x[0], clip.base());
+    CHECK_EQ(c.v[0].f[0], 9.5f);
+
+    // The lifted original enters the same site: the nested entry hook declines and the original runs once.
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    g_clip_reenter_addr = clip_addr;
+    g_clip_reenter_result = -1;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK_EQ(g_clip_reenter_result, 0);
+    CHECK(close_to(g_clip_seen, 10.25, 1e-6));
+    g_clip_reenter_addr = 0;
+
+    // Stock 60: the guest word is still 60, but no blend or input change happens.
+    nxrt::set_present_interval_hz(60.0);
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 0);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.0, 1e-6));
+    CHECK(close_to(clip.load<float>(0x64), 10.0, 1e-6));
+    CHECK_EQ(clip.load<uint8_t>(0xc), uint8_t{1});
+    CHECK_EQ(c.x[8], 0x1234ull);
+    CHECK_EQ(c.x[0], clip.base());
+
+    // 30 F1: still stock while the guest word is 60.
+    nxrt::set_present_interval_hz(30.0);
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 0);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.0, 1e-6));
+    CHECK(close_to(clip.load<float>(0x64), 10.0, 1e-6));
+
+    // Back above 60 with the guest word still 60: the blend resumes.
+    nxrt::set_present_interval_hz(120.0);
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.25, 1e-6));
+
+    // At 120 with the guest word 30 the stock update runs unchanged.
+    image.store<uint32_t>(kFrameRateWordOffset, 30);
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.0, 1e-6));
+    CHECK(close_to(clip.load<float>(0x64), 10.0, 1e-6));
+    image.store<uint32_t>(kFrameRateWordOffset, 60);
+
+    image.store<uint32_t>(kTickSlotOffset, 3);
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.0, 1e-6));
+
+    ::Ctx missing{};
+    g_clip_calls = 0;
+    CHECK_EQ(run_clip_update(&missing, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+
+    // A slot without a next tick flag runs the stock update without changing the clip time.
+    image.store<uint32_t>(kTickSlotOffset, 0);
+    clip.store<uint8_t>(0xd, 0);
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.0, 1e-6));
+    CHECK(close_to(clip.load<float>(0x64), 10.0, 1e-6));
+    clip.store<uint8_t>(0xd, 1);
+
+    // A non-finite tick fraction and an unreadable data pointer refuse the blend before changing
+    // the clip time.
+    image.store<float>(kTickFractionOffset, std::numeric_limits<float>::quiet_NaN());
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.0, 1e-6));
+    CHECK(close_to(clip.load<float>(0x64), 10.0, 1e-6));
+    image.store<float>(kTickFractionOffset, 0.025f);
+
+    clip.store<uint64_t>(0x40, std::numeric_limits<uint64_t>::max() - 3);
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.0, 1e-6));
+    CHECK(close_to(clip.load<float>(0x64), 10.0, 1e-6));
+
+    // A non-finite next tick time or clip length runs the stock update unchanged.
+    clip.store<float>(0x68, std::numeric_limits<float>::quiet_NaN());
+    clip.store<uint64_t>(0x40, 0);
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.0, 1e-6));
+    CHECK(close_to(clip.load<float>(0x64), 10.0, 1e-6));
+    clip.store<float>(0x68, 11.0f);
+
+    HostImage clip_data(0x1000);
+    clip_data.store<uint16_t>(0xd86, 100);
+    clip.store<uint64_t>(0x40, clip_data.base());
+    clip.store<float>(0x70, std::numeric_limits<float>::quiet_NaN());
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.0, 1e-6));
+    CHECK(close_to(clip.load<float>(0x64), 10.0, 1e-6));
+    clip.store<float>(0x70, -1.0f);
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 1);
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.0, 1e-6));
+    CHECK(close_to(clip.load<float>(0x64), 10.0, 1e-6));
+
+    play.remove();
+    CHECK(!high_rate_ready());
+    CHECK_EQ(nxrt::hook_count_at(clip_addr, nxrt::HookKind::Entry), 0u);
+    CHECK(nxrt::fn_lookup(clip_addr) == &original_clip_update);
+    CHECK(nxrt::fn_lookup(base + kModelUpdateSites[0].offset) == &original_model_update0);
+    CHECK(nxrt::fn_lookup(base + kModelUpdateSites[1].offset) == &original_model_update1);
+    g_clip_calls = 0;
+    g_clip_seen = 0.0f;
+    CHECK_EQ(run_clip_update(&c, clip_addr), 0);   // no hook left: the lifted body runs once
+    CHECK_EQ(g_clip_calls, 1);
+    CHECK(close_to(g_clip_seen, 10.0, 1e-6));
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    CHECK(high_rate_ready());
+    CHECK_EQ(nxrt::hook_count_at(clip_addr, nxrt::HookKind::Entry), 1u);
+    CHECK(nxrt::fn_lookup(clip_addr) == &original_clip_update);
+    play.remove();
+    nxrt::set_present_interval_hz(0.0);
+    nxrt::config_clear();
+    nxrt::hooks_clear();
+}
+
+// The hidden model update is a separate site from the on-screen model: at 120 the entry hook runs
+// the original once with the face factor raised for the call and restored, at 60 it declines so
+// the lifted body runs once, and removal restores the original function.
+NXTEST(hidden_model_update_hook_handles_120_and_falls_back_at_60) {
+    nxrt::hooks_clear();
+    nxrt::config_clear();
+    nxrt::config_load_string("[upscale]\nrender_quality = console\n");
+    BuildIdGuard build_id(kXc3BuildId);
+    HostImage image(0x1be6ca0);
+    fill_high_rate_sites(image);
+    fill_animation_sites(image);
+    image.store<uint32_t>(kFrameRateWordOffset, 60);
+    image.store<uint32_t>(kTickSlotOffset, 0);
+    image.store<uint8_t>(kTickFlagOffset, 0);
+    image.store<float>(kTickFractionOffset, 0.025f);
+    const uint64_t base = image.base();
+    HostImage model(0x1000), data(0x400), state(0x100);
+    model.store<uint64_t>(0x30, data.base());
+    model.store<uint64_t>(0x78, state.base());
+    model.store<uint64_t>(0xd38, 1ull);
+    model.store<uint8_t>(0xac6, 4);   // fade disabled; exercise the face factor
+    state.store<float>(0x70, 0.0f);
+    nxrt::fn_register(base + kFramePeriodSite.offset, &original_frame_period);
+    nxrt::fn_register(base + kModelUpdateSites[0].offset, &original_model_update0);
+    nxrt::fn_register(base + kModelUpdateSites[1].offset, &original_model_update1);
+    const auto& play = xc3_game_play();
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    REQUIRE(high_rate_ready());
+    const uint64_t model_addr = base + kModelUpdateSites[1].offset;
+    CHECK_EQ(nxrt::hook_count_at(model_addr, nxrt::HookKind::Entry), 1u);
+    CHECK(nxrt::fn_lookup(model_addr) == &original_model_update1);
+    ::Ctx c{};
+    c.x[0] = model.base();
+
+    nxrt::set_present_interval_hz(120.0);
+    g_model_calls[1] = 0;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update1(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[1], 1);
+    CHECK(close_to(g_model_seen_factor, 1e-6, 1e-8));
+    CHECK(close_to(state.load<float>(0x70), 0.0, 1e-8));
+
+    nxrt::set_present_interval_hz(60.0);
+    g_model_calls[1] = 0;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update1(&c, model_addr), 0);
+    CHECK_EQ(g_model_calls[1], 1);
+    CHECK(close_to(g_model_seen_factor, 0.0, 1e-8));
+    CHECK(close_to(state.load<float>(0x70), 0.0, 1e-8));
+
+    play.remove();
+    CHECK(!high_rate_ready());
+    CHECK_EQ(nxrt::hook_count_at(model_addr, nxrt::HookKind::Entry), 0u);
+    CHECK(nxrt::fn_lookup(model_addr) == &original_model_update1);
+    g_model_calls[1] = 0;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update1(&c, model_addr), 0);
+    CHECK_EQ(g_model_calls[1], 1);
+    CHECK(close_to(g_model_seen_factor, 0.0, 1e-8));
+    nxrt::set_present_interval_hz(0.0);
+    nxrt::config_clear();
+    nxrt::hooks_clear();
+}
+
+// Model blending writes the tick value for the update and restores the tick record, then writes
+// the display copy on the following frame; the face factor is raised only for the update call
+// when the effective limit is above 60. Transitions, reused addresses, changed data or state,
+// missing state and removal never reuse stale shown state, and the original runs once per call.
+NXTEST(model_update_blends_tick_fields_and_face_and_restores_on_remove) {
+    nxrt::hooks_clear();
+    nxrt::config_clear();
+    nxrt::config_load_string("[upscale]\nrender_quality = console\n");
+    BuildIdGuard build_id(kXc3BuildId);
+    HostImage image(0x1be6ca0);
+    fill_high_rate_sites(image);
+    fill_animation_sites(image);
+    image.store<uint32_t>(kFrameRateWordOffset, 60);
+    image.store<uint32_t>(kTickSlotOffset, 0);
+    image.store<uint8_t>(kTickFlagOffset, 0);
+    image.store<float>(kTickFractionOffset, 0.025f);   // 1 - 0.025 * 30 = 0.25
+    const uint64_t base = image.base();
+    HostImage model(0x1000), data(0x400), data2(0x400), info(0x100), state(0x100), state2(0x100),
+        ring(4 * 0x24 + 0x20), ring2(4 * 0x24 + 0x20);
+    model.store<uint64_t>(0x30, data.base());
+    model.store<uint64_t>(0x78, state.base());
+    model.store<uint64_t>(0xd38, 1ull);
+    model.store<uint8_t>(0xac6, 4);   // fade disabled for the tick-field test
+    state.store<float>(0x70, 0.0f);
+    state2.store<float>(0x70, 0.0f);
+    data.store<uint64_t>(0x1e8, ring.base());
+    data.store<uint64_t>(0x20, info.base());
+    data2.store<uint64_t>(0x1e8, ring2.base());
+    ring.store<uint32_t>(0x20, 1u << 1);
+    ring.store<uint32_t>(0x24 + 0x20, 1u << 1);
+    ring.store<float>(0x0 + 0xc, 0.25f);
+    ring.store<float>(0x24 + 0xc, 0.75f);
+    nxrt::fn_register(base + kFramePeriodSite.offset, &original_frame_period);
+    nxrt::fn_register(base + kClipUpdateSite.offset, &original_clip_update);
+    nxrt::fn_register(base + kModelUpdateSites[0].offset, &original_model_update0);
+    nxrt::fn_register(base + kModelUpdateSites[1].offset, &original_model_update1);
+    const auto& play = xc3_game_play();
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    REQUIRE(high_rate_ready());
+    const uint64_t model_addr = base + kModelUpdateSites[0].offset;
+    CHECK_EQ(nxrt::hook_count_at(model_addr, nxrt::HookKind::Entry), 1u);
+    CHECK(nxrt::fn_lookup(model_addr) == &original_model_update0);
+
+    nxrt::set_present_interval_hz(120.0);
+    ::Ctx c{};
+    c.x[0] = model.base();
+    c.x[8] = 0x4321;
+    c.v[0].f[0] = 7.5f;
+    g_model_calls[0] = 0;
+    g_model_seen_from = 0.0f;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_from, 0.375, 1e-6));
+    CHECK(close_to(g_model_seen_factor, 1e-6, 1e-8));
+    CHECK(close_to(state.load<float>(0x70), 0.0, 1e-8));
+    CHECK(close_to(ring.load<float>(0xc), 0.25, 1e-6));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.0, 1e-6));
+    CHECK_EQ(c.x[8], 0x4321ull);
+    CHECK_EQ(c.x[0], model.base());
+    CHECK_EQ(c.v[0].f[0], 7.5f);
+
+    // Second frame of the same tick: the set bit is remembered in the host map, the game update
+    // sees the tick record untouched, and the display copy receives the blended value. The lifted
+    // original re-enters the site and the nested entry hook declines.
+    ring.store<uint32_t>(0x20, 0u);
+    g_model_calls[0] = 0;
+    g_model_seen_from = 0.0f;
+    g_model_seen_factor = -1.0f;
+    g_model_reenter_addr = model_addr;
+    g_model_reenter_result = -1;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK_EQ(g_model_reenter_result, 0);
+    CHECK(close_to(g_model_seen_from, 0.25, 1e-6));
+    CHECK(close_to(g_model_seen_factor, 1e-6, 1e-8));
+    CHECK(close_to(state.load<float>(0x70), 0.0, 1e-8));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.375, 1e-6));
+    g_model_reenter_addr = 0;
+
+    // An unreadable ring-info pointer runs the stock update once with the face factor raised for
+    // the call and restored afterwards, as the face hook does without tick blending.
+    data.store<uint64_t>(0x20, ~uint64_t{0});
+    ring.store<uint32_t>(0x20, 1u << 1);
+    ring.store<float>(0xc, 0.25f);
+    ring.store<float>(3 * 0x24 + 0xc, 0.0f);
+    g_model_calls[0] = 0;
+    g_model_seen_from = 0.0f;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_from, 0.25, 1e-6));
+    CHECK(close_to(g_model_seen_factor, 1e-6, 1e-8));
+    CHECK(close_to(state.load<float>(0x70), 0.0, 1e-8));
+    CHECK(close_to(ring.load<float>(0xc), 0.25, 1e-6));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.0, 1e-6));
+    data.store<uint64_t>(0x20, info.base());
+
+    // Stock 60: the guest word still says 60, but the optional blend and face factor stay off.
+    nxrt::set_present_interval_hz(60.0);
+    ring.store<uint32_t>(0x20, 1u << 1);
+    ring.store<float>(3 * 0x24 + 0xc, 0.0f);
+    g_model_calls[0] = 0;
+    g_model_seen_from = 0.0f;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 0);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_from, 0.25, 1e-6));
+    CHECK(close_to(g_model_seen_factor, 0.0, 1e-8));
+    CHECK(close_to(state.load<float>(0x70), 0.0, 1e-8));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.0, 1e-6));
+    CHECK_EQ(c.x[8], 0x4321ull);
+
+    // 30 F1: still stock while the guest word is 60.
+    nxrt::set_present_interval_hz(30.0);
+    g_model_calls[0] = 0;
+    g_model_seen_from = 0.0f;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 0);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_from, 0.25, 1e-6));
+    CHECK(close_to(g_model_seen_factor, 0.0, 1e-8));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.0, 1e-6));
+
+    // At 120 with the guest word 30 the stock update runs unchanged.
+    nxrt::set_present_interval_hz(120.0);
+    image.store<uint32_t>(kFrameRateWordOffset, 30);
+    g_model_calls[0] = 0;
+    g_model_seen_from = 0.0f;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_from, 0.25, 1e-6));
+    CHECK(close_to(g_model_seen_factor, 0.0, 1e-8));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.0, 1e-6));
+    image.store<uint32_t>(kFrameRateWordOffset, 60);
+
+    // The same model address and slot with a different data pointer must not reuse the shown set bits.
+    ring.store<uint32_t>(0x20, 1u << 1);
+    g_model_calls[0] = 0;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);   // remembers the shown bit for data
+    model.store<uint64_t>(0x30, data2.base());
+    ring2.store<uint32_t>(0x20, 0u);
+    ring2.store<float>(0xc, 0.0f);
+    ring2.store<float>(3 * 0x24 + 0xc, 0.5f);
+    g_model_calls[0] = 0;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(ring2.load<float>(3 * 0x24 + 0xc), 0.5, 1e-6));
+    model.store<uint64_t>(0x30, data.base());
+
+    // The same model address, data and slot with a different state pointer must not reuse the shown state either.
+    ring.store<uint32_t>(0x20, 1u << 1);
+    g_model_calls[0] = 0;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    ring.store<uint32_t>(0x20, 0u);
+    ring.store<float>(3 * 0x24 + 0xc, 0.5f);
+    model.store<uint64_t>(0x78, state2.base());
+    g_model_calls[0] = 0;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_factor, 1e-6, 1e-8));
+    CHECK(close_to(state2.load<float>(0x70), 0.0, 1e-8));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.5, 1e-6));
+    model.store<uint64_t>(0x78, state.base());
+
+    // A missing state falls back once and clears the remembered state; restoring it does not revive it.
+    ring.store<uint32_t>(0x20, 1u << 1);
+    ring.store<float>(0xc, 0.25f);
+    g_model_calls[0] = 0;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    model.store<uint64_t>(0x78, 0);
+    ring.store<uint32_t>(0x20, 0u);
+    ring.store<float>(3 * 0x24 + 0xc, 0.5f);
+    g_model_calls[0] = 0;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_factor, -1.0, 1e-8));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.5, 1e-6));
+    model.store<uint64_t>(0x78, state.base());
+    g_model_calls[0] = 0;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_factor, 1e-6, 1e-8));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.5, 1e-6));
+
+    // A missing marker falls back once and clears the remembered state; restoring it does not
+    // revive the old set bits.
+    ring.store<uint32_t>(0x20, 1u << 1);
+    g_model_calls[0] = 0;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    model.store<uint64_t>(0xd38, 0ull);
+    ring.store<uint32_t>(0x20, 0u);
+    ring.store<float>(3 * 0x24 + 0xc, 0.5f);
+    g_model_calls[0] = 0;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_factor, 0.0, 1e-8));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.5, 1e-6));
+    model.store<uint64_t>(0xd38, 1ull);
+    g_model_calls[0] = 0;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_factor, 1e-6, 1e-8));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.5, 1e-6));
+
+    // A 120 to 60 F1 transition clears the shown state, so returning to 120 does not reuse it.
+    ring.store<uint32_t>(0x20, 1u << 1);
+    g_model_calls[0] = 0;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    nxrt::set_present_interval_hz(60.0);
+    ring.store<uint32_t>(0x20, 0u);
+    ring.store<float>(3 * 0x24 + 0xc, 0.5f);
+    g_model_calls[0] = 0;
+    CHECK_EQ(run_model_update0(&c, model_addr), 0);
+    CHECK_EQ(g_model_calls[0], 1);
+    nxrt::set_present_interval_hz(120.0);
+    g_model_calls[0] = 0;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.5, 1e-6));
+
+    play.remove();
+    CHECK(!high_rate_ready());
+    CHECK_EQ(nxrt::hook_count_at(model_addr, nxrt::HookKind::Entry), 0u);
+    CHECK(nxrt::fn_lookup(base + kClipUpdateSite.offset) == &original_clip_update);
+    CHECK(nxrt::fn_lookup(base + kModelUpdateSites[0].offset) == &original_model_update0);
+    CHECK(nxrt::fn_lookup(base + kModelUpdateSites[1].offset) == &original_model_update1);
+    g_model_calls[0] = 0;
+    g_model_seen_from = 0.0f;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 0);   // no hook left: the lifted body runs once
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_from, 0.25, 1e-6));
+    CHECK(close_to(g_model_seen_factor, 0.0, 1e-8));
+
+    // Removal clears the model's remembered tick state, so a reinstall starts fresh and a frame
+    // without fresh set bits leaves the display copy alone.
+    image.store<uint32_t>(kFrameRateWordOffset, 60);
+    image.store<uint32_t>(kTickSlotOffset, 0);
+    ring.store<uint32_t>(0x20, 0);
+    ring.store<float>(0xc, 0.25f);
+    ring.store<float>(3 * 0x24 + 0xc, 0.125f);
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    CHECK(high_rate_ready());
+    CHECK_EQ(nxrt::hook_count_at(model_addr, nxrt::HookKind::Entry), 1u);
+    CHECK(nxrt::fn_lookup(model_addr) == &original_model_update0);
+    g_model_calls[0] = 0;
+    g_model_seen_from = 0.0f;
+    g_model_seen_factor = -1.0f;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(g_model_seen_from, 0.25, 1e-6));
+    CHECK(close_to(g_model_seen_factor, 1e-6, 1e-8));
+    CHECK(close_to(ring.load<float>(3 * 0x24 + 0xc), 0.125, 1e-6));
+    play.remove();
+    nxrt::set_present_interval_hz(0.0);
+    nxrt::config_clear();
+    nxrt::hooks_clear();
+}
+
+// The model fade blends between ticks, remembers the fresh value for the rest of the tick, then
+// writes the display copy; removal clears that remembered state.
+NXTEST(model_fade_blends_and_remembers_between_frames) {
+    nxrt::hooks_clear();
+    nxrt::config_clear();
+    nxrt::config_load_string("[upscale]\nrender_quality = console\n");
+    BuildIdGuard build_id(kXc3BuildId);
+    HostImage image(0x1be6ca0);
+    fill_high_rate_sites(image);
+    fill_animation_sites(image);
+    image.store<uint32_t>(kFrameRateWordOffset, 60);
+    image.store<uint32_t>(kTickSlotOffset, 0);
+    image.store<uint8_t>(kTickFlagOffset, 0);
+    image.store<float>(kTickFractionOffset, 0.025f);   // 1 - 0.025 * 30 = 0.25
+    const uint64_t base = image.base();
+    HostImage model(0x1000), data(0x400), state(0x100);
+    constexpr float kNone = std::numeric_limits<float>::max();
+    model.store<uint64_t>(0x30, data.base());
+    model.store<uint64_t>(0x78, state.base());
+    model.store<uint64_t>(0xd38, 1ull);
+    model.store<uint8_t>(0xac6, 0);
+    model.store<float>(0xa70, 0.25f);
+    model.store<float>(0xa74, 0.75f);
+    model.store<float>(0xa88, 0.05f);
+    state.store<float>(0x70, 0.0f);
+    nxrt::fn_register(base + kFramePeriodSite.offset, &original_frame_period);
+    nxrt::fn_register(base + kClipUpdateSite.offset, &original_clip_update);
+    nxrt::fn_register(base + kModelUpdateSites[0].offset, &original_model_update0);
+    nxrt::fn_register(base + kModelUpdateSites[1].offset, &original_model_update1);
+    const auto& play = xc3_game_play();
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    REQUIRE(high_rate_ready());
+    const uint64_t model_addr = base + kModelUpdateSites[0].offset;
+    CHECK_EQ(nxrt::hook_count_at(model_addr, nxrt::HookKind::Entry), 1u);
+    CHECK(nxrt::fn_lookup(model_addr) == &original_model_update0);
+    ::Ctx c{};
+    c.x[0] = model.base();
+    nxrt::set_present_interval_hz(120.0);
+
+    g_model_calls[0] = 0;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(model.load<float>(0xa70), 0.375, 1e-6));
+    CHECK(close_to(model.load<float>(0xa88), 0.05, 1e-6));
+
+    // The next frame of the tick has no fresh fade value, so the remembered start blends into the
+    // display copy.
+    model.store<float>(0xa70, kNone);
+    g_model_calls[0] = 0;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(model.load<float>(0xa88), 0.375, 1e-6));
+
+    // Removal clears the remembered start, so after reinstall the display copy stays untouched.
+    play.remove();
+    CHECK(!high_rate_ready());
+    CHECK_EQ(nxrt::hook_count_at(model_addr, nxrt::HookKind::Entry), 0u);
+    CHECK(nxrt::fn_lookup(model_addr) == &original_model_update0);
+    model.store<float>(0xa88, 0.05f);
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    CHECK(high_rate_ready());
+    CHECK_EQ(nxrt::hook_count_at(model_addr, nxrt::HookKind::Entry), 1u);
+    g_model_calls[0] = 0;
+    CHECK_EQ(run_model_update0(&c, model_addr), 1);
+    CHECK_EQ(g_model_calls[0], 1);
+    CHECK(close_to(model.load<float>(0xa88), 0.05, 1e-6));
+    play.remove();
+    nxrt::set_present_interval_hz(0.0);
+    nxrt::config_clear();
+    nxrt::hooks_clear();
+}
+
+// Optional animation hooks isolate a mismatching site from the working high-rate hooks and
+// from each other, and a missing original leaves the lifted function untouched.
+NXTEST(high_rate_animation_hooks_isolate_mismatches_and_clean_up) {
+    nxrt::hooks_clear();
+    nxrt::config_clear();
+    nxrt::config_load_string("[upscale]\nrender_quality = console\n");
+    BuildIdGuard build_id(kXc3BuildId);
+    HostImage image(0x1be6ca0);
+    fill_high_rate_sites(image);
+    fill_animation_sites(image);
+    const uint64_t base = image.base();
+    nxrt::fn_register(base + kFramePeriodSite.offset, &original_frame_period);
+    nxrt::fn_register(base + kClipUpdateSite.offset, &original_clip_update);
+    nxrt::fn_register(base + kModelUpdateSites[0].offset, &original_model_update0);
+    nxrt::fn_register(base + kModelUpdateSites[1].offset, &original_model_update1);
+    const auto& play = xc3_game_play();
+    const uint64_t clip_addr = base + kClipUpdateSite.offset;
+    const uint64_t model0_addr = base + kModelUpdateSites[0].offset;
+    const uint64_t model1_addr = base + kModelUpdateSites[1].offset;
+
+    // A bad clip site and a bad model site keep the fast hooks; neither optional wrapper registers.
+    image.put(kClipUpdateSite.offset, 0);
+    image.put(kModelUpdateSites[0].offset, 0);
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    CHECK(high_rate_ready());
+    for (const SceneSiteWord& site : kFastRateSites)
+        CHECK_EQ(nxrt::hook_count_at(base + site.offset, site.offset == 0x143d4e0 || site.offset == 0x0063380 ? nxrt::HookKind::Entry : nxrt::HookKind::Inline), 1u);
+    CHECK_EQ(nxrt::hook_count_at(clip_addr, nxrt::HookKind::Entry), 0u);
+    CHECK_EQ(nxrt::hook_count_at(model0_addr, nxrt::HookKind::Entry), 0u);
+    CHECK_EQ(nxrt::hook_count_at(model1_addr, nxrt::HookKind::Entry), 0u);
+    CHECK(nxrt::fn_lookup(clip_addr) == &original_clip_update);
+    CHECK(nxrt::fn_lookup(model0_addr) == &original_model_update0);
+    CHECK(nxrt::fn_lookup(model1_addr) == &original_model_update1);
+    play.remove();
+
+    // A good clip site installs alone while the model group refuses a half-matching site.
+    image.put(kClipUpdateSite.offset, kClipUpdateSite.word);
+    image.put(kModelUpdateSites[0].offset, kModelUpdateSites[0].word);
+    image.put(kModelUpdateSites[1].offset, 0);
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    CHECK(high_rate_ready());
+    CHECK_EQ(nxrt::hook_count_at(clip_addr, nxrt::HookKind::Entry), 1u);
+    CHECK_EQ(nxrt::hook_count_at(model0_addr, nxrt::HookKind::Entry), 0u);
+    CHECK_EQ(nxrt::hook_count_at(model1_addr, nxrt::HookKind::Entry), 0u);
+    play.remove();
+    CHECK_EQ(nxrt::hook_count_at(clip_addr, nxrt::HookKind::Entry), 0u);
+    CHECK(nxrt::fn_lookup(clip_addr) == &original_clip_update);
+
+    // Both groups install after the full site table matches and are removed again.
+    image.put(kModelUpdateSites[1].offset, kModelUpdateSites[1].word);
+    play.install_render(base, nxrt::play::DisplaySettings{}, 1280, 720);
+    CHECK(high_rate_ready());
+    CHECK_EQ(nxrt::hook_count_at(clip_addr, nxrt::HookKind::Entry), 1u);
+    CHECK_EQ(nxrt::hook_count_at(model0_addr, nxrt::HookKind::Entry), 1u);
+    CHECK_EQ(nxrt::hook_count_at(model1_addr, nxrt::HookKind::Entry), 1u);
+    CHECK(nxrt::fn_lookup(clip_addr) == &original_clip_update);
+    CHECK(nxrt::fn_lookup(model0_addr) == &original_model_update0);
+    CHECK(nxrt::fn_lookup(model1_addr) == &original_model_update1);
+    play.remove();
+    CHECK(!high_rate_ready());
+    CHECK_EQ(nxrt::hook_count_at(clip_addr, nxrt::HookKind::Entry), 0u);
+    CHECK_EQ(nxrt::hook_count_at(model0_addr, nxrt::HookKind::Entry), 0u);
+    CHECK_EQ(nxrt::hook_count_at(model1_addr, nxrt::HookKind::Entry), 0u);
+    CHECK(nxrt::fn_lookup(clip_addr) == &original_clip_update);
+    CHECK(nxrt::fn_lookup(model0_addr) == &original_model_update0);
+    CHECK(nxrt::fn_lookup(model1_addr) == &original_model_update1);
     nxrt::config_clear();
     nxrt::hooks_clear();
 }

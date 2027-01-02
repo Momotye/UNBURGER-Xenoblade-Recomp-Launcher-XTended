@@ -69,6 +69,7 @@ class Module {
 public:
     const std::string& name() const { return name_; }
     uint64_t base() const { return base_; }
+    uint64_t generation() const { return generation_; }      // unique per mapped module instance
     uint64_t size() const { return size_; }                   // page-rounded span of the image
     uint64_t entry() const { return entry_; }                 // absolute address of e_entry, 0 if none
     bool linked() const { return linked_; }
@@ -92,6 +93,7 @@ private:
     friend struct LoaderAccess;
     std::string name_;
     uint64_t base_ = 0, size_ = 0, entry_ = 0;
+    uint64_t generation_ = 0;  // unique for each mapped module instance (assigned once in create_and_map)
     uint64_t bias_ = 0;        // added to every ELF virtual address (ET_DYN: the load base; ET_EXEC: 0)
     bool linked_ = false;
     std::vector<ModuleSymbol> symbols_;
@@ -145,6 +147,18 @@ Module* module_by_name(const char* name);
 std::vector<Module*> modules();
 uint64_t module_find_symbol(const char* sym);      // first module (load order) defining it (global before weak), absolute address or 0
 std::string module_describe(uint64_t addr);        // "name+0xoff (symbol+0x10)" / "hle:name" / hex
+enum class ModulePin : uint8_t {
+    Missing,      // no module with this name is loaded
+    Unreadable,   // the named module does not own this mapped readable range
+    Pinned,       // `token` names the mapped module instance that owns the range
+};
+// Loader-locked access for a hot word read in a verified module image. `module_pin_readable_range`
+// checks the named module's readable PT_LOAD range and committed mapping once and returns the
+// instance's lifetime token; the token is invalid after unload, and a module loaded later at the
+// same name and address gets a new one. `module_read_pinned_u32` rechecks the token, name, base and
+// readable range under the loader lock and has no fallback for a lost or unverified mapping.
+ModulePin module_pin_readable_range(const char* name, uint64_t base, uint64_t addr, uint64_t size, uint64_t* token);
+bool module_read_pinned_u32(uint64_t token, const char* name, uint64_t base, uint64_t addr, uint32_t* out);
 // Forces every relocation against `sym` (defined anywhere or not) to the HLE thunk of that name: the replacement of a recompiled
 // function by host code ("nn:: import replacement where hot"). Register the handler with hle_register first. Set before module_link_all.
 void module_override_symbol(const char* sym);

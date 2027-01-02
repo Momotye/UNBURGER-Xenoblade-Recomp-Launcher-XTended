@@ -50,6 +50,11 @@ std::string settings_path();
 // out-of-range values and a request whose hooks are not ready fall back to 60.
 double resolve_steps_at_frame_limit_hz(int fps_cap, bool high_rate_ready);
 
+// The normalized F1 frame-rate request for Xenoblade 2 (xc2ns2): 30..240 Hz as given, otherwise 60 Hz.
+// Load, start and live settings apply publish it; stop resets it to 60 Hz. It stays 60 Hz for other titles.
+// The Xenoblade 2 frame boundary applies the cutscene and menu limits to this request.
+int xc2_requested_frame_limit();
+
 struct StartOptions {
     gfx::Device* device = nullptr;          // needed for the overlay
     gfx::Renderer* renderer = nullptr;      // needed for the overlay and for present-mode changes; null = no graphics (unit tests)

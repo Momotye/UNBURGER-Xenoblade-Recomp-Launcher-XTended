@@ -47,6 +47,8 @@
 #include "nxrt/svc.h"
 #include "nxrt/config.h"
 #include "nxrt/display_plan.h"
+#include "nxrt/movie_vdec.h"
+#include "nxrt/video_codec.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/gauge.h"
 #include "nxrt/jc2_mouse.h"
@@ -70,6 +72,7 @@
 #include "play_game.h"
 #include "play_mouse.h"
 #include "play_present.h"
+#include "fps_diag.h"
 #include "play_selftest.h"
 #include "play_types.h"
 #include "play_vpad.h"
@@ -77,6 +80,11 @@
 #include "prompts.h"
 #include "pad_map.h"
 #include "pad_orient.h"
+#include "../../../games/xc2ns2/xc2_frame_policy.h"
+
+namespace nxrt::media {
+bool media_film_active();   // video_codec.cpp: a film decoder is alive right now
+}  // namespace nxrt::media
 
 namespace nxrt::play {
 namespace {
@@ -314,6 +322,9 @@ struct G {
     // present mode requested by the page, applied on the presenting thread
     std::atomic<int> want_present{-1};
 
+    // normalized F1 frame-rate request for xc2ns2, read at its frame boundary
+    std::atomic<int> xc2_frame_limit_request{60};
+
     // vibration from the game (hid thread) -> pads (main thread)
     std::atomic<float> vib[2][2] = {};   // [hand][low, high] amplitude
 
@@ -414,12 +425,18 @@ PresentModeConfig present_mode_config() {
     return out;
 }
 
+bool title_is_xc2ns2() {
+    const char* id = game::info().id;
+    return id && std::strcmp(id, "xc2ns2") == 0;
+}
+
 gfx::PresentMode present_mode_for(const DisplaySettings& d) {
     DisplaySettings effective = d;
     const GamePlay* gp = game_play();
     // For a title that steps its logic at the frame limit, fps_limit = 0 is its legacy value for the
-    // same 60 fps as auto, not the unlimited/mailbox mode of the shared display policy.
-    if (gp && gp->steps_at_frame_limit && effective.fps_cap == 0) effective.fps_cap = 60;
+    // same 60 fps as auto, not the unlimited/mailbox mode of the shared display policy. Xenoblade 2
+    // uses the same 60 fps meaning for its F1 limit.
+    if (((gp && gp->steps_at_frame_limit) || title_is_xc2ns2()) && effective.fps_cap == 0) effective.fps_cap = 60;
     return resolve_present_mode(effective, present_mode_config());
 }
 
@@ -730,41 +747,126 @@ void apply_unfocused_mute() {
     audio::set_muted(st.window && st.settings.audio.mute_unfocused && !platform::focused());
 }
 
-void apply_frame_cap(const Settings& s) {
+struct VsyncCapSetting {
+    bool value = true;
+    std::string source;
+};
+
+// [latency] vsync_cap is read once, on the first call that reaches the vsync branch. The source is read
+// beside the value so the diagnostic line names where the cached decision came from.
+VsyncCapSetting vsync_cap_read_once() {
+    static const VsyncCapSetting setting = [] {
+        VsyncCapSetting s;
+        s.source = config_source("latency", "vsync_cap");
+        s.value = config_get_bool("latency", "vsync_cap", true);
+        return s;
+    }();
+    return setting;
+}
+
+VsyncCapSetting read_vsync_cap_setting() {
+    VsyncCapSetting s;
+    s.source = config_source("latency", "vsync_cap");
+    s.value = config_get_bool("latency", "vsync_cap", true);
+    return s;
+}
+
+void apply_frame_cap(const Settings& s, gfx::FrameCapPhase phase, const char* stage) {
     G& st = g();
     const GamePlay* gp = game_play();
-    if (gp && gp->steps_at_frame_limit) {
-        const bool ready = gp->high_rate_ready && gp->high_rate_ready();
+    const bool steps = gp && gp->steps_at_frame_limit;
+    const bool xc2 = title_is_xc2ns2();
+    const bool high_rate_hook = steps && gp && gp->high_rate_ready != nullptr;
+    const bool ready = high_rate_hook && gp->high_rate_ready();
+    const float refresh = st.window ? platform::display_refresh_hz() : 0.f;
+    const double hz = refresh;
+    // The display-rate vsync branch keeps the read-once [latency] vsync_cap value. Every other state reads the
+    // setting for the diagnostic line only, so the cached decision stays untouched.
+    const VsyncCapSetting vsync_setting = !steps && s.display.vsync && s.display.fps_cap != 0 ? vsync_cap_read_once()
+                                                                                               : read_vsync_cap_setting();
+    gfx::FrameCapInputs in;
+    in.fps_cap = s.display.fps_cap;
+    in.vsync = s.display.vsync;
+    in.vsync_cap = vsync_setting.value;
+    in.display_refresh_hz = hz;
+    in.steps_at_frame_limit = steps;
+    in.high_rate_ready = ready;
+    gfx::FrameCapDecision decision;
+    if (!xc2) decision = gfx::resolve_frame_cap(in, phase);
+
+    if (xc2) {
+        // Xenoblade 2 applies cutscene and menu limits at its frame boundary; publish and report only the requested rate.
+        const int requested = nxrt::games::xc2ns2::requested_frame_hz(s.display.fps_cap);
+        decision.target_fps = static_cast<double>(requested);
+        st.xc2_frame_limit_request.store(requested, std::memory_order_release);
+    } else if (steps) {
         const int requested = s.display.fps_cap;
-        if (requested != -1 && requested != 0 && (requested < 30 || requested > 240))
+        // The hooks cannot be verified before install_render (load and start run first), so that fallback
+        // warning waits for the post-install and live evaluations. The range warning is always useful.
+        if (decision.invalid_cap)
             NXLOG_W(kTag, "frame limit: XC3 supports 30..240 fps; %d is invalid, using 60", requested);
-        else if (requested != -1 && requested != 0 && requested != 60 && !ready)
+        else if (decision.fallback_to_60 && !decision.early_fallback)
             NXLOG_W(kTag, "frame limit: XC3 high-rate hooks are not active; %d fps falls back to 60", requested);
-        const double hz = resolve_steps_at_frame_limit_hz(requested, ready);
-        set_present_interval_hz(hz);
-        services::viapi::set_display_vsync_hz(hz);
-        st.limiter.set_target_fps(hz);
-        extras::lowlat_note_cap(hz);
-        return;
+        const double target = decision.target_fps;
+        set_present_interval_hz(target);
+        services::viapi::set_display_vsync_hz(target);
+        st.limiter.set_target_fps(target);
+        extras::lowlat_note_cap(target);
+    } else {
+        const double target = decision.target_fps;
+        st.limiter.set_target_fps(target);
+        extras::lowlat_note_cap(target);     // Reflex / Anti-Lag pace to the same cap (remembered for a renderer that is created later)
     }
-    double cap = s.display.fps_cap;
-    if (cap < 0) {
-        // fps_limit = auto: the display's refresh rate (no limit while it is unknown, e.g. headless runs)
-        const float hz = st.window ? platform::display_refresh_hz() : 0.f;
-        cap = hz > 0 ? static_cast<double>(hz) : 0;
+
+    gfx::FrameCapReport report;
+    report.stage = stage ? stage : "";
+    report.title = game::info().id ? game::info().id : "";
+    report.window = st.window;
+    report.present_mode_known = true;
+    report.present_mode = gfx::present_mode_name(present_mode_for(s.display));
+    report.cap = in;
+    report.decision = decision;
+    report.resolved_target = decision.target_fps;
+    report.limiter_target = st.limiter.target_fps();
+    report.limiter_game = st.limiter.game_fps();
+    report.limiter_effective = st.limiter.effective_fps();
+    report.high_rate_hook = high_rate_hook;
+    report.high_rate_ready = ready;
+    report.vsync_cap_source = vsync_setting.source;
+    report.present_interval_hz_source = config_source("nvn", "present_interval_hz");
+    report.present_interval_hz = config_get_double("nvn", "present_interval_hz", static_cast<double>(game::info().present_interval_hz));
+    report.present_interval_override = present_interval_hz_override();
+    report.xc2_config = std::strcmp(report.title.c_str(), "xc2ns2") == 0;
+    if (report.xc2_config) {
+        report.xc2_fps_source = config_source("xc2", "fps");
+        report.xc2_fps = config_get_int("xc2", "fps", 0);
+        report.fps_interval_source = config_source("xc2", "fps_interval");
+        report.fps_interval = config_get_int("xc2", "fps_interval", 2);
+        report.fps_follow_source = config_source("xc2", "fps_follow");
+        report.fps_follow = config_get_bool("xc2", "fps_follow", true);
+        report.cutscene_fps_source = config_source("xc2", "cutscene_fps");
+        report.cutscene_fps = config_get_int("xc2", "cutscene_fps", report.xc2_fps > 60 ? 60 : 0);
     }
-    if (s.display.vsync && s.display.fps_cap == 0) {
-        cap = 0;     // uncapped with vsync: mailbox presents, no limiter
-    } else if (s.display.vsync) {
-        // The display paces; a cap only matters when it is below the refresh rate. With no cap below the refresh rate, the frame limiter still keeps just
-        // under it ([latency] vsync_cap): the game otherwise renders as fast as the swapchain takes frames, the queue behind the display
-        // fills (three images) and every picture is shown one to two frames after it was simulated; just under the refresh rate the queue stays empty.
-        const float hz = st.window ? platform::display_refresh_hz() : 0.f;
-        static const bool vsync_cap = config_get_bool("latency", "vsync_cap", true);
-        if (cap <= 0 || (hz > 0 && cap >= hz)) cap = (vsync_cap && hz > 0) ? static_cast<double>(hz) * 0.9995 : 0;
-    }
-    st.limiter.set_target_fps(cap);
-    extras::lowlat_note_cap(cap);     // Reflex / Anti-Lag pace to the same cap (remembered for a renderer that is created later)
+    report.movie.is_movie_playing = media::is_movie_playing();
+    report.movie.film_active = media::media_film_active();
+    const media::VideoCodecStats vcs = media::video_codec_stats();
+    report.movie.decoders_created = vcs.decoders_created;
+    report.movie.decoders_destroyed = vcs.decoders_destroyed;
+    report.movie.frames_decoded = vcs.frames_decoded;
+    report.movie.frames_delivered = vcs.frames_delivered;
+    report.movie.frames_read = vcs.frames_read;
+    report.movie.decode_errors = vcs.decode_errors;
+    report.movie.decoder_mode_source = config_source("media", "video_decoder");
+    const bool mkw = std::strcmp(report.title.c_str(), "mkw") == 0;
+    report.movie.decoder_mode = config_get_str("media", "video_decoder", mkw ? "off" : "library");
+    report.movie.video_codec_enabled = media::video_codec_enabled();
+    report.movie.movie_decoder_enabled = media::movie_decoder_enabled();
+    report.movie.title_movie_decoder = game::info().movie_video_decoder;
+    report.movie.movies_source = config_source("media", "movies");
+    report.movie.movies = config_get_str("media", "movies", "host");
+    report.movie.movies_skip = media::movies_skip_requested();
+    report.movie.cutscene_known = false;   // play mode has no safe guest cutscene-flag read
+    NXLOG_I(kTag, "%s", gfx::format_frame_cap_log(report).c_str());
 }
 
 // ---- mouse capture --------------------------------------------------------------------------------------------------------------------
@@ -1331,7 +1433,7 @@ void apply_pending_settings(uint64_t now) {
     st.pad_cfg_prompt_style.store(static_cast<int>(s.prompts.style), std::memory_order_relaxed);
     st.pad_cfg_prompt_confirm.store(static_cast<int>(s.prompts.confirm), std::memory_order_relaxed);
     publish_live_mouse_config(s.mouse);
-    apply_frame_cap(s);
+    apply_frame_cap(s, gfx::FrameCapPhase::Live, "live-settings");
     display_tuning(s.display);
     nvn::set_keep_aspect(s.display.keep_aspect);
     apply_game3d_settings(old_g3d, s.game3d);
@@ -1343,11 +1445,11 @@ void apply_pending_settings(uint64_t now) {
     apply_audio(s.audio);
     if (st.window && s.display.monitor != old_monitor && s.display.monitor > 0) {
         if (platform::move_to_display(s.display.monitor)) st.limiter.reset_schedule();
-        apply_frame_cap(s);                        // another display can mean another refresh rate
+        apply_frame_cap(s, gfx::FrameCapPhase::Live, "live-monitor");   // another display can mean another refresh rate
     }
     if (s.display.window_mode != old_mode) {
         set_window_mode(s.display.window_mode);
-        apply_frame_cap(s);                        // another window mode can mean another refresh rate (vsync cap)
+        apply_frame_cap(s, gfx::FrameCapPhase::Live, "live-window-mode");   // another window mode can mean another refresh rate (vsync cap)
     }
     // The windowed size is live while the window is windowed; in fullscreen it is the size the window goes back to (the next start).
     if (st.window && (s.display.width != old_w || s.display.height != old_h) && s.display.width >= 320 && s.display.height >= 240 &&
@@ -1854,8 +1956,15 @@ extras::Settings merge_env(const extras::Settings& from_file) {
 
 // ---- public API ---------------------------------------------------------------------------------------------------------------------------
 double resolve_steps_at_frame_limit_hz(int fps_cap, bool high_rate_ready) {
-    if (fps_cap >= 30 && fps_cap <= 240 && (fps_cap == 60 || high_rate_ready)) return static_cast<double>(fps_cap);
-    return 60.0;
+    gfx::FrameCapInputs in;
+    in.fps_cap = fps_cap;
+    in.steps_at_frame_limit = true;
+    in.high_rate_ready = high_rate_ready;
+    return gfx::resolve_frame_cap(in, gfx::FrameCapPhase::Live).target_fps;
+}
+
+int xc2_requested_frame_limit() {
+    return g().xc2_frame_limit_request.load(std::memory_order_acquire);
 }
 
 bool load() {
@@ -1921,7 +2030,7 @@ bool load() {
     st.pointer_draw = config_get_bool("play", "pointer_draw", false);
     st.pitch_limit_deg = config_get_double("play", "pitch_limit_deg", 0.0);
     st.base = static_cast<uint64_t>(config_get_int("play", "game_base", static_cast<int64_t>(game::info().main_base)));
-    apply_frame_cap(st.settings);
+    apply_frame_cap(st.settings, gfx::FrameCapPhase::Load, "load");
     return st.load_ok;
 }
 
@@ -1957,7 +2066,7 @@ bool start(const StartOptions& opt) {
     st.renderer = opt.renderer;
     st.device = opt.device;
     st.window = opt.window && platform::has_window();
-    apply_frame_cap(st.settings);                      // the display's refresh rate is known now (vsync cap)
+    apply_frame_cap(st.settings, gfx::FrameCapPhase::Start, "start");   // the display's refresh rate is known now (vsync cap)
     kernel::sched_set_process_priority(st.window);     // a person is playing: keep the frame out of the background load
     st.pump_thread = std::this_thread::get_id();
     g_pump_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
@@ -2035,7 +2144,7 @@ bool start(const StartOptions& opt) {
         display_tuning(st.settings.display);
         nvn::set_keep_aspect(st.settings.display.keep_aspect);
         if (gp && gp->install_render) gp->install_render(st.base, st.settings.display, ww, wh);   // the game's display options, tone curve
-        apply_frame_cap(st.settings);   // the title's high-rate hooks are installed now; re-evaluate an opt-in limit
+        apply_frame_cap(st.settings, gfx::FrameCapPhase::PostInstallRender, "post-install-render");   // the title's high-rate hooks are installed now; re-evaluate an opt-in limit
     }
     // the frame boundary, then the game's input, camera, lock-on and menu hooks (hooks of one address run in registration order)
     if (gp && gp->frame_update) st.hook_update = hook_add_entry(st.base + gp->frame_update, &update_hook);
@@ -2058,6 +2167,7 @@ bool start(const StartOptions& opt) {
 
 void stop() {
     G& st = g();
+    st.xc2_frame_limit_request.store(60, std::memory_order_release);
     if (!st.started) return;
     if (st.overlay) {
         st.overlay->set_hud_callback({});

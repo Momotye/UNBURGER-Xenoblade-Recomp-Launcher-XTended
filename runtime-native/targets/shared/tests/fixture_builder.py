@@ -228,13 +228,19 @@ if compile_flag:
     header = os.environ.get("FAKE_HEADER")
     header_only = os.environ.get("FAKE_HEADER_ONLY", "")
     headers = []
+    include_dirs = []
     j = 0
     while j < len(args):
         if args[j] in ("-include", "-imacros") and j + 1 < len(args):
             headers.append(args[j + 1])
             j += 2
             continue
+        if args[j] == "-I" and j + 1 < len(args):
+            include_dirs.append(args[j + 1])
+            j += 2
+            continue
         if args[j].startswith("-I"):
+            include_dirs.append(args[j][2:])
             candidate = pathlib.Path(args[j][2:]) / "nxrecomp" / "ctx.h"
             if candidate.is_file():
                 headers.append(str(candidate))
@@ -245,6 +251,30 @@ if compile_flag:
                 headers.append(header)
         elif "/build/lift/" not in src:
             headers.append(header)
+    source_headers = []
+    seen_headers = set(headers)
+    if src and os.path.isfile(src):
+        for line in pathlib.Path(src).read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.lstrip()
+            if not stripped.startswith("#include"):
+                continue
+            rest = stripped[len("#include"):].strip()
+            if not rest.startswith('"'):
+                continue
+            close = rest.find('"', 1)
+            if close < 0:
+                continue
+            relative = rest[1:close]
+            candidates = [pathlib.Path(src).parent / relative]
+            candidates.extend(pathlib.Path(directory) / relative for directory in include_dirs)
+            for candidate in candidates:
+                if candidate.is_file():
+                    resolved = str(candidate)
+                    if resolved not in seen_headers:
+                        source_headers.append(resolved)
+                        seen_headers.add(resolved)
+                    break
+    headers.extend(source_headers)
     headers = [p for p in headers if os.path.isfile(p)]
     for path in headers:
         h.update(path.encode())
@@ -348,39 +378,101 @@ if log:
 if os.environ.get("FAKE_FAIL_LIFT") == "1":
     sys.stderr.write("fake lift failure\n")
     sys.exit(1)
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def file_fingerprint_fast(path):
+    size = path.stat().st_size
+    if size <= 262144:
+        return "%d:%s" % (size, sha256_of(path))
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        h.update(handle.read(65536))
+        handle.seek(max(0, size - 65536))
+        h.update(handle.read(65536))
+    return "%d:%s" % (size, h.hexdigest())
+
+
+def find_sites(app):
+    candidates = [
+        app / "xc3" / "sites", app / "sites", app / "xc3ns2" / "sites",
+        app / "xc1" / "sites", app / "xc1de" / "sites",
+        app / "xcx" / "sites", app / "xcxns2" / "sites",
+        app / "xc2" / "sites", app / "xc2ns2" / "sites",
+    ]
+    for candidate in candidates:
+        if (candidate / "sites-main.txt").is_file():
+            return candidate
+    for candidate in sorted(app.glob("*/sites")):
+        if (candidate / "sites-main.txt").is_file():
+            return candidate
+    raise SystemExit("fake lift: no sites-main.txt under %s" % app)
+
+
+def lifted_inputs(exefs, sites, module):
+    h = hashlib.sha256()
+    h.update(file_fingerprint_fast(exefs / module).encode("ascii"))
+    h.update(b"\n")
+    site_file = sites / ("sites-%s.txt" % module)
+    if site_file.is_file():
+        h.update(sha256_of(site_file).encode("ascii"))
+    return h.hexdigest()
+
+
 records = {}
 if records_path.is_file():
     try:
         records = json.loads(records_path.read_text(encoding="utf-8"))
     except ValueError:
         records = {}
-lifter = os.environ.get("FAKE_LIFTER_VERSION") or records.get("lifter") or "lifter-v1"
+previous_lifter = records.get("lifter") or "lifter-v1"
+lifter = os.environ.get("FAKE_LIFTER_VERSION") or previous_lifter
+same_lifter = lifter == previous_lifter
 modules = records.get("modules") or {}
 regenerate = os.environ.get("FAKE_LIFT_REGENERATE", "") == "1"
 existing_dirs = {p.name for p in lift.iterdir() if p.is_dir()} if lift.is_dir() else set()
 module_names = sorted(set(modules) | existing_dirs)
+exefs = pathlib.Path(args.exefs) if args.exefs else install / "build" / "exefs-patched"
+sites = find_sites(install / "app")
 for name in module_names:
     directory = lift / name
     directory.mkdir(parents=True, exist_ok=True)
     entry = dict(modules.get(name) or {})
-    if "input" not in entry:
-        entry["input"] = hashlib.sha256(("input-" + name).encode()).hexdigest()
+    want = lifted_inputs(exefs, sites, name)
     cpp0 = directory / "c_0000.cpp"
     cpp1 = directory / "c_0001.cpp"
-    base0 = "// generated %s\n" % name
-    base1 = "// generated second %s\n" % name
+    base0 = "// generated %s %s\n" % (name, want)
+    base1 = "// generated second %s %s\n" % (name, want)
+    reusable = (
+        regenerate is False
+        and not args.force
+        and same_lifter
+        and cpp0.is_file()
+        and cpp1.is_file()
+        and entry.get("input") == want
+    )
     if regenerate:
         stamp = os.environ.get("FAKE_LIFT_STAMP", str(os.getpid()))
         cpp0.write_text("// regenerated %s %s\n" % (name, stamp), encoding="utf-8")
         if not cpp1.is_file():
             cpp1.write_text(base1, encoding="utf-8")
+        entry["input"] = want
         entry["reused"] = False
-    elif args.force or not cpp0.is_file() or not cpp1.is_file():
+    elif reusable:
+        entry["input"] = want
+        entry["reused"] = True
+    else:
         cpp0.write_text(base0, encoding="utf-8")
         cpp1.write_text(base1, encoding="utf-8")
+        entry["input"] = want
         entry["reused"] = False
-    else:
-        entry["reused"] = True
     entry["seconds"] = float(os.environ.get("FAKE_LIFT_SECONDS", "0")) + 0.125
     entry["functions"] = len(list(directory.glob("*.cpp")))
     entry["files"] = len(list(directory.glob("*.cpp")))
@@ -481,19 +573,35 @@ class Fixture:
         (self.native / "msvc_int64_compat.h").write_text("// fixture\n", encoding="utf-8")
         (self.native / "windows_shim/windows.h").write_text("// fixture\n", encoding="utf-8")
         (self.native / "apply_upstream_patch.py").write_text(
-            "import argparse, filecmp, os, shutil\n"
+            "import argparse, hashlib, pathlib\n"
             "p = argparse.ArgumentParser()\n"
             "p.add_argument('--source', required=True)\n"
             "p.add_argument('--patch', required=True)\n"
             "p.add_argument('--output', required=True)\n"
             "a = p.parse_args()\n"
-            "if not os.path.exists(a.output) or not filecmp.cmp(a.source, a.output, shallow=False):\n"
-            "    os.makedirs(os.path.dirname(a.output), exist_ok=True)\n"
-            "    shutil.copyfile(a.source, a.output)\n",
+            "patch_bytes = pathlib.Path(a.patch).read_bytes()\n"
+            "helper = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()\n"
+            "source_bytes = pathlib.Path(a.source).read_bytes()\n"
+            "frame_policy = (\n"
+            "    b'#include \"xc2ns2/xc2_frame_policy.h\"\\n'\n"
+            "    if pathlib.Path(a.patch).name.startswith('xc2_')\n"
+            "    else b''\n"
+            ")\n"
+            "content = (\n"
+            "    b'// fixture patched boot source\\n'\n"
+            "    + b'// patch ' + hashlib.sha256(patch_bytes).hexdigest().encode('ascii') + b'\\n'\n"
+            "    + b'// helper ' + helper.encode('ascii') + b'\\n'\n"
+            "    + frame_policy\n"
+            "    + source_bytes\n"
+            ")\n"
+            "target = pathlib.Path(a.output)\n"
+            "if not target.exists() or target.read_bytes() != content:\n"
+            "    target.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    target.write_bytes(content)\n",
             encoding="utf-8",
         )
         (self.native / "patch_nxrecomp.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
-        for patch in ("xc2_nav_overlay-ui-language.diff", "xc3_boot-shared-screenshot.diff", "xc3_boot-binding-engine-mouse.diff", "nxrecomp-bounded-discovery.diff"):
+        for patch in ("xc2_boot-frame-rate.diff", "xc2_nav_overlay-ui-language.diff", "xc2_party_switch-frame-menu.diff", "xc3_boot-shared-screenshot.diff", "xc3_boot-binding-engine-mouse.diff", "nxrecomp-bounded-discovery.diff"):
             p = self.native / "patches" / patch
             if not p.exists():
                 p.write_text("", encoding="utf-8")
@@ -576,6 +684,9 @@ NXRT_HOST_MEDIA_INCLUDES=(); NXRT_HOST_MEDIA_LDFLAGS=()
         if self.title == "xc2ns2":
             source = self.upstream / "src/xc2_nav_overlay.cpp"
             source.write_text("// upstream nav overlay\n", encoding="utf-8")
+            (self.rt / "games/xc2ns2/xc2_frame_policy.h").write_text(
+                "// frame policy\n", encoding="utf-8"
+            )
         if self.title == "xc3ns2":
             source = self.upstream / "src/xc3_boot.cpp"
             source.write_text("// upstream xc3 boot\n", encoding="utf-8")
@@ -584,6 +695,18 @@ NXRT_HOST_MEDIA_INCLUDES=(); NXRT_HOST_MEDIA_LDFLAGS=()
         real_lift = NM.lift_inputs_hash(
             self.install / "app", self.exefs, fixture_sites, cfg["modules"]
         )
+        if cfg["lift_driver"]:
+            # The input-aware fake lifter writes this deterministic form on a changed or forced
+            # module; matching the initial files keeps a same-input relift byte-identical.
+            for module in cfg["modules"]:
+                want = real_lift["modules"][module]
+                directory = self.install / "build/lift" / module
+                (directory / "c_0000.cpp").write_text(
+                    f"// generated {module} {want}\n", encoding="utf-8"
+                )
+                (directory / "c_0001.cpp").write_text(
+                    f"// generated second {module} {want}\n", encoding="utf-8"
+                )
         records = {
             "producer": f"runtime-native/targets/{self.title}/native/lift_native.py",
             "bucket": "0x40000",

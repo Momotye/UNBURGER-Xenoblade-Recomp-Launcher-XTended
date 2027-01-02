@@ -10,16 +10,25 @@
 // host render that verified fixed scene and its half/quarter targets at the selected render-quality
 // size, larger or smaller than the title's 1920x1080 cap after a live preset switch; it is off by
 // default and applies after a restart. Optional high-rate hooks drive the logic step, menus,
-// effects and scene unloading above 60 fps; they require the XC3 3.0.0 title, main build id and
-// every instruction word in xc3ns2_scene_sites.h, and otherwise leave the stock 60 fps behavior.
+// effects, scene unloading, animated objects, faces and appearing weapons above 60 fps. The
+// frame-period, menu/effect and scene-unloading group requires the XC3 3.0.0 title, main build id
+// and its instruction words, and otherwise leaves the stock 60 fps behavior. The animation hooks
+// check their own instruction words and stay off, without disabling that group, when their sites
+// or originals are unavailable.
 #include "xc3ns2_game.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -36,6 +45,7 @@
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/module.h"
 #include "nxrt/movie_vdec.h"
 #include "nxrt/nvn_backend.h"
 #include "nxrt/render_quality.h"
@@ -61,7 +71,6 @@ constexpr uint64_t kRebuildStage = 0xaf8, kRebuildFrames = 0xafc;
 
 constexpr const char* kXc3MainBuildId = "d93b70bcb9347c11c815f29b6f18bda0c4acbef1";
 constexpr uint64_t kReleaseQueueMinIntervalNs = 1000000000ull / 60ull;
-constexpr uint64_t kFrameRateWordOffset = 0x1b089a0;
 
 SceneSize g_scene;                   // the size the callbacks pin (0, 0: nothing installed)
 uint64_t g_rebuild_view = 0;         // the view whose stage machine drives the rebuild
@@ -76,9 +85,56 @@ nxrt::GuestFn g_frame_period_original = nullptr;
 uint64_t g_frame_period_addr = 0;
 bool g_frame_period_installed = false;
 std::atomic<bool> g_high_rate_ready{false};
+// The loader state of the frame-rate word read: disabled before install and after removal, synthetic
+// when no loader-registered main exists (host-memory tests), or the lifetime token of the pinned main
+// module instance. The values are written and read as one atomically ordered state, so a teardown
+// or a failed pin can never be mistaken for the synthetic fallback.
+constexpr uint64_t kRateWordStateDisabled = 0;
+constexpr uint64_t kRateWordStateSynthetic = UINT64_MAX;
+std::atomic<uint64_t> g_rate_word_state{kRateWordStateDisabled};
+std::atomic<bool> g_optional_active{false};
 std::atomic<bool> g_pin_scene_quality{false};
 std::atomic<uint64_t> g_release_last_ns{0};
 std::atomic<int> g_release_cap_milli{0};
+uint32_t g_clip_hook = 0;
+uint32_t g_model_hooks[2]{};
+
+// What a model shows of the current tick, for the frames up to the next one.
+struct ShownTick {
+    std::chrono::steady_clock::time_point since;
+    uint64_t epoch = 0;
+    uint64_t data = 0;
+    uint64_t state = 0;
+    uint64_t marker = 0;
+    uint32_t slot = 0;
+    bool fade = false;
+    float fade_from = 0.0f;
+    std::vector<uint64_t> set;   // per ring and part, in the order of kTickRings
+};
+std::mutex g_shown_mutex;   // models are updated on several threads
+std::unordered_map<uint64_t, ShownTick> g_shown;
+std::atomic<size_t> g_shown_count{0};
+std::atomic<uint64_t> g_shown_epoch{1};
+thread_local uint64_t t_active_entry = 0;
+
+struct ActiveEntryGuard {
+    uint64_t prev;
+    explicit ActiveEntryGuard(uint64_t addr) : prev(t_active_entry) { t_active_entry = addr; }
+    ~ActiveEntryGuard() { t_active_entry = prev; }
+};
+
+void clear_shown_models() {
+    std::lock_guard lock(g_shown_mutex);
+    g_shown_epoch.fetch_add(1, std::memory_order_acq_rel);
+    g_shown.clear();
+    g_shown_count.store(0, std::memory_order_release);
+}
+
+void forget_shown_model(uint64_t model) {
+    if (!model) return;
+    std::lock_guard lock(g_shown_mutex);
+    if (g_shown.erase(model)) g_shown_count.store(g_shown.size(), std::memory_order_release);
+}
 
 template <typename T>
 T guest_read(uint64_t at) {
@@ -271,6 +327,30 @@ bool guest_writable(uint64_t at, size_t bytes) {
     return true;
 }
 
+// Bounds-checked access to a guest field at base+offset. A bad base, an overflowing offset,
+// an unmapped field or an unwritable destination refuses the access instead of touching host memory.
+bool guest_field_address(uint64_t base, uint64_t offset, uint64_t* at) {
+    if (!base || base > UINT64_MAX - offset) return false;
+    *at = base + offset;
+    return *at != 0;
+}
+
+template <typename T>
+bool read_guest_field(uint64_t base, uint64_t offset, T& value) {
+    uint64_t at = 0;
+    if (!guest_field_address(base, offset, &at) || !mem::is_mapped(at, sizeof value)) return false;
+    value = guest_read<T>(at);
+    return true;
+}
+
+template <typename T>
+bool write_guest_field(uint64_t base, uint64_t offset, T value) {
+    uint64_t at = 0;
+    if (!guest_field_address(base, offset, &at) || !guest_writable(at, sizeof value)) return false;
+    guest_write<T>(at, value);
+    return true;
+}
+
 // main+0x1074d20: the sub-pixel jitter the game gives its camera for its temporal reconstruction (and,
 // through the second caller, the per-frame rotation of its noise). With the upscaler off nothing
 // accumulates frames, so the offset only makes the picture shake. The call is evaluated on every
@@ -287,6 +367,36 @@ uint32_t read_guest_word(uint64_t at) {
     uint32_t word = 0;
     if (mem::is_mapped(at, sizeof word)) std::memcpy(&word, reinterpret_cast<const void*>(at), sizeof word);
     return word;
+}
+
+// The game's effective frame limit and the optional animation gate. The map of shown model state is
+// cleared when the gate opens or closes, so a state switch cannot reuse the other mode's entries.
+double effective_limit_hz() {
+    return frame_limit_hz(present_interval_hz_override(), media::is_movie_playing());
+}
+
+void sync_optional_active(bool active) {
+    const bool prev = g_optional_active.exchange(active, std::memory_order_acq_rel);
+    if (prev != active) clear_shown_models();
+}
+
+bool optional_rate_active() {
+    const bool active = g_high_rate_ready.load(std::memory_order_acquire) && effective_limit_hz() > 60.0;
+    if (g_optional_active.load(std::memory_order_acquire) != active) sync_optional_active(active);
+    return active;
+}
+
+// The frame-rate word is read every call, never cached: it changes between 30 and 60 during play.
+// A pinned main module reads through the loader with its lifetime instance token; a failed pin, an
+// unknown real image or the disabled state after removal returns 0 without a raw read. Only the
+// explicit synthetic state (no loader-registered main; host-memory tests) uses the mapping-safe
+// reader.
+uint32_t frame_rate_word(uint64_t base, uint64_t at) {
+    const uint64_t state = g_rate_word_state.load(std::memory_order_acquire);
+    if (state == kRateWordStateDisabled) return 0;
+    if (state == kRateWordStateSynthetic) return read_guest_word(at);
+    uint32_t word = 0;
+    return module_read_pinned_u32(state, "main", base, at, &word) ? word : 0;
 }
 
 bool build_id_matches() {
@@ -345,24 +455,26 @@ void frame_period(::Ctx* c) {
     c->v[0].f[0] = static_cast<float>(period);
 }
 
-// main+0x143d4e0: the frame rate, 60, or 30 where the game asked for it.
+// main+0x143d4e0: the frame rate, 60, or 30 where the game asked for it. The hook runs on every
+// use of the rate, so the word is read every time: it changes between 30 and 60 during play.
 int real_frame_rate(::Ctx* c, uint64_t, void*) {
     if (!c || !g_high_rate_ready.load(std::memory_order_acquire)) return 0;
     const uint64_t base = g_main_base.load(std::memory_order_acquire);
-    if (!base || read_guest_word(base + kFrameRateWordOffset) != 60) return 0;
+    if (!base || frame_rate_word(base, base + kFrameRateWordOffset) != 60) return 0;
     const int rate = rate_above_60();
     if (rate <= 0) return 0;
     c->x[0] = static_cast<uint64_t>(rate);
     return 1;
 }
 
-// main+0x10cc4: w8 = the layouts' frame rate; their step is the measured frame time, at least one
-// period of this rate.
+// main+0x10cd0: s0 = the layouts' frame rate; their step is the measured frame time, at least one
+// period of this rate. The rate itself, stored just before, stays at 60: the names of picked up items
+// turn a time in frames into seconds with it.
 void real_layout_rate(::Ctx* c, uint64_t, void*) {
     if (!c || !g_high_rate_ready.load(std::memory_order_acquire)) return;
-    if (static_cast<uint32_t>(c->x[8]) != 60) return;
+    if (!std::isfinite(c->v[0].f[0]) || c->v[0].f[0] != 60.0f) return;
     const int rate = rate_above_60();
-    if (rate > 0) c->x[8] = static_cast<uint64_t>(rate);
+    if (rate > 0) c->v[0].f[0] = static_cast<float>(rate);
 }
 
 // main+0x11496a4: s1 = the effects' step, clamped to at least 1/60 s. At 60 fps and below the game's
@@ -397,6 +509,414 @@ int pace_release_queue(::Ctx*, uint64_t, void*) {
         if (release_queue_hold(now, prev)) return 1;
         if (g_release_last_ns.compare_exchange_weak(prev, now, std::memory_order_acq_rel, std::memory_order_acquire)) return 0;
     }
+}
+
+// main+0x10d36e0 (kClipUpdateSite). The times set on the last three ticks sit in a ring at +0x64,
+// with "set" flags at +0xc; the game shows the slot two ticks back and clears its flag. It gets the
+// time between that slot and the next one instead. The flag stays set until the frame of the next
+// tick, so every frame of the interval comes through here. Any unreadable or unwritable field,
+// any input outside the three-slot tick state, and every limit at or below 60 fps run the game's
+// own update untouched.
+int blend_clip_time(::Ctx* c, uint64_t addr, void*) {
+    if (t_active_entry == addr) return 0;
+    if (!c) return 0;
+    if (!optional_rate_active()) return 0;
+    const GuestFn original = fn_lookup(addr);
+    if (!original) return 0;
+    const auto fallback = [&]() -> int {
+        ActiveEntryGuard guard(addr);
+        original(c);
+        return 1;
+    };
+    const uint64_t base = g_main_base.load(std::memory_order_acquire);
+    if (!base || base > UINT64_MAX - kFrameRateWordOffset) return fallback();
+    const uint64_t clip = c->x[0];
+    if (!clip) return fallback();
+    const uint32_t frame_rate = frame_rate_word(base, base + kFrameRateWordOffset);
+    uint32_t slot = 0;
+    if (!read_guest_field(base, kTickSlotOffset, slot) || frame_rate != 60 || slot > 2)
+        return fallback();
+    uint8_t slot_flag = 0;
+    if (!read_guest_field(clip, 0xc + slot, slot_flag) || !(slot_flag & 1)) return fallback();
+    uint8_t tick_flag = 0;
+    float fraction = 0.0f;
+    if (!read_guest_field(base, kTickFlagOffset, tick_flag) || !read_guest_field(base, kTickFractionOffset, fraction) ||
+        !std::isfinite(fraction))
+        return fallback();
+    const uint32_t next = (slot + 1) % 3;
+    uint8_t next_flag = 0;
+    if (!read_guest_field(clip, 0xc + next, next_flag)) return fallback();
+    const bool tick = (tick_flag & 1) != 0;
+    uint64_t time_addr = 0, flag_addr = 0;
+    if (!guest_field_address(clip, 0x64 + slot * 4, &time_addr) ||
+        !guest_field_address(clip, 0xc + slot, &flag_addr) || !guest_writable(time_addr, sizeof(float)) ||
+        (!tick && !guest_writable(flag_addr, sizeof(uint8_t))))
+        return fallback();
+    float from = 0.0f;
+    if (!read_guest_field(clip, 0x64 + slot * 4, from) || !std::isfinite(from)) return fallback();
+    float shown = from;
+    if (next_flag & 1) {
+        float to = 0.0f, length = 0.0f;
+        if (!read_guest_field(clip, 0x64 + next * 4, to) || !std::isfinite(to)) return fallback();
+        uint64_t data = 0;
+        if (!read_guest_field(clip, 0x40, data)) return fallback();
+        if (data) {
+            uint16_t frames = 0;
+            float scale = 0.0f;
+            if (!read_guest_field(data, 0xd86, frames) || !read_guest_field(clip, 0x70, scale) ||
+                !std::isfinite(scale) || scale < 0.0f)
+                return fallback();
+            length = static_cast<float>(frames) * scale;
+            if (!std::isfinite(length)) return fallback();
+        }
+        const float ticks = std::clamp((tick ? 2.0f : 1.0f) - fraction * 30.0f, 0.0f, 2.0f);
+        if (std::isfinite(ticks)) shown = clip_time_between(from, to, ticks, length);
+    }
+    guest_write<float>(time_addr, shown);
+    {
+        ActiveEntryGuard guard(addr);
+        original(c);
+    }
+    if (guest_writable(time_addr, sizeof(float))) guest_write<float>(time_addr, from);
+    if (!tick) {
+        uint8_t flag = 0;
+        if (read_guest_field(clip, 0xc + slot, flag) && guest_writable(flag_addr, sizeof(uint8_t)))
+            guest_write<uint8_t>(flag_addr, static_cast<uint8_t>(flag | 1));
+    }
+    return 1;
+}
+
+bool install_clip_blend(uint64_t base) {
+    if (read_guest_word(base + kClipUpdateSite.offset) != kClipUpdateSite.word) {
+        NXLOG_W(kTag, "frame rate: site %s does not match XC3 3.0.0; animated map objects move at 30 fps", kClipUpdateSite.name);
+        return false;
+    }
+    const uint64_t addr = base + kClipUpdateSite.offset;
+    if (!fn_lookup(addr)) {
+        NXLOG_W(kTag, "frame rate: site %s has no registered original; animated map objects move at 30 fps", kClipUpdateSite.name);
+        return false;
+    }
+    g_clip_hook = hook_add_entry(addr, &blend_clip_time);
+    if (!g_clip_hook) {
+        NXLOG_W(kTag, "frame rate: site %s could not be hooked; animated map objects move at 30 fps", kClipUpdateSite.name);
+        return false;
+    }
+    return true;
+}
+
+// Runs the game's update of a model (x0) with the values of kTickRings, and the model's fade,
+// blended between two ticks. The game shows them unchanged for a whole tick: a Blade appeared in
+// 30 steps a second at any frame rate. The first frame of a tick finds the "set" bits and gets the
+// blended values in the ring; the game clears the bits, so the later frames get theirs in the copy
+// on display. A model with an unreadable ring or destination, an invalid tick state, or a changed
+// data or state identity clears its remembered state and runs the game's own update once with the
+// original values.
+void update_model_between_ticks(::Ctx* c, GuestFn original, uint64_t addr, uint64_t model, uint64_t main,
+                                uint64_t state, uint64_t marker) {
+    const auto run_original = [&]() {
+        ActiveEntryGuard guard(addr);
+        original(c);
+    };
+    const auto fallback = [&]() {
+        forget_shown_model(model);
+        run_original();
+    };
+    using Clock = std::chrono::steady_clock;
+    uint32_t slot = 0;
+    uint64_t data = 0;
+    uint8_t tick_byte = 0;
+    float fraction = 0.0f;
+    if (!main || main > UINT64_MAX - kFrameRateWordOffset || !state ||
+        !read_guest_field(main, kTickSlotOffset, slot) || !read_guest_field(model, 0x30, data) ||
+        !read_guest_field(main, kTickFlagOffset, tick_byte) || !read_guest_field(main, kTickFractionOffset, fraction) ||
+        !std::isfinite(fraction) || slot > 2 || !data) {
+        fallback();
+        return;
+    }
+    const uint32_t next = (slot + 1) % 3;
+    const bool tick = (tick_byte & 1) != 0;
+    const float ticks = std::clamp((tick ? 2.0f : 1.0f) - fraction * 30.0f, 0.0f, 2.0f);
+    if (!std::isfinite(ticks)) {
+        fallback();
+        return;
+    }
+    const Clock::time_point now = Clock::now();
+    const uint64_t epoch = g_shown_epoch.load(std::memory_order_acquire);
+
+    ShownTick shown;
+    bool known = false;
+    if (g_shown_count.load(std::memory_order_acquire)) {
+        std::lock_guard lock(g_shown_mutex);
+        if (const auto it = g_shown.find(model); it != g_shown.end()) {
+            const bool valid = it->second.epoch == epoch && it->second.data == data && it->second.state == state &&
+                               it->second.marker == marker && it->second.slot == slot && now >= it->second.since &&
+                               now - it->second.since < std::chrono::milliseconds(60);
+            if (valid) {
+                known = true;
+                shown = it->second;
+            } else {
+                g_shown.erase(it);
+                g_shown_count.store(g_shown.size(), std::memory_order_release);
+            }
+        }
+    }
+    bool any = shown.fade;
+    struct ModelWrite {
+        uint64_t at;
+        float value;
+        float old;
+        bool temporary;
+    };
+    struct Range {
+        uint64_t at;
+        uint64_t bytes;
+    };
+    std::vector<ModelWrite> writes;
+    std::vector<Range> ranges;
+    bool ok = true;
+
+    uint64_t info = 0;
+    for (const TickRing& ring : kTickRings) {
+        if (ring.parts) {
+            if (!read_guest_field(data, 0x20, info)) {
+                ok = false;
+                break;
+            }
+            break;
+        }
+    }
+    uint8_t info_flags = 0, part_count = 0;
+    if (ok && info) {
+        if (!read_guest_field(info, 3, info_flags) || !read_guest_field(info, 0x95, part_count)) {
+            ok = false;
+        }
+    }
+
+    size_t set_count = 0;
+    for (const TickRing& ring : kTickRings) {
+        if (!ok) break;
+        uint64_t ring_base = 0;
+        if (!read_guest_field(data, ring.pointer, ring_base)) {
+            ok = false;
+            break;
+        }
+        const size_t parts = ring.parts && info ? std::max<size_t>(part_count, 1) : 1;
+        const size_t first = set_count;
+        set_count += parts;
+        if (!ring_base || (ring.parts && (!info || !(info_flags & 2)))) continue;
+        const uint64_t mask = ring.bits >= 64 ? ~uint64_t{0} : ((uint64_t{1} << ring.bits) - 1);
+        const auto set_bits = [&](uint64_t record, uint64_t& bits) {
+            if (ring.bits > 6) {
+                bits = guest_read<uint64_t>(record + ring.flags);
+                return;
+            }
+            bits = guest_read<uint32_t>(record + ring.flags);
+        };
+        const uint64_t record_bytes = uint64_t{4} * ring.stride;
+        const uint64_t records_bytes = record_bytes * uint64_t{parts};
+        if (ring_base > UINT64_MAX - records_bytes || !guest_writable(ring_base, records_bytes)) {
+            ok = false;
+            break;
+        }
+        ranges.push_back({ring_base, records_bytes});
+        for (size_t part = 0; part < parts && ok; ++part) {
+            const uint64_t records = ring_base + uint64_t{4} * part * ring.stride;
+            const uint64_t from = records + uint64_t{slot} * ring.stride;
+            const uint64_t to = records + uint64_t{next} * ring.stride;
+            uint64_t fresh = 0, next_bits = 0;
+            set_bits(from, fresh);
+            set_bits(to, next_bits);
+            fresh &= mask;
+            next_bits &= mask;
+            if (!fresh && first + part >= shown.set.size()) continue;
+            if (first + part >= shown.set.size()) shown.set.resize(set_count);
+            uint64_t& set = shown.set[first + part];
+            if (!(fresh | set)) continue;
+            set = (set | fresh) & next_bits;
+            any |= set != 0;
+            for (int f = 0; f < ring.count && set && ok; ++f) {
+                const TickField& field = ring.fields[f];
+                const uint64_t bit = uint64_t{1} << field.bit;
+                if (!(set & bit)) continue;
+                for (uint32_t i = 0; i < field.floats; ++i) {
+                    const uint32_t at = field.offset + i * 4;
+                    const float a = guest_read<float>(from + at), b = guest_read<float>(to + at);
+                    if (!std::isfinite(a) || !std::isfinite(b)) {
+                        ok = false;
+                        break;
+                    }
+                    // The start of another appearance is not motion.
+                    if (ring.parts && field.bit == 0 && std::abs(b - a) > 0.5f) continue;
+                    const float value = tick_value_between(a, b, ticks);
+                    if (fresh & bit) {
+                        writes.push_back({from + at, value, a, true});
+                    } else {
+                        const uint64_t dest = records + uint64_t{3} * ring.stride + at;
+                        writes.push_back({dest, value, guest_read<float>(dest), false});
+                    }
+                }
+            }
+        }
+    }
+
+    if (ok && shown.set.size() > set_count) shown.set.resize(set_count);
+
+    // The fade: a ring of floats at +0xa70, FLT_MAX where the logic set none, and the value on
+    // display at +0xa88.
+    constexpr float kNone = std::numeric_limits<float>::max();
+    uint8_t model_flags = 0;
+    if (ok && !read_guest_field(model, 0xac6, model_flags)) ok = false;
+    if (ok && !(model_flags & 4)) {
+        const uint64_t from_offset = 0xa70 + slot * 4;
+        const uint64_t next_offset = 0xa70 + next * 4;
+        float fresh = 0.0f, to = 0.0f;
+        if (!read_guest_field(model, from_offset, fresh) || !read_guest_field(model, next_offset, to) ||
+            !std::isfinite(fresh) || !std::isfinite(to)) {
+            ok = false;
+        } else {
+            if (fresh != kNone) shown.fade_from = fresh;
+            shown.fade = (shown.fade || fresh != kNone) && to != kNone;
+            any |= shown.fade;
+            if (shown.fade) {
+                const uint64_t dest_offset = fresh != kNone ? from_offset : 0xa88;
+                const float value = tick_value_between(shown.fade_from, to, ticks);
+                uint64_t dest = 0;
+                if (!guest_field_address(model, dest_offset, &dest) || !guest_writable(dest, sizeof(float))) {
+                    ok = false;
+                } else {
+                    ranges.push_back({dest, sizeof(float)});
+                    writes.push_back({dest, value, guest_read<float>(dest), false});
+                }
+            }
+        }
+    }
+
+    if (!ok) {
+        fallback();
+        return;
+    }
+    for (const Range& range : ranges) {
+        if (!guest_writable(range.at, range.bytes)) {
+            fallback();
+            return;
+        }
+    }
+    for (const ModelWrite& w : writes) guest_write<float>(w.at, w.value);
+
+    run_original();
+
+    bool restore_ok = true;
+    for (const Range& range : ranges) {
+        if (!guest_writable(range.at, range.bytes)) {
+            restore_ok = false;
+            break;
+        }
+    }
+    if (restore_ok)
+        for (const ModelWrite& w : writes)
+            if (w.temporary) guest_write<float>(w.at, w.old);
+    if (!any && !known) return;
+    std::lock_guard lock(g_shown_mutex);
+    if (g_shown_epoch.load(std::memory_order_acquire) != epoch) {
+        g_shown.erase(model);
+        g_shown_count.store(g_shown.size(), std::memory_order_release);
+        return;
+    }
+    if (any && !tick) {
+        if (shown.since == Clock::time_point{}) shown.since = now;
+        shown.epoch = epoch;
+        shown.data = data;
+        shown.state = state;
+        shown.marker = marker;
+        shown.slot = slot;
+        g_shown.insert_or_assign(model, std::move(shown));
+        if (g_shown.size() > 1024) {
+            std::erase_if(g_shown, [&](const auto& e) {
+                return e.second.since <= now && now - e.second.since > std::chrono::seconds(1);
+            });
+            while (g_shown.size() > 1024) {
+                auto oldest = g_shown.begin();
+                for (auto it = g_shown.begin(); it != g_shown.end(); ++it)
+                    if (it->second.since < oldest->second.since) oldest = it;
+                g_shown.erase(oldest);
+            }
+        }
+    } else {
+        g_shown.erase(model);
+    }
+    g_shown_count.store(g_shown.size(), std::memory_order_release);
+}
+
+// The updates of a model for one frame, on screen and off (kModelUpdateSites). They blend the face
+// (brows, lids, mouth, eyes) between two ticks with the factor at [model+0x78]+0x70. On a factor of
+// exactly 0 the game copies the tick's values and drops their "set" flags, so the later frames of
+// that tick have nothing to blend and the face stands still until the next one. A factor just above
+// 0 shows the same values and leaves the flags alone. The face factor is raised for any eligible
+// face state while the effective limit is above 60, independent of whether tick values are blended,
+// and restored to 0 after the game's update.
+template <int I> int keep_face_blend(::Ctx* c, uint64_t addr, void*) {
+    if (t_active_entry == addr) return 0;
+    if (!c) return 0;
+    if (!optional_rate_active()) return 0;
+    const GuestFn original = fn_lookup(addr);
+    if (!original) return 0;
+    const auto call_without_face = [&]() -> int {
+        ActiveEntryGuard guard(addr);
+        original(c);
+        return 1;
+    };
+    const uint64_t model = c->x[0];
+    const uint64_t main = g_main_base.load(std::memory_order_acquire);
+    if (!model || !main || main > UINT64_MAX - kFrameRateWordOffset) {
+        forget_shown_model(model);
+        return call_without_face();
+    }
+    if (frame_rate_word(main, main + kFrameRateWordOffset) != 60) {
+        forget_shown_model(model);
+        return call_without_face();
+    }
+    uint64_t state = 0, marker = 0, factor_at = 0;
+    float factor = 0.0f;
+    if (!read_guest_field(model, 0x78, state) || !read_guest_field(model, 0xd38, marker) || !state || !marker ||
+        !guest_field_address(state, 0x70, &factor_at) || !read_guest_field(state, 0x70, factor) ||
+        !std::isfinite(factor)) {
+        forget_shown_model(model);
+        return call_without_face();
+    }
+    const bool zero_face = factor == 0.0f && guest_writable(factor_at, sizeof(float));
+    const bool face_raised = zero_face && write_guest_field(state, 0x70, 1e-6f);
+    update_model_between_ticks(c, original, addr, model, main, state, marker);
+    if (face_raised) write_guest_field(state, 0x70, 0.0f);
+    return 1;
+}
+
+bool install_face_blend(uint64_t base) {
+    for (const SceneSiteWord& site : kModelUpdateSites) {
+        if (read_guest_word(base + site.offset) != site.word) {
+            NXLOG_W(kTag, "frame rate: site %s does not match XC3 3.0.0; faces and appearing weapons can move at 30 fps", site.name);
+            return false;
+        }
+    }
+    for (const SceneSiteWord& site : kModelUpdateSites) {
+        if (!fn_lookup(base + site.offset)) {
+            NXLOG_W(kTag, "frame rate: site %s has no registered original; faces and appearing weapons can move at 30 fps", site.name);
+            return false;
+        }
+    }
+    const uint32_t first = hook_add_entry(base + kModelUpdateSites[0].offset, &keep_face_blend<0>);
+    if (!first) {
+        NXLOG_W(kTag, "frame rate: site %s could not be hooked; faces and appearing weapons can move at 30 fps", kModelUpdateSites[0].name);
+        return false;
+    }
+    const uint32_t second = hook_add_entry(base + kModelUpdateSites[1].offset, &keep_face_blend<1>);
+    if (!second) {
+        hook_remove(first);
+        NXLOG_W(kTag, "frame rate: site %s could not be hooked; faces and appearing weapons can move at 30 fps", kModelUpdateSites[1].name);
+        return false;
+    }
+    g_model_hooks[0] = first;
+    g_model_hooks[1] = second;
+    return true;
 }
 
 void remove_fast_rate_hooks() {
@@ -438,6 +958,15 @@ void remove_high_rate_hooks() {
     g_frame_period_installed = false;
     g_frame_period_original = nullptr;
     g_frame_period_addr = 0;
+    if (g_clip_hook) hook_remove(g_clip_hook);
+    g_clip_hook = 0;
+    for (uint32_t& id : g_model_hooks) {
+        if (id) hook_remove(id);
+        id = 0;
+    }
+    g_rate_word_state.store(kRateWordStateDisabled, std::memory_order_release);
+    g_optional_active.store(false, std::memory_order_release);
+    clear_shown_models();
     g_main_base.store(0, std::memory_order_release);
     g_release_last_ns.store(0, std::memory_order_relaxed);
     g_release_cap_milli.store(0, std::memory_order_relaxed);
@@ -480,12 +1009,32 @@ bool install_high_rate_hooks(uint64_t base) {
         remove_high_rate_hooks();
         return false;
     }
+    const bool clip_blend = install_clip_blend(base);
+    const bool face_blend = install_face_blend(base);
+    uint64_t rate_state = kRateWordStateDisabled;
+    if (base <= UINT64_MAX - kFrameRateWordOffset) {
+        uint64_t rate_token = 0;
+        const ModulePin rate_pin = module_pin_readable_range("main", base, base + kFrameRateWordOffset, sizeof(uint32_t), &rate_token);
+        if (rate_pin == ModulePin::Pinned && rate_token != kRateWordStateDisabled && rate_token != kRateWordStateSynthetic)
+            rate_state = rate_token;
+        else if (rate_pin == ModulePin::Missing)
+            rate_state = kRateWordStateSynthetic;
+        // A loader-registered main whose range is not readable (Unreadable), or a pin without a usable
+        // instance token, stays disabled and declines the high-rate path without a raw read.
+    }
+    g_rate_word_state.store(rate_state, std::memory_order_release);
     g_high_rate_ready.store(true, std::memory_order_release);
-    NXLOG_I(kTag, "frame rate: XC3 high-rate hooks installed (frame period, menus, effects, scene unloading); above 60 fps applies only when a limit above 60 is selected");
+    NXLOG_I(kTag, "frame rate: XC3 high-rate hooks installed (frame period, menus, effects, scene unloading%s%s); above 60 fps applies only when a limit above 60 is selected",
+            clip_blend ? ", animated objects" : "", face_blend ? ", faces and appearing weapons" : "");
     return true;
 }
 
 }  // namespace
+
+uint32_t frame_rate_word_for_test(uint64_t base) {
+    if (!base || base > UINT64_MAX - kFrameRateWordOffset) return 0;
+    return frame_rate_word(base, base + kFrameRateWordOffset);
+}
 
 double frame_limit_hz(double override_hz, bool movie_playing) {
     double hz = override_hz;

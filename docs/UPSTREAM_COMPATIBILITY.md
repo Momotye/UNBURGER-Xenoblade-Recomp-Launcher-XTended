@@ -86,6 +86,13 @@ chrome (banner labels, key hints, toasts and the F4 picker) follow `nxrt::ui::la
 (`controls.ini [fps] menu_lang`) instead of the title's `[system] language` slot; game BDAT text is
 untouched.
 
+The other maintained XB2 diffs in the same directory are `xc2_boot-frame-rate.diff` for frame-rate
+handling in `xc2_boot.cpp` and `xc2_party_switch-frame-menu.diff` for the party-switch frame menu
+in `xc2_party_switch.cpp`. Both the Linux boot build and the Windows `xc2_rt` DLL build apply every
+maintained XB2 diff to a build-tree copy; the vendored sources stay unchanged. The generated
+sources include `runtime-native/games/xc2ns2/xc2_frame_policy.h` through the `games` include path.
+A missing patch, a hunk mismatch, a missing input or a missing Python interpreter stops the build.
+
 The maintained XB3 diffs live in `runtime-native/targets/xc3ns2/native/patches/`. Both the Linux
 production boot build and the Windows production `xc3_rt` build apply the two `xc3_boot` diffs to
 a build-tree copy of `xc3_boot.cpp`, shared-screenshot first and binding-engine-mouse second. The

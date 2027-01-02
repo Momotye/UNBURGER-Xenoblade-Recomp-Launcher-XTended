@@ -95,10 +95,13 @@ variant.
 
 ### Xenoblade 2
 
-The XB2 adapter compiles the unchanged vendored `xc2_boot.cpp` and its overlay/voice sources, the
-`xc2ns2` game module, and `boot_compat.cpp` against a small Windows shim. It applies one maintained
-patch to a generated copy of `xc2_nav_overlay.cpp` (nav-overlay chrome language); the vendored copy
-stays byte-identical. Each boot object has a recorded compile-action identity under
+The XB2 adapter compiles the vendored XB2 boot, overlay and voice sources, the `xc2ns2` game
+module, and `boot_compat.cpp` against a small Windows shim. It applies the maintained patches for
+`xc2_boot.cpp` (frame rate), `xc2_nav_overlay.cpp` (runtime UI language) and
+`xc2_party_switch.cpp` (frame menu) to generated copies under `work/native/src`; the vendored
+sources stay byte-identical. The generated sources include `xc2ns2/xc2_frame_policy.h` through
+the `runtime-native/games` include path. Each boot object has a recorded compile-action identity
+under
 `work/native/obj/boot`: compiler, target, ordered flags, defines, include paths, the object's
 `-MMD -MP` dependency closure with file digests, and a per-object identity marker. The build
 reuses an object only when that recorded identity, the dependency closure and the marker match
@@ -172,11 +175,23 @@ produced them. An object older than a recorded prerequisite, or an archive older
 objects, is stale and is rebuilt in place; the link is refused if the rebuild does not refresh the
 archives.
 
+For a packaged `runtime-native` tree with the managed build directory, preparation synchronises
+its files into a stable mirror beside that build directory
+(`$XDG_CACHE_HOME/xenoblade-launcher/runtime-native-source`, or the same path under
+`$HOME/.cache`) by comparing contents and permissions, then configures CMake from the mirror path.
+A new package mount with identical contents or an updated package reuses the same CMake tree;
+changed, added, removed or renamed files update the mirror before Ninja runs. An explicit
+`NXRT_GFX_BUILD` directory that is not the managed directory and a runtime-native source checkout
+configure from their own source path.
+
 The named input set is also fingerprinted so an added, removed or renamed runtime source invalidates
 the archives. The script digests every runtime archive before the link and re-checks the digests
 after the link and after the manifest write. A concurrent replacement therefore fails the stage
-instead of producing a manifest that describes libraries the executable does not contain. A single
-advisory lock serialises the check/link/manifest section across installs.
+instead of producing a manifest that describes libraries the executable does not contain.
+Preparation holds the build directory's preparation lock and holds the link lock shared while it
+updates the source mirror and build tree. The check/link/manifest section takes the link lock
+exclusively after preparation returns, so a link never reads a source tree that preparation is
+replacing, and the lock serialises the check/link/manifest section across installs.
 
 ## Manifest and evidence
 

@@ -939,6 +939,9 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
     extras::LatencySettings& l = p.edit.extras.latency;
     const GamePlay* const own = game_play();
     const bool own_limit = own && own->steps_at_frame_limit;
+    const char* const title_id = game::info().id;
+    const bool xb2 = title_id && std::strcmp(title_id, "xc2ns2") == 0;
+    const bool fixed_limit = own_limit || xb2;
 
     pane_begin("tab_display", bottom_h);
 
@@ -1064,12 +1067,16 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
         std::vector<int> choices;
         std::vector<std::string> flabels;
         for (int fps : kFpsChoices) {
-            if (own_limit && (fps <= 0 || fps > 240)) continue;
+            if (fixed_limit && (fps <= 0 || fps > 240)) continue;
             choices.push_back(fps);
         }
+        if (xb2 && std::find(choices.begin(), choices.end(), 175) == choices.end()) {
+            choices.push_back(175);
+            std::sort(choices.begin(), choices.end());
+        }
         int current = d.fps_cap;
-        if (own_limit && !(current >= 30 && current <= 240)) current = 60;
-        if (own_limit && std::find(choices.begin(), choices.end(), current) == choices.end()) {
+        if (fixed_limit && !(current >= 30 && current <= 240)) current = 60;
+        if (fixed_limit && std::find(choices.begin(), choices.end(), current) == choices.end()) {
             choices.push_back(current);
             std::sort(choices.begin(), choices.end());
         }
@@ -1081,27 +1088,35 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
             fps_label_text(choices[i], b, sizeof b);
             flabels.emplace_back(b);
         }
-        const char* desc_zh = own_limit
-            ? "游戏运行的帧率，点「应用」后实时生效。默认 60 fps；除 60 外的档位需要 XC3 的高帧率钩子通过站点校验，游戏速度不变；高于 60 时影片保持 60，30 fps 上限同样作用于影片；超出 30-240 的设置回退到 60。"
-            : "限制游戏运行帧率。注：在 60Hz 启动下最高封顶 60 fps（保证游戏速度正常），向下限帧（如 30 fps）实时生效。";
-        const char* desc_en = own_limit
-            ? "The frame rate the game runs at; applies live. Default 60 fps. Every setting other than 60 fps needs XC3's verified high-rate hooks: game speed stays the same. At limits above 60, films stay at 60 fps; a 30 fps limit applies to films too. Values outside 30-240 fall back to 60."
-            : "Caps frame rate. Note: capped at launch rate (60 fps) to preserve real-time game speed; lower caps apply live.";
-        if (card_choice_vec("fps_cap", "帧率上限", "Frame limit", desc_zh, desc_en, &fidx, flabels, false, own_limit)) {
+        const char* desc_zh = xb2
+            ? "游戏运行帧率，点「应用并保存」后实时生效。默认 60 fps；可选 30-240 fps，其他值回退到 60 fps。"
+            : (own_limit
+                   ? "游戏运行的帧率，点「应用」后实时生效。默认 60 fps；除 60 外的档位需要 XC3 的高帧率钩子通过站点校验，游戏速度不变；高于 60 时影片保持 60，30 fps 上限同样作用于影片；超出 30-240 的设置回退到 60。"
+                   : "限制游戏运行帧率。注：在 60Hz 启动下最高封顶 60 fps（保证游戏速度正常），向下限帧（如 30 fps）实时生效。");
+        const char* desc_en = xb2
+            ? "The frame rate the game runs at; applies live with Apply & Save. Default 60 fps. Select 30-240 fps; other values fall back to 60 fps."
+            : (own_limit
+                   ? "The frame rate the game runs at; applies live. Default 60 fps. Every setting other than 60 fps needs XC3's verified high-rate hooks: game speed stays the same. At limits above 60, films stay at 60 fps; a 30 fps limit applies to films too. Values outside 30-240 fall back to 60."
+                   : "Caps frame rate. Note: capped at launch rate (60 fps) to preserve real-time game speed; lower caps apply live.");
+        if (card_choice_vec("fps_cap", "帧率上限", "Frame limit", desc_zh, desc_en, &fidx, flabels, false, fixed_limit)) {
             d.fps_cap = choices[static_cast<size_t>(fidx)];
             mark(p);
         }
     }
 
-    if (const int cap = vrr_cap_choice(live.refresh_hz, own_limit); cap > 0) {
+    if (const int cap = vrr_cap_choice(live.refresh_hz, fixed_limit); cap > 0) {
         char vrr[48];
         std::snprintf(vrr, sizeof vrr, "%d fps", cap);
-        const char* desc_zh = own_limit
-            ? "根据当前显示器刷新率自动设为略低于刷新率的帧数上限，配合 FreeSync / G-Sync 减少输入延迟。在 XC3 上结果限制在 30–240 fps；除 60 fps 外的档位会选择显式帧率，需要 XC3 的高帧率钩子通过站点校验，否则回退到 60 fps。"
-            : "根据当前显示器刷新率自动设为略低于刷新率的帧数上限，配合 FreeSync / G-Sync 减少输入延迟。";
-        const char* desc_en = own_limit
-            ? "Automatically sets the cap slightly below the display refresh rate for FreeSync / G-Sync. On Xenoblade 3 the result is clamped to 30-240 fps; every limit other than 60 fps selects an explicit frame rate that needs the verified high-rate hooks and otherwise falls back to 60 fps."
-            : "Automatically sets the cap slightly below display refresh rate for FreeSync / G-Sync.";
+        const char* desc_zh = xb2
+            ? "根据当前显示器刷新率自动设为略低于刷新率的帧率上限，配合 FreeSync / G-Sync 减少输入延迟。结果限制在 30-240 fps。"
+            : (own_limit
+                   ? "根据当前显示器刷新率自动设为略低于刷新率的帧数上限，配合 FreeSync / G-Sync 减少输入延迟。在 XC3 上结果限制在 30–240 fps；除 60 fps 外的档位会选择显式帧率，需要 XC3 的高帧率钩子通过站点校验，否则回退到 60 fps。"
+                   : "根据当前显示器刷新率自动设为略低于刷新率的帧数上限，配合 FreeSync / G-Sync 减少输入延迟。");
+        const char* desc_en = xb2
+            ? "Sets the frame limit slightly below the display refresh rate for FreeSync / G-Sync. The result is clamped to 30-240 fps."
+            : (own_limit
+                   ? "Automatically sets the cap slightly below the display refresh rate for FreeSync / G-Sync. On Xenoblade 3 the result is clamped to 30-240 fps; every limit other than 60 fps selects an explicit frame rate that needs the verified high-rate hooks and otherwise falls back to 60 fps."
+                   : "Automatically sets the cap slightly below display refresh rate for FreeSync / G-Sync.");
         if (card_button("vrr_cap", "一键设为 VRR 最佳上限", "Set VRR-friendly cap", desc_zh, desc_en, vrr)) {
             d.fps_cap = cap;
             mark(p);

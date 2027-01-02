@@ -264,17 +264,19 @@ if(WIN32 AND TARGET nxrt_gfx AND NXRT_BUILD_GAMES)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/nvn/third_party")
 
     if("xc2ns2" IN_LIST NXRT_GAMES)
+        nxrt_xc2_boot_source(_nxrt_xc2_boot)
         nxrt_xc2_nav_source(_nxrt_xc2_nav)
+        nxrt_xc2_party_switch_source(_nxrt_xc2_party_switch)
         nxrt_add_runtime_dll(xc2_rt
             OUTPUT_NAME xc2_rt
             SOURCES
-                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_boot.cpp"
+                "${_nxrt_xc2_boot}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/x2_audio301.cpp"
                 "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/x2_opus301.cpp"
                 "${_nxrt_xc2_nav}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_nav_mesh.cpp"
                 "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_party_overlay.cpp"
-                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_party_switch.cpp"
+                "${_nxrt_xc2_party_switch}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_prompts.cpp"
                 "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_game_state.cpp"
                 "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_gfx_enhance.cpp"
@@ -291,6 +293,7 @@ if(WIN32 AND TARGET nxrt_gfx AND NXRT_BUILD_GAMES)
                 "XC2_BUILD_STAMP=\"${NXRT_RUNTIME_BUILD_STAMP}\"")
         target_include_directories(xc2_rt PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/games"
             "${CMAKE_CURRENT_SOURCE_DIR}/games/xc2ns2"
             ${_nxrt_dll_includes})
     endif()

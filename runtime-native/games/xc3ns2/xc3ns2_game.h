@@ -69,9 +69,15 @@ bool install_scene_hooks(uint64_t base, SceneSize scene);
 void remove_scene_hooks();
 
 // True while the frame-period, menu/effect and scene-unloading hooks are installed and their
-// build id and instruction words verified. Play mode uses this to allow only the stock 60 fps
-// when the hooks are unavailable.
+// build id and instruction words verified. The animation-blending hooks are optional and do not
+// change this result. Play mode uses this to allow only the stock 60 fps when the hooks are
+// unavailable.
 bool high_rate_ready();
+
+// The frame-rate word the high-rate hooks read at `base` under the current loader state: 0 while
+// disabled (before install, after removal or a failed pin), the mapping-safe read for the synthetic
+// state, or the pinned main module instance's word. Exposed for the high-rate scene tests.
+uint32_t frame_rate_word_for_test(uint64_t base);
 
 // Frame-rate policy used by the XC3 hooks and their tests.
 // The effective limit in Hz: an override outside 30..240 or non-finite falls back to 60; with a
