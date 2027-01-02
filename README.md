@@ -66,6 +66,7 @@ The native renderer supports asynchronous command submission. Presentation lead 
 
 In addition to the shared settings, Xenoblade 2 includes the following features from the recompilation project and the launcher integration:
 
+- Live frame rate selection between 30 and 240 FPS through **F1 > Display > Frame limit** (default 60 FPS), with automatic 60 FPS caps during menus, loading transitions, and cutscenes plus stabilization when returning to gameplay.
 - Live changes to rendering resolution and quality, with support for ultrawide displays.
 - Extended object and NPC draw distances.
 - Experimental PBR lighting and world enhancements, including improved shadows, reflections, ambient occlusion and volumetric effects.
@@ -83,7 +84,7 @@ You can turn 3D navigation, the destination picker and the additional voice subt
 - Party changes apply live once the runtime has seen the character model, without restarting the game or manually rebuilding the model. An Avatar change applies at its next appearance update. The runtime applies an Avatar value only to a compatible female Avatar model; a male or unsupported Avatar keeps its original appearance.
 - Individual reset controls and Reset All. At 100%, supported party characters return to their original game-defined proportions, while the Avatar uses its character-creation values. These adjustments do not modify save data.
 - Character names follow the active UNBURGER translation when installed.
-- **Wii U GamePad Second-Screen (XTended):** Dedicated isolated Direct2D/DirectWrite second-screen window (`xcx_rt.dll`) rendering an interactive FrontierNav hex map (11 zones / 702 hexes read at runtime from `common.bdat`), live player position/facing and camera view-cone telemetry, Credits/Miranium/Storage readout, and confirmed Skip Travel.
+- **Dual-Instance Native FrontierNav Companion (XTended):** Spawns a synchronized companion instance rendering the native Switch 2 DE `MenuMap` / FrontierNav interface over shared memory, with interactive mouse pan, zoom, and click selection, seamless Mira ↔ New LA map transitions, Data Probe management, confirmed Skip Travel, automatic main-window game mouse suppression while the companion is active, optional Wii U classic GamePad asset extraction, and live F1 toggle and monitor controls.
 
 The game retains its own dynamic resolution; the Xenoblade 2 render-resolution lock does not apply.
 
@@ -139,10 +140,10 @@ On Windows, the portable package includes the compiler toolchain, managed Python
 
 ### Installation
 
-Download the package for your operating system from [GitHub Releases](https://github.com/rsc-pl/UNBURGER-Xenoblade-Recomp-Launcher/releases).
+Download the package for your operating system from [XTended GitHub Releases](https://github.com/Momotye/UNBURGER-Xenoblade-Recomp-Launcher-XTended/releases) (upstream base: [rsc-pl/UNBURGER-Xenoblade-Recomp-Launcher](https://github.com/rsc-pl/UNBURGER-Xenoblade-Recomp-Launcher/releases), currently synced with `v0.4.0.13`).
 
 - **Linux:** Download the x86-64 AppImage, make it executable in your file manager and open it. If FUSE is unavailable, run it with `--appimage-extract-and-run`. A `tar.zst` distribution archive is also available. Check the matching `.sha256` file to verify the download.
-- **Windows:** Download and extract the Windows x64 ZIP archive, then start `xenoblade-launcher.exe` from the extracted directory. Keep the folder contents together; the launcher reads `manifest.json` and the `share/` directory during Setup and Play.
+- **Windows:** Download and extract the Windows x64 ZIP archive, then start `xenoblade-launcher.exe` from the extracted directory. Keep the folder contents together; the launcher reads `manifest.json` and the `share/` directory during Setup and Play. On Windows, XTended runs portably and stores launcher config, data, cache, and state in `launcher-data\` alongside `xenoblade-launcher.exe`.
 
 The native backend is selected by default. On Linux, you can optionally select Proton/UMU for Xenoblade 2.
 
