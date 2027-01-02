@@ -373,7 +373,7 @@ struct PlayerFollowTracker {
 struct CompanionWindowConfig {
     uint8_t want_quit        = 0;
     uint8_t borderless       = 0;
-    uint8_t noactivate       = 1;
+    uint8_t noactivate       = 0;
     uint8_t auto_switch_map  = 1;
     uint8_t skip_3d_world    = 1;
     uint8_t pad_[3]          = {};

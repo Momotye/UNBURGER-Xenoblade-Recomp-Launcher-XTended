@@ -71,8 +71,20 @@ namespace stdfs = std::filesystem;
 
 constexpr const char* kTag = "xcx.screen2";
 constexpr const char* kEnvCompanionPid = "NXRT_XCX_COMPANION_PID";
+constexpr const wchar_t* kCompanionAppUserModelId = L"XenobladeLauncher.XCX.FrontierNav";
 constexpr UINT_PTR kCompanionTimerId = 0x58435832u;
 constexpr float kDragThresholdPx = 6.0f;
+
+void set_companion_app_user_model_id() {
+    using FnSetAppId = HRESULT(WINAPI*)(PCWSTR);
+    HMODULE shell32 = GetModuleHandleW(L"shell32.dll");
+    if (!shell32) shell32 = LoadLibraryW(L"shell32.dll");
+    if (!shell32) return;
+    if (auto fn = reinterpret_cast<FnSetAppId>(
+            GetProcAddress(shell32, "SetCurrentProcessExplicitAppUserModelID"))) {
+        fn(kCompanionAppUserModelId);
+    }
+}
 
 struct LocalConfig {
     bool enabled         = false;
@@ -81,7 +93,7 @@ struct LocalConfig {
     int width            = 1280;
     int height           = 720;
     int fps              = 60;
-    bool noactivate      = true;
+    bool noactivate      = false;
     bool auto_switch_map = true;
     bool skip_3d_world   = true;
 };
@@ -96,7 +108,7 @@ LocalConfig read_local_config() {
     c.width = std::clamp(static_cast<int>(config_get_int("xcx", "second_screen_width", 1280)), 640, 7680);
     c.height = std::clamp(static_cast<int>(config_get_int("xcx", "second_screen_height", 720)), 360, 4320);
     c.fps = std::clamp(static_cast<int>(config_get_int("xcx", "second_screen_fps", 60)), 15, 240);
-    c.noactivate = config_get_bool("xcx", "second_screen_noactivate", true);
+    c.noactivate = config_get_bool("xcx", "second_screen_noactivate", false);
     c.auto_switch_map = config_get_bool("xcx", "second_screen_auto_switch", true);
     c.skip_3d_world = config_get_bool("xcx", "second_screen_skip_3d", true);
     return c;
@@ -600,12 +612,17 @@ void companion_apply_window_config(RuntimeController& r, const CompanionWindowCo
     }
 
     LONG_PTR style = r.saved_style;
-    LONG_PTR exstyle = GetWindowLongPtrW(r.game_hwnd, GWL_EXSTYLE);
+    const LONG_PTR prev_exstyle = GetWindowLongPtrW(r.game_hwnd, GWL_EXSTYLE);
+    LONG_PTR exstyle = prev_exstyle;
     if (cfg.noactivate != 0) {
         exstyle |= WS_EX_NOACTIVATE;
+        exstyle &= ~static_cast<LONG_PTR>(WS_EX_APPWINDOW);
     } else {
-        exstyle &= ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE);
+        exstyle &= ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+        exstyle |= WS_EX_APPWINDOW;
     }
+    constexpr LONG_PTR kTaskbarBits = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_APPWINDOW;
+    const bool taskbar_bits_changed = ((prev_exstyle ^ exstyle) & kTaskbarBits) != 0;
 
     int target_x = mon.work_rc.left;
     int target_y = mon.work_rc.top;
@@ -630,6 +647,11 @@ void companion_apply_window_config(RuntimeController& r, const CompanionWindowCo
         target_y = mon.work_rc.top + std::max(0, (work_h - target_h) / 2);
     }
 
+    // The Windows shell caches taskbar membership when a window is first shown; toggle visibility
+    // when taskbar-affecting exstyle bits change so the taskbar button appears/updates immediately.
+    if (taskbar_bits_changed && IsWindowVisible(r.game_hwnd)) {
+        ShowWindow(r.game_hwnd, SW_HIDE);
+    }
     SetWindowLongPtrW(r.game_hwnd, GWL_STYLE, style);
     SetWindowLongPtrW(r.game_hwnd, GWL_EXSTYLE, exstyle);
     SetWindowPos(r.game_hwnd, nullptr, target_x, target_y, target_w, target_h,
@@ -659,6 +681,7 @@ LRESULT CALLBACK companion_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
             r.dragging = false;
             r.down_pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             r.last_pt = r.down_pt;
+            SetCapture(hwnd);
             companion_on_mouse_drag_state(false);
             return 0;
         }
@@ -702,6 +725,7 @@ LRESULT CALLBACK companion_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
                 const bool was_drag = r.dragging;
                 r.lbutton_down = false;
                 r.dragging = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
                 if (was_drag) {
                     companion_on_mouse_drag_state(false);
                 } else {
@@ -791,6 +815,10 @@ bool is_companion_process() {
 }
 
 void companion_configure_boot() {
+    // Give the companion process its own AppUserModelID before SDL creates the window so Windows
+    // shows a separate taskbar button instead of grouping it with the main xcx_boot.exe window.
+    set_companion_app_user_model_id();
+
     const LocalConfig cfg = read_local_config();
 
     // Silence audio completely and discard PCM on a simulated real-time NullSink.

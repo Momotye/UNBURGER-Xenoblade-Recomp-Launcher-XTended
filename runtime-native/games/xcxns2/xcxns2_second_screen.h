@@ -20,7 +20,7 @@
 //   second_screen_width = 1280        windowed client size in pixels
 //   second_screen_height = 720
 //   second_screen_fps = 60            frame-rate cap of the companion instance (15..240)
-//   second_screen_noactivate = 1      1: clicking/dragging the map keeps focus on the main game window
+//   second_screen_noactivate = 0      0: true independent window (focusable, separate taskbar entry); 1: focus-free WS_EX_NOACTIVATE overlay
 //   second_screen_auto_switch = 1     1: auto-switch Mira / NLA / Barracks / Volitaris map on zone change
 //   second_screen_skip_3d = 1         1: skip 3D world G-buffer & shadow draws once MenuMap is open
 #pragma once
