@@ -88,6 +88,9 @@ std::atomic<DWORD> g_pump_tid{0};
 // right-stick camera movement). While on, play mode neither captures nor releases the mouse and its aim path leaves
 // the deltas alone - otherwise the two would toggle the capture against each other every frame.
 std::atomic<bool> g_external_mouse{false};
+// Set by a title adapter (e.g. XCX dual-instance second screen) while the main window should not
+// capture the mouse or forward mouse inputs to game controls. Overlay UI mouse input still works.
+std::atomic<bool> g_game_mouse_disabled{false};
 std::atomic<uint64_t> g_last_pump_ms{0};
 void keyboard_service();
 void busy_pump() {
@@ -783,7 +786,7 @@ MouseCaptureInputs capture_inputs(G& st, bool overlay_blocks, bool cursor_wanted
     in.minimized = platform::minimized();
     in.overlay_blocks = overlay_blocks;
     in.cursor_wanted = cursor_wanted;
-    in.capture_enabled = st.capture_mouse;
+    in.capture_enabled = st.capture_mouse && !g_game_mouse_disabled.load(std::memory_order_relaxed);
     in.camera_capture = camera_capture;
     in.rebinding = st.capture_state.load(std::memory_order_relaxed) != 0;
     in.jc2_pointer = hid::jc2_mouse_wants_pointer();
@@ -799,6 +802,18 @@ void update_no_hook_mouse(uint64_t now) {
     G& st = g();
     if (!st.engine || !st.window) return;
     if (st.ext_pad_active.load(std::memory_order_relaxed) || g_external_mouse.load(std::memory_order_relaxed)) return;
+    if (g_game_mouse_disabled.load(std::memory_order_relaxed)) {
+        apply_mouse_capture(false, true);
+        mouse_camera_reset(st.mouse_cam);
+        (void)input::mouse_delta_take();
+        st.mouse1 = false;
+        st.jc2_buttons = 0;
+        st.jc2_wheel_x = st.jc2_wheel_y = 0;
+        for (uint8_t b = 1; b <= 5; ++b) st.engine->mouse_button(b, false, now);
+        mm::pointer().on_focus_lost();
+        st.engine->set_aux_sticks(0, 0, 0, 0);
+        return;
+    }
     const bool overlay_blocks = st.overlay && (st.overlay->blocks_game() || st.overlay->keyboard_open());
     const bool cursor_wanted = st.overlay && st.overlay->wants_cursor();
     MouseCaptureInputs in = capture_inputs(st, overlay_blocks, cursor_wanted, true, live_pad_config().mouse_camera_capture);
@@ -1055,6 +1070,7 @@ void handle_event(const input::Event& e, uint64_t now) {
     G& st = g();
     using input::EventType;
     st.events++;
+    const bool game_mouse_off = g_game_mouse_disabled.load(std::memory_order_relaxed);
     if (e.type == EventType::MouseMotion && !(e.flags & input::kFlagRelative)) {
         const float mx = e.u.motion.x;
         const float my = e.u.motion.y;
@@ -1065,9 +1081,9 @@ void handle_event(const input::Event& e, uint64_t now) {
         } else if (std::fabs(mx - st.last_cursor_x) >= 1.f || std::fabs(my - st.last_cursor_y) >= 1.f) {
             st.last_cursor_x = mx;
             st.last_cursor_y = my;
-            note_mouse_activity(now);
+            if (!game_mouse_off) note_mouse_activity(now);
         }
-    } else if (e.type == EventType::MouseButtonDown || e.type == EventType::MouseButtonUp || e.type == EventType::MouseWheel) {
+    } else if (!game_mouse_off && (e.type == EventType::MouseButtonDown || e.type == EventType::MouseButtonUp || e.type == EventType::MouseWheel)) {
         note_mouse_activity(now);
     }
     // rebinding capture comes first: the page asked for the next input
@@ -1118,7 +1134,8 @@ void handle_event(const input::Event& e, uint64_t now) {
     }
     if (st.overlay && st.overlay->handle_event(e)) return;
     const bool menu_blocked = st.overlay && st.overlay->blocks_game();
-    if ((e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) || e.type == EventType::MouseButtonDown || e.type == EventType::MouseWheel)
+    if ((e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) ||
+        (!game_mouse_off && (e.type == EventType::MouseButtonDown || e.type == EventType::MouseWheel)))
         st.last_dev = LastDevice::KeyboardMouse;
     switch (e.type) {
         case EventType::Quit:
@@ -1137,6 +1154,7 @@ void handle_event(const input::Event& e, uint64_t now) {
             st.engine->key(e.u.key.scancode, false, now);
             break;
         case EventType::MouseButtonDown:
+            if (game_mouse_off) break;
             if (e.u.button.button == 1) st.mouse1 = true;
             st.jc2_buttons |= jc2_button_bit(e.u.button.button);
             if (!menu_blocked) mm::pointer().on_button(e.u.button.button, true);
@@ -1151,7 +1169,7 @@ void handle_event(const input::Event& e, uint64_t now) {
             st.engine->mouse_button(e.u.button.button, false, now);
             break;
         case EventType::MouseWheel: {
-            if (menu_blocked) break;
+            if (menu_blocked || game_mouse_off) break;
             st.jc2_wheel_x += e.u.wheel.dx;
             st.jc2_wheel_y += e.u.wheel.dy;
             if (jc2_owns_clicks()) break;           // the wheel goes to the Joy-Con 2 mouse only
@@ -1171,6 +1189,7 @@ void handle_event(const input::Event& e, uint64_t now) {
             break;
         }
         case EventType::MouseMotion:
+            if (game_mouse_off) break;
             if (!(e.flags & input::kFlagRelative)) {
                 st.mouse_x = e.u.motion.x;
                 st.mouse_y = e.u.motion.y;
@@ -1442,6 +1461,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
     if (overlay_visible && !st.overlay_was_visible) st.engine->release_all(now);
     st.overlay_was_visible = overlay_visible;
 
+    const bool game_mouse_off = g_game_mouse_disabled.load(std::memory_order_relaxed);
     if (st.window) {
         platform::set_text_input(st.overlay && st.overlay->wants_text_input());
         // An external input source owns the pointer then (the XC3 boot's LiveInput calls set_external_mouse_capture and
@@ -1451,7 +1471,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
         // The shared predicate makes the frame-boundary path and the no-hook service use the same rule; ownership of the
         // claim decides whether play mode re-evaluates it at all.
         const MouseCaptureInputs in = capture_inputs(st, overlay_visible, cursor_wanted, playing, true);
-        if (mouse_capture_owned_by_play(in)) apply_mouse_capture(mouse_capture_wanted(in), false);
+        if (mouse_capture_owned_by_play(in)) apply_mouse_capture(mouse_capture_wanted(in), game_mouse_off);
     }
     {   // the map: dragging with the left button rotates it (the left stick), with the middle button moves it (the right stick); the speed is the pointer's speed
         static float px = 0, py = 0;
@@ -1459,7 +1479,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
         static bool have = false;
         float lx = 0, ly = 0, rx = 0, ry = 0;
         mm::Pointer& pp = mm::pointer();
-        const bool on_map = st.window && ctx == Ctx::Map && st.settings.mouse.menu_cursor && pp.enabled() && (platform::focused() || tt::enabled()) && !overlay_visible;
+        const bool on_map = st.window && !game_mouse_off && ctx == Ctx::Map && st.settings.mouse.menu_cursor && pp.enabled() && (platform::focused() || tt::enabled()) && !overlay_visible;
         if (on_map && have && (pp.held() || pp.mid_held())) {
             int ww = 1, wh = 1;
             platform::pixel_size(&ww, &wh);
@@ -1480,7 +1500,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
         mm::Pointer& ptr = mm::pointer();
         ptr.set_enabled(st.settings.mouse.menu_cursor);
         // (a scripted run has no focus: the test tooling drives the pointer with synthetic events)
-        const bool menu_up = st.window && !playing && ctx == Ctx::Menu && (platform::focused() || tt::enabled()) && !platform::minimized() && !overlay_visible;
+        const bool menu_up = st.window && !game_mouse_off && !playing && ctx == Ctx::Menu && (platform::focused() || tt::enabled()) && !platform::minimized() && !overlay_visible;
         if (tt::enabled()) {   // test runs: why the menu pointer is or is not up, on each change
             static int last = -1;
             const int sig = (st.window ? 1 : 0) | (playing ? 2 : 0) | (static_cast<int>(ctx) << 2) | (overlay_visible ? 256 : 0);
@@ -1499,18 +1519,18 @@ int update_hook(::Ctx*, uint64_t, void*) {
         if (st.overlay && st.pointer_draw) st.overlay->set_pointer(menu_up && ptr.enabled() && ptr.cursor_visible(menu_up), ptr.x(), ptr.y(), true);
         // In play with the Joy-Con 2 mouse on its surface the game draws its own cursor: the OS cursor is hidden (unless the overlay is up).
         const bool game_cursor = playing && !cursor_wanted && hid::jc2_mouse_active();
-        const bool auto_hide = should_autohide_fullscreen_cursor(now, cursor_wanted);
+        const bool auto_hide = !game_mouse_off && should_autohide_fullscreen_cursor(now, cursor_wanted);
         if (st.window && !platform::relative_mouse())
-            platform::set_cursor_visible(!auto_hide && !game_cursor && (cursor_wanted || !(ptr.enabled() && menu_up) || ptr.cursor_visible(menu_up)));
+            platform::set_cursor_visible(game_mouse_off || (!auto_hide && !game_cursor && (cursor_wanted || !(ptr.enabled() && menu_up) || ptr.cursor_visible(menu_up))));
         if (st.window) {   // the Joy-Con 2 mouse (hid): the pointer on the picture, the buttons and the wheel
             hid::HostMouse hm;
             bool inside = false;
             mm::window_to_picture(geo, st.mouse_x, st.mouse_y, &hm.u, &hm.v, &inside);
-            hm.buttons = (overlay_visible || (st.overlay && st.overlay->wants_mouse())) ? 0u : st.jc2_buttons;
-            hm.wheel_x = st.jc2_wheel_x;
-            hm.wheel_y = st.jc2_wheel_y;
-            hm.focused = (platform::focused() || tt::enabled()) && !platform::minimized() && !overlay_visible;
-            hm.captured = platform::relative_mouse();
+            hm.buttons = (game_mouse_off || overlay_visible || (st.overlay && st.overlay->wants_mouse())) ? 0u : st.jc2_buttons;
+            hm.wheel_x = game_mouse_off ? 0.f : st.jc2_wheel_x;
+            hm.wheel_y = game_mouse_off ? 0.f : st.jc2_wheel_y;
+            hm.focused = !game_mouse_off && (platform::focused() || tt::enabled()) && !platform::minimized() && !overlay_visible;
+            hm.captured = !game_mouse_off && platform::relative_mouse();
             hid::jc2_mouse_feed(hm);
             st.jc2_wheel_x = st.jc2_wheel_y = 0;
         }
@@ -1519,7 +1539,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
     // this accumulator: it turns the counts into the right stick on its own poll. Taking them here every frame
     // would drain them before that poll, so the camera never turns (XC3 names no ProcessInput hook, so `playing`
     // stays false and this branch runs on every frame boundary). Only play mode's own aim path may clear it.
-    if (!playing && !g_external_mouse.load(std::memory_order_relaxed)) input::mouse_delta_take();
+    if (game_mouse_off || (!playing && !g_external_mouse.load(std::memory_order_relaxed))) input::mouse_delta_take();
 
     if (st.log_status && now - st.last_status_ns > 1000 * kMs) {
         st.last_status_ns = now;
@@ -1582,8 +1602,8 @@ void keyboard_service() {
     // No frame-update hook: this service owns the pointer and the mouse camera.
     if (st.hook_update == 0) update_no_hook_mouse(now);
     if (st.window && !platform::relative_mouse()) {
-        const bool overlay_blocks = swkbd || (st.overlay && st.overlay->wants_cursor());
-        platform::set_cursor_visible(!should_autohide_fullscreen_cursor(now, overlay_blocks));
+        const bool keep_visible = swkbd || (st.overlay && st.overlay->wants_cursor()) || g_game_mouse_disabled.load(std::memory_order_relaxed);
+        platform::set_cursor_visible(!should_autohide_fullscreen_cursor(now, keep_visible));
     }
     if (swkbd) {
         poll_pads(now);
@@ -2129,6 +2149,15 @@ void set_external_mouse_capture(bool on) {
     const bool was = g_external_mouse.exchange(on, std::memory_order_relaxed);
     // Hand the pointer back cleanly on the way out: the caller captures it again on its own terms.
     if (was && !on && platform::relative_mouse()) platform::set_relative_mouse(false);
+}
+
+void set_game_mouse_disabled(bool on) {
+    const bool was = g_game_mouse_disabled.exchange(on, std::memory_order_relaxed);
+    if (was != on) NXLOG_I(kTag, "game mouse controls %s", on ? "disabled (main window)" : "enabled");
+}
+
+bool game_mouse_disabled() {
+    return g_game_mouse_disabled.load(std::memory_order_relaxed);
 }
 
 void publish_raw_right_stick(float x, float y) {

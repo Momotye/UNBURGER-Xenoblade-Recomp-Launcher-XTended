@@ -67,6 +67,7 @@ bool running();
 //   right_click: right-click cancel (BtnB inside sub-modals only; never closes top-level MenuMapRoot)
 //   wheel_steps: +N wheel up (zoom in / list up), -N wheel down (zoom out / list down)
 void companion_on_mouse_pan(float dx_px, float dy_px, int client_w, int client_h);
+void companion_on_mouse_drag_state(bool dragging);
 void companion_on_mouse_click(float norm_x, float norm_y);
 void companion_on_mouse_right_click();
 void companion_on_mouse_wheel(int steps);

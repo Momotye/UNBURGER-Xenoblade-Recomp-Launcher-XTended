@@ -14,8 +14,11 @@
 //   - Replaces hid::InputSource with an isolated synthetic source (blocking physical pads/keyboard).
 //   - Auto-advances Title Screen ("ma9901" -> Continue) and opens MenuMapRoot (BtnMinus) on field.
 //   - Hooks MenuMap::move (0x7100823048 / 0x71007cc3b4 / 0x7100855f38), MenuMapRoot::~MenuMapRoot
-//     (0x71008667a8 / 0x7100866adc), Skip Travel UI confirm (0x71007e04f8), and ProbeMenu::move
-//     (0x710089c040) via nxrt::fn_register.
+//     (0x71008667a8 / 0x7100866adc), Skip Travel UI confirm (0x71007e04f8), ProbeMenu::move
+//     (0x710089c040), FooterGuideMenu::move (0x7100824f3c, hides the bottom button-guide overlay
+//     bar), SkipTravelBalloonMenu::onLoaded (0x7100894110), and BarracksBalloonMenu::onLoaded
+//     (0x710087a950, hides only the circular (A) button icon on skip travel balloons) via
+//     nxrt::fn_register; also hides the [L]/[R] prompts on the mc_Header tab bar.
 //   - Syncs CfGameFlag, FNetSave, Probe Inventory, Credits, and Miranium in-place, updates the
 //     player pin + arrow + camera view cone every frame, auto-switches map tabs on Primary zone
 //     transitions, toggles 3D G-buffer/shadow skipping while MenuMap is open, and translates Win32
@@ -79,18 +82,26 @@ constexpr uint64_t kAddrBattleInitFlag    = 0x7101e94620ULL;
 constexpr uint64_t kAddrEventActiveFlag   = 0x71027b55e0ULL;
 constexpr uint64_t kAddrMenuBridgePtr     = 0x71020c66a8ULL;
 constexpr uint64_t kAddrGotMapSwitchVtbl  = 0x7101e310f0ULL;
+constexpr uint64_t kAddrUiMgrPtr          = 0x7101e92cc0ULL;
+constexpr uint64_t kAddrStrRectTextHead   = 0x7101888389ULL;
+constexpr uint64_t kAddrStrRectBtn        = 0x710185a353ULL;  // "rect_Btn"
+constexpr uint64_t kAddrStrRectText       = 0x710185a259ULL;  // "rect_Text"
+constexpr uint64_t kAddrStrMcBtn          = 0x710186256eULL;  // "mc_Btn"
 
 // Indirectly dispatched guest functions hooked via nxrt::fn_register.
-constexpr uint64_t kFnPadManagerMove      = 0x71001e7d80ULL;
-constexpr uint64_t kFnPadManagerMoveThunkA= 0x71001e8b08ULL;
-constexpr uint64_t kFnPadManagerMoveThunkB= 0x71001e8b0cULL;
-constexpr uint64_t kFnMenuMapMoveMira     = 0x7100823048ULL;
-constexpr uint64_t kFnMenuMapMoveBase     = 0x71007cc3b4ULL;
-constexpr uint64_t kFnMenuMapMoveThunk    = 0x7100855f38ULL;
-constexpr uint64_t kFnMenuMapRootDtor     = 0x71008667a8ULL;
-constexpr uint64_t kFnMenuMapRootDtorDel  = 0x7100866adcULL;
-constexpr uint64_t kFnSkipTravelConfirmUI = 0x71007e04f8ULL;
-constexpr uint64_t kFnProbeMenuMove       = 0x710089c040ULL;
+constexpr uint64_t kFnPadManagerMove          = 0x71001e7d80ULL;
+constexpr uint64_t kFnPadManagerMoveThunkA    = 0x71001e8b08ULL;
+constexpr uint64_t kFnPadManagerMoveThunkB    = 0x71001e8b0cULL;
+constexpr uint64_t kFnMenuMapMoveMira         = 0x7100823048ULL;
+constexpr uint64_t kFnMenuMapMoveBase         = 0x71007cc3b4ULL;
+constexpr uint64_t kFnMenuMapMoveThunk        = 0x7100855f38ULL;
+constexpr uint64_t kFnMenuMapRootDtor         = 0x71008667a8ULL;
+constexpr uint64_t kFnMenuMapRootDtorDel      = 0x7100866adcULL;
+constexpr uint64_t kFnSkipTravelConfirmUI     = 0x71007e04f8ULL;
+constexpr uint64_t kFnProbeMenuMove           = 0x710089c040ULL;
+constexpr uint64_t kFnFooterGuideMove         = 0x7100824f3cULL;
+constexpr uint64_t kFnSkipTravelBalloonLoaded = 0x7100894110ULL;  // SkipTravelBalloonMenu::onLoaded
+constexpr uint64_t kFnBarracksBalloonLoaded   = 0x710087a950ULL;  // BarracksBalloonMenu::onLoaded
 
 // Helper guest functions invoked on the guest main thread via nxrt::dispatch_call.
 constexpr uint64_t kFnExecSkipTravelUI    = 0x710057b8d8ULL;
@@ -101,7 +112,10 @@ constexpr uint64_t kFnFnetSetSiteProbe    = 0x71003345d4ULL;
 constexpr uint64_t kFnFnetRecalcYields    = 0x7100333dc0ULL;
 constexpr uint64_t kFnMenuMapRefreshIcons = 0x71007ca240ULL;
 constexpr uint64_t kFnMenuMapInitPlayer   = 0x71007d04b8ULL;
+constexpr uint64_t kFnMapCamEvalZoom      = 0x710056ef08ULL;
 constexpr uint64_t kFnMapCamRegisterPin   = 0x710056fc24ULL;
+constexpr uint64_t kFnMapCamSetSnapEnabled= 0x710056fee0ULL;
+constexpr uint64_t kFnGetWorldZoneId      = 0x710057bd60ULL;
 constexpr uint64_t kFnPlayerConeSetYaw    = 0x7100691e58ULL;
 constexpr uint64_t kFnPlayerEdgeSetYaw    = 0x710068cc30ULL;
 constexpr uint64_t kFnPlayerEdgeSetVis    = 0x710068cbc8ULL;
@@ -114,6 +128,19 @@ constexpr uint64_t kFnGetMenuContext      = 0x71007b7934ULL;
 constexpr uint64_t kFnShowMenuErrorPopup  = 0x71009578a4ULL;
 constexpr uint64_t kFnIndoorMapCheck      = 0x710041b574ULL;
 constexpr uint64_t kFnIndoorMapProject    = 0x710041b638ULL;
+constexpr uint64_t kFnTabCtrlCanInteract  = 0x710068be84ULL;
+constexpr uint64_t kFnTabCtrlSetIndex     = 0x710060d030ULL;
+constexpr uint64_t kFnMenuMapPlaySe       = 0x710086b12cULL;
+constexpr uint64_t kFnUiHandleGetPane     = 0x7100577c50ULL;
+constexpr uint64_t kFnUiPaneFindChild     = 0x7100941920ULL;
+constexpr uint64_t kFnUiHandleFindSubComp     = 0x7100577ba0ULL;
+constexpr uint64_t kFnUiHandleCtor            = 0x71005778a0ULL;  // UiHandle::UiHandle(out, sub_comp, idx, name)
+constexpr uint64_t kFnUiHandleDtor            = 0x7100577a58ULL;  // UiHandle::~UiHandle(self)
+constexpr uint64_t kFnUiHandleSetVisible      = 0x7100577cc8ULL;  // UiHandle::setVisible(self, bool)
+constexpr uint64_t kFnUiHandleSetChildVisible = 0x7100577d1cULL;  // UiHandle::setChildVisible(self, name, bool)
+constexpr uint64_t kFnUiHandleIsVisible       = 0x7100577d84ULL;  // UiHandle::isVisible(self)
+constexpr uint64_t kFnUiPaneGetPos            = 0x7100a5a8c4ULL;  // UiPane::getPos(pane, float* out_x, float* out_y)
+constexpr uint64_t kFnUiPaneSetPos            = 0x7100a5a320ULL;  // UiPane::setPos(pane, float x, float y)
 
 constexpr size_t kMaxVeins = 144u;
 constexpr uint32_t kItemCatDataProbe = 0x1cu;
@@ -249,7 +276,10 @@ struct StateBridge {
     nxrt::GuestFn orig_map_root_dtor     = nullptr;
     nxrt::GuestFn orig_map_root_dtor_del = nullptr;
     nxrt::GuestFn orig_skip_confirm      = nullptr;
-    nxrt::GuestFn orig_probe_menu_move   = nullptr;
+    nxrt::GuestFn orig_probe_menu_move       = nullptr;
+    nxrt::GuestFn orig_footer_guide_move     = nullptr;
+    nxrt::GuestFn orig_skip_balloon_loaded   = nullptr;
+    nxrt::GuestFn orig_barracks_balloon_loaded = nullptr;
 
     // Primary Instance 1 state.
     uint32_t save_epoch = 0;
@@ -272,8 +302,11 @@ struct StateBridge {
     uint32_t companion_frames = 0;
     uint32_t field_ready_frames = 0;
     uint32_t last_auto_pulse_frame = 0;
+    bool initial_map_cat_synced = false;
     bool need_icon_refresh = false;
     bool player_pin_hidden = false;
+    PlayerFollowTracker follow_tracker{};
+    std::atomic<bool> mouse_dragging{false};
     CompanionBulkPayload companion_bulk_buf{};
 
     // Thread-safe mouse interaction queue (Win32 window thread -> Companion guest main thread).
@@ -344,6 +377,9 @@ void hook_menu_map_root_dtor(::Ctx* c);
 void hook_menu_map_root_dtor_del(::Ctx* c);
 void hook_skip_travel_confirm(::Ctx* c);
 void hook_probe_menu_move(::Ctx* c);
+void hook_footer_guide_move(::Ctx* c);
+void hook_skip_travel_balloon_loaded(::Ctx* c);
+void hook_barracks_balloon_loaded(::Ctx* c);
 
 void install_fn_hook(uint64_t addr, nxrt::GuestFn wrapper, nxrt::GuestFn* out_orig) {
     if (!out_orig) return;
@@ -384,6 +420,9 @@ bool try_install_dynamic_hooks() {
         install_fn_hook(kFnMenuMapRootDtorDel, &hook_menu_map_root_dtor_del, &g.orig_map_root_dtor_del);
         install_fn_hook(kFnSkipTravelConfirmUI, &hook_skip_travel_confirm, &g.orig_skip_confirm);
         install_fn_hook(kFnProbeMenuMove, &hook_probe_menu_move, &g.orig_probe_menu_move);
+        install_fn_hook(kFnFooterGuideMove, &hook_footer_guide_move, &g.orig_footer_guide_move);
+        install_fn_hook(kFnSkipTravelBalloonLoaded, &hook_skip_travel_balloon_loaded, &g.orig_skip_balloon_loaded);
+        install_fn_hook(kFnBarracksBalloonLoaded, &hook_barracks_balloon_loaded, &g.orig_barracks_balloon_loaded);
     }
 
     g.dyn_hooks_installed.store(true, std::memory_order_release);
@@ -860,9 +899,10 @@ void companion_mark_fn_widgets_dirty(uint64_t menu_map) {
     }
 }
 
-void companion_update_player_pin(StateBridge& g, ::Ctx* c, uint64_t menu_map, int32_t active_cat,
-                                 const CompanionTelemetry& t) {
-    if (!t.have_player || t.target_map_category <= 0) return;
+bool companion_update_player_pin(StateBridge& g, ::Ctx* c, uint64_t menu_map, int32_t active_cat,
+                                 const CompanionTelemetry& t, MenuMapPinCoords* out_coords) {
+    if (out_coords) *out_coords = {};
+    if (!t.have_player || t.target_map_category <= 0) return false;
 
     uint64_t pin_widget = 0;
     guest_read(menu_map + 0x800ULL, &pin_widget);
@@ -888,7 +928,7 @@ void companion_update_player_pin(StateBridge& g, ::Ctx* c, uint64_t menu_map, in
             }
             g.player_pin_hidden = true;
         }
-        return;
+        return false;
     }
 
     // Lazily spawn the player pin widget on this MenuMap if Companion's dummy body wasn't in this area.
@@ -907,7 +947,7 @@ void companion_update_player_pin(StateBridge& g, ::Ctx* c, uint64_t menu_map, in
         *c = saved;
         guest_read(menu_map + 0x800ULL, &pin_widget);
         g.player_pin_hidden = false;
-        if (pin_widget == 0) return;
+        if (pin_widget == 0) return false;
     } else if (g.player_pin_hidden) {
         uint64_t vtbl = 0, fn_vis = 0;
         if (guest_read(pin_widget, &vtbl) && guest_read(vtbl + 0x10ULL, &fn_vis) && fn_vis != 0) {
@@ -930,7 +970,7 @@ void companion_update_player_pin(StateBridge& g, ::Ctx* c, uint64_t menu_map, in
         !guest_read(menu_map + 0xb4ULL, &world_off_z) ||
         !guest_read(menu_map + 0x520ULL, &cam_scale_x) ||
         !guest_read(menu_map + 0x524ULL, &cam_scale_y)) {
-        return;
+        return false;
     }
     guest_read(menu_map + 0x79cULL, &pin_scale);
     if (!std::isfinite(pin_scale) || std::fabs(pin_scale) < 1e-4f) pin_scale = 1.f;
@@ -939,8 +979,9 @@ void companion_update_player_pin(StateBridge& g, ::Ctx* c, uint64_t menu_map, in
     if (!compute_menu_map_pin_coords(t.player_x, t.player_z, map_span_x, map_span_y,
                                      world_span_x, world_span_z, world_off_x, world_off_z,
                                      cam_scale_x * pin_scale, cam_scale_y * pin_scale, &coords)) {
-        return;
+        return false;
     }
+    if (out_coords) *out_coords = coords;
 
     guest_write(menu_map + 0x780ULL, coords.map_x);
     guest_write(menu_map + 0x784ULL, coords.map_y);
@@ -1043,9 +1084,342 @@ void companion_update_player_pin(StateBridge& g, ::Ctx* c, uint64_t menu_map, in
                 map_span_x, map_span_y, cam_scale_x, cam_scale_y,
                 t.player_x, t.player_z, t.player_yaw_deg);
     }
+    return true;
 }
 
-void companion_apply_mouse_inputs(StateBridge& g, ::Ctx* c, uint64_t menu_map, bool submodal_open) {
+bool companion_switch_menu_map_category(StateBridge& g, ::Ctx* c, uint64_t root,
+                                        int32_t target_cat, uint32_t zone_hint, int32_t zoom_idx) {
+    if (root == 0 || target_cat < 1 || target_cat > 4) return false;
+    uint8_t root_ready = 0, root_busy = 1, switch_locked = 0;
+    guest_read(root + 0x139ULL, &root_ready);
+    guest_read(root + 0x13aULL, &root_busy);
+    guest_read(root + 0x141ULL, &switch_locked);
+    if (root_ready == 0 || root_busy != 0 || switch_locked != 0) return false;
+
+    uint64_t vtbl_base = 0;
+    if (!guest_read(kAddrGotMapSwitchVtbl, &vtbl_base) || vtbl_base == 0) return false;
+
+    const int32_t clamped_zoom = std::clamp(zoom_idx, 0, 1);
+    const ::Ctx saved = *c;
+    const uint64_t scratch = (c->x[31] - 64ULL) & ~15ULL;
+    bool switched = false;
+    if (nxrt::mem::is_mapped(scratch, 48)) {
+        uint8_t zero[48]{};
+        guest_write_bytes(scratch, zero, sizeof zero);
+        guest_write<uint64_t>(scratch + 0x00ULL, vtbl_base + 0x10ULL);
+        guest_write<int32_t>(scratch + 0x08ULL, target_cat);
+        guest_write<uint32_t>(scratch + 0x0cULL, zone_hint);
+        guest_write<int32_t>(scratch + 0x20ULL, clamped_zoom);
+        guest_write<uint8_t>(scratch + 0x24ULL, 1u);
+        c->x[31] = scratch;
+        c->x[0] = root;
+        c->x[1] = scratch;
+        nxrt::dispatch_call(c, kFnMenuMapSwitchCat);
+        switched = true;
+    }
+    *c = saved;
+    if (switched) {
+        g.need_icon_refresh = true;
+        g.initial_map_cat_synced = true;
+    }
+    return switched;
+}
+
+// Checks whether a zoomed map click (click_map_x, click_map_y) falls inside any selectable non-player
+// pin registered in MapCamera2D (matching FUN_710056e4a0's pin hit-radius test).
+bool companion_click_hits_selectable_pin(uint64_t menu_map, float span_x, float span_y,
+                                         float click_map_x, float click_map_y, float cur_zoom) {
+    uint64_t vec_begin = 0, vec_end = 0;
+    if (!guest_read(menu_map + 0x620ULL, &vec_begin) ||
+        !guest_read(menu_map + 0x628ULL, &vec_end) ||
+        vec_begin == 0 || vec_end <= vec_begin) {
+        return false;
+    }
+    const uint64_t count = (vec_end - vec_begin) >> 6;
+    if (count == 0 || count > 2048ULL) return false;
+
+    int32_t player_pin_id = 0;
+    guest_read(menu_map + 0x7c4ULL, &player_pin_id);
+
+    float reticle_w = 0.f;
+    guest_read(menu_map + 0x500ULL + 0xf0ULL, &reticle_w);
+    if (!std::isfinite(reticle_w) || reticle_w < 0.f) reticle_w = 0.f;
+
+    for (uint64_t i = 0; i < count; ++i) {
+        const uint64_t cand = vec_begin + i * 0x40ULL;
+        uint8_t selectable = 0;
+        int32_t cand_id = 0;
+        if (!guest_read(cand + 0x14ULL, &selectable) || selectable == 0) continue;
+        if (!guest_read(cand + 0x30ULL, &cand_id) || cand_id <= 0 || cand_id == player_pin_id) continue;
+
+        float pin_nx = 0.f, pin_ny = 0.f, pin_rad = 0.f;
+        if (!guest_read(cand + 0x00ULL, &pin_nx) ||
+            !guest_read(cand + 0x04ULL, &pin_ny) ||
+            !guest_read(cand + 0x10ULL, &pin_rad)) {
+            continue;
+        }
+        if (!std::isfinite(pin_nx) || !std::isfinite(pin_ny)) continue;
+        if (!std::isfinite(pin_rad) || pin_rad < 0.f) pin_rad = 0.f;
+
+        const float dx = (pin_nx * span_x - click_map_x) * cur_zoom;
+        const float dy = (pin_ny * span_y - click_map_y) * cur_zoom;
+        const float hit_r = std::max(18.0f, reticle_w * 0.5f + cur_zoom * pin_rad);
+        if (std::isfinite(dx) && std::isfinite(dy) && (dx * dx + dy * dy) <= hit_r * hit_r) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool companion_read_ui_pane_rect(uint64_t pane, UiNormRect* out_rect,
+                                 float* out_ax, float* out_ay,
+                                 bool* out_has_leaf_size) {
+    if (out_has_leaf_size) *out_has_leaf_size = false;
+    if (pane == 0 || !out_rect) return false;
+    uint8_t buf_idx = 0;
+    uint8_t proj_idx = 0;
+    if (!guest_read(pane + 234ULL, &buf_idx) || buf_idx >= 2u) return false;
+    if (!guest_read(pane + 239ULL, &proj_idx) || proj_idx >= 16u) return false;
+
+    int16_t raw_w = 0;
+    int16_t raw_h = 0;
+    guest_read(pane + 484ULL, &raw_w);
+    guest_read(pane + 486ULL, &raw_h);
+
+    float world_mtx[16]{};
+    if (!guest_read_bytes(pane + 64ULL + static_cast<uint64_t>(buf_idx) * 64ULL,
+                          world_mtx, sizeof world_mtx)) {
+        return false;
+    }
+
+    uint64_t ui_mgr = 0;
+    uint64_t proj_base = 0;
+    if (!guest_read(kAddrUiMgrPtr, &ui_mgr) || ui_mgr == 0) return false;
+    if (!guest_read(ui_mgr + 72ULL, &proj_base) || proj_base == 0) return false;
+
+    float proj_mtx[16]{};
+    if (!guest_read_bytes(proj_base + 1488ULL + static_cast<uint64_t>(proj_idx) * 64ULL,
+                          proj_mtx, sizeof proj_mtx)) {
+        return false;
+    }
+    float ax = 0.f, ay = 0.f;
+    if (!project_ui_pane_quad_to_norm_rect(world_mtx, proj_mtx, out_rect, &ax, &ay)) {
+        return false;
+    }
+    if (out_ax) *out_ax = ax;
+    if (out_ay) *out_ay = ay;
+
+    const float rw = out_rect->x_max - out_rect->x_min;
+    const float rh = out_rect->y_max - out_rect->y_min;
+    const bool has_leaf_size = (raw_w > 0 && raw_h > 0 &&
+                                rw >= 0.02f && rw <= 0.35f &&
+                                rh >= 0.01f && rh <= 0.15f);
+    if (out_has_leaf_size) *out_has_leaf_size = has_leaf_size;
+    // Container MovieClips have unit scale in NDC world_mtx, so projecting [0,1]^2 produces a
+    // half-screen rect. Collapse to anchor so callers use rect_TextHead or anchor-midpoint fallback.
+    if (!has_leaf_size) {
+        *out_rect = {ax, ay, ax, ay};
+    }
+    return true;
+}
+
+int32_t companion_hit_test_header_tabs(::Ctx* c, uint64_t root, float norm_x, float norm_y) {
+    if (root == 0) return -1;
+    uint64_t tab_ctrl = 0;
+    if (!guest_read(root + 0x6a0ULL, &tab_ctrl) || tab_ctrl == 0) {
+        NXLOG_I(kTag, "header click (%.3f,%.3f): tab_ctrl is null", norm_x, norm_y);
+        return -1;
+    }
+
+    uint32_t tab_count = 0;
+    if (!guest_read(tab_ctrl + 0x18ULL, &tab_count) || tab_count < 1u || tab_count > 8u) {
+        NXLOG_I(kTag, "header click (%.3f,%.3f): invalid tab_count=%u", norm_x, norm_y, tab_count);
+        return -1;
+    }
+
+    uint64_t vtbl = 0;
+    uint64_t get_item_fn = 0;
+    const bool have_vtable = guest_read(tab_ctrl + 0x00ULL, &vtbl) && vtbl != 0 &&
+                             guest_read(vtbl + 0x10ULL, &get_item_fn) && get_item_fn != 0;
+
+    UiNormRect rects[8]{};
+    float anchor_x[8]{};
+    float anchor_y[8]{};
+    bool all_panes_ok = have_vtable;
+    for (uint32_t i = 0; have_vtable && i < tab_count; ++i) {
+        uint64_t item = 0;
+        {
+            const ::Ctx saved = *c;
+            c->x[0] = tab_ctrl;
+            c->x[1] = static_cast<uint64_t>(i);
+            nxrt::dispatch_call(c, get_item_fn);
+            item = c->x[0];
+            *c = saved;
+        }
+        if (item == 0) {
+            all_panes_ok = false;
+            break;
+        }
+
+        uint64_t mc_pane = 0;
+        {
+            const ::Ctx saved = *c;
+            c->x[0] = item + 0x20ULL;
+            nxrt::dispatch_call(c, kFnUiHandleGetPane);
+            mc_pane = c->x[0];
+            *c = saved;
+        }
+        if (mc_pane == 0) {
+            all_panes_ok = false;
+            break;
+        }
+
+        UiNormRect r{};
+        float ax = 0.f, ay = 0.f;
+        bool has_leaf_size = false;
+        if (!companion_read_ui_pane_rect(mc_pane, &r, &ax, &ay, &has_leaf_size)) {
+            all_panes_ok = false;
+            break;
+        }
+
+        // Container MovieClips lack leaf quad dimensions; try child/sub-component rect_TextHead.
+        if (!has_leaf_size) {
+            uint64_t text_pane = 0;
+            {
+                const ::Ctx saved = *c;
+                c->x[0] = mc_pane;
+                c->x[1] = kAddrStrRectTextHead;
+                nxrt::dispatch_call(c, kFnUiPaneFindChild);
+                text_pane = c->x[0];
+                *c = saved;
+            }
+            if (text_pane == 0) {
+                uint64_t sub_comp = 0;
+                {
+                    const ::Ctx saved = *c;
+                    c->x[0] = item + 0x38ULL;
+                    c->x[1] = kAddrStrRectTextHead;
+                    nxrt::dispatch_call(c, kFnUiHandleFindSubComp);
+                    sub_comp = c->x[0];
+                    *c = saved;
+                }
+                if (sub_comp != 0) {
+                    guest_read(sub_comp + 56ULL, &text_pane);
+                }
+            }
+            if (text_pane != 0) {
+                UiNormRect tr{};
+                float tax = 0.f, tay = 0.f;
+                bool t_leaf = false;
+                if (companion_read_ui_pane_rect(text_pane, &tr, &tax, &tay, &t_leaf) && t_leaf) {
+                    r = tr;
+                    ax = tax;
+                    ay = tay;
+                }
+            }
+        }
+
+        rects[i] = r;
+        anchor_x[i] = ax;
+        anchor_y[i] = ay;
+    }
+
+    if (!all_panes_ok) {
+        if (tab_count != 3u) return -1;
+        std::memset(rects, 0, sizeof rects);
+        std::memset(anchor_x, 0, sizeof anchor_x);
+        std::memset(anchor_y, 0, sizeof anchor_y);
+    }
+    const int32_t hit = hit_test_menu_map_tabs(norm_x, norm_y, rects, anchor_x, anchor_y,
+                                               static_cast<int32_t>(tab_count));
+    char diag[512]{};
+    int pos = std::snprintf(diag, sizeof diag, "header click (%.3f,%.3f) tabs=%u hit=%d",
+                            norm_x, norm_y, tab_count, hit);
+    for (uint32_t i = 0; i < tab_count && pos > 0 && static_cast<size_t>(pos) < sizeof diag; ++i) {
+        pos += std::snprintf(diag + pos, sizeof diag - static_cast<size_t>(pos),
+                             " [%u:a=(%.3f,%.3f) r=(%.3f..%.3f,%.3f..%.3f)]",
+                             i, anchor_x[i], anchor_y[i],
+                             rects[i].x_min, rects[i].x_max, rects[i].y_min, rects[i].y_max);
+    }
+    NXLOG_I(kTag, "%s", diag);
+    return hit;
+}
+
+bool companion_select_map_tab(::Ctx* c, uint64_t root, int32_t target_tab_idx) {
+    if (root == 0) return false;
+    uint64_t tab_ctrl = 0;
+    if (!guest_read(root + 0x6a0ULL, &tab_ctrl) || tab_ctrl == 0) {
+        NXLOG_I(kTag, "Companion tab select %d skipped: tab_ctrl is null", target_tab_idx);
+        return false;
+    }
+
+    bool can_interact = false;
+    {
+        const ::Ctx saved = *c;
+        c->x[0] = tab_ctrl;
+        nxrt::dispatch_call(c, kFnTabCtrlCanInteract);
+        can_interact = (c->x[0] & 1ULL) != 0;
+        *c = saved;
+    }
+    if (!can_interact) {
+        NXLOG_I(kTag, "Companion tab select %d blocked: tabCtrlCanInteract returned false", target_tab_idx);
+        return false;
+    }
+
+    uint32_t tab_count = 0;
+    int32_t cur_idx = -1;
+    if (!guest_read(tab_ctrl + 0x18ULL, &tab_count)) return false;
+    guest_read(tab_ctrl + 0x0cULL, &cur_idx);
+    if (target_tab_idx < 0 || static_cast<uint32_t>(target_tab_idx) >= tab_count) return false;
+    if (cur_idx == target_tab_idx) return true;
+
+    bool selected = false;
+    {
+        const ::Ctx saved = *c;
+        c->x[0] = tab_ctrl;
+        c->x[1] = static_cast<uint64_t>(static_cast<uint32_t>(target_tab_idx));
+        c->x[2] = 0ULL;
+        nxrt::dispatch_call(c, kFnTabCtrlSetIndex);
+        selected = (c->x[0] & 1ULL) != 0;
+        *c = saved;
+    }
+    if (selected) {
+        const ::Ctx saved = *c;
+        c->x[0] = 5ULL;
+        nxrt::dispatch_call(c, kFnMenuMapPlaySe);
+        *c = saved;
+        NXLOG_I(kTag, "Companion switched map tab directly: %d -> %d", cur_idx, target_tab_idx);
+        return true;
+    }
+    NXLOG_I(kTag, "Companion tab %d is disabled/locked (setSelectedIndex returned false, staying on %d)",
+            target_tab_idx, cur_idx);
+    return false;
+}
+
+void companion_hide_header_lr_prompts(::Ctx* c, uint64_t root) {
+    if (root == 0) return;
+    uint64_t tab_ctrl = 0;
+    if (!guest_read(root + 0x6a0ULL, &tab_ctrl) || tab_ctrl == 0) return;
+
+    const uint64_t handles[2] = {
+        tab_ctrl + 0x390ULL,  // mc_IconButtonR ([R])
+        tab_ctrl + 0x3a0ULL,  // mc_IconButtonL ([L])
+    };
+    for (uint64_t h_addr : handles) {
+        const ::Ctx saved = *c;
+        c->x[0] = h_addr;
+        nxrt::dispatch_call(c, kFnUiHandleIsVisible);
+        if ((c->x[0] & 1ULL) != 0) {
+            c->x[0] = h_addr;
+            c->x[1] = 0ULL;
+            nxrt::dispatch_call(c, kFnUiHandleSetVisible);
+        }
+        *c = saved;
+    }
+}
+
+bool companion_apply_mouse_inputs(StateBridge& g, ::Ctx* c, uint64_t menu_map, uint64_t root,
+                                  int32_t active_cat, bool submodal_open, uint64_t now_ms) {
     float pan_dx = 0.f, pan_dy = 0.f;
     int client_w = 1280, client_h = 720;
     int wheel = 0;
@@ -1091,20 +1465,26 @@ void companion_apply_mouse_inputs(StateBridge& g, ::Ctx* c, uint64_t menu_map, b
     if (have_cam) {
         guest_read(inner + 0x200ULL, &margin_x);
         guest_read(inner + 0x204ULL, &margin_y);
+        float zoom_t = 1.f;
+        if (guest_read(inner + 0x70ULL, &zoom_t) && zoom_t < 1.f) {
+            const ::Ctx saved = *c;
+            c->x[0] = inner;
+            nxrt::dispatch_call(c, kFnMapCamEvalZoom);
+            float eval_zoom = 0.f;
+            std::memcpy(&eval_zoom, &c->v[0], sizeof eval_zoom);
+            *c = saved;
+            if (std::isfinite(eval_zoom) && eval_zoom > 1e-3f) {
+                zoom = eval_zoom;
+            }
+        }
     }
 
     auto clamp_cam_norm = [&](float& nx, float& ny) {
-        const float lo_x = std::max(min_x, margin_x);
-        const float hi_x = std::min(min_x + 1.0f, 1.0f - margin_x);
-        const float lo_y = std::max(min_y, margin_y);
-        const float hi_y = std::min(min_y + 1.0f, 1.0f - margin_y);
-        if (hi_x >= lo_x) nx = std::clamp(nx, lo_x, hi_x);
-        else nx = std::clamp(nx, 0.f, 1.f);
-        if (hi_y >= lo_y) ny = std::clamp(ny, lo_y, hi_y);
-        else ny = std::clamp(ny, 0.f, 1.f);
+        clamp_menu_map_camera_norm(nx, ny, min_x, min_y, margin_x, margin_y);
     };
 
     if (!submodal_open && have_cam && (std::fabs(pan_dx) > 0.01f || std::fabs(pan_dy) > 0.01f)) {
+        g.follow_tracker.note_manual_camera_interaction(now_ms);
         float cur_nx = 0.5f, cur_ny = 0.5f;
         guest_read(inner + 0x110ULL, &cur_nx);
         guest_read(inner + 0x114ULL, &cur_ny);
@@ -1157,27 +1537,98 @@ void companion_apply_mouse_inputs(StateBridge& g, ::Ctx* c, uint64_t menu_map, b
     if (lclick.valid) {
         if (submodal_open) {
             if (g.input_src) g.input_src->enqueue_pulse(nxrt::hid::btn(nxrt::hid::kBtnA));
-        } else if (lclick.norm_y < 0.085f) {
-            // Top MenuMapRoot header bar hotzones: L/R mode tabs on the left, Select Area (Y) on the right.
-            if (g.input_src) {
-                if (lclick.norm_x < 0.20f) {
-                    g.input_src->enqueue_pulse(nxrt::hid::btn(nxrt::hid::kBtnL));
-                } else if (lclick.norm_x < 0.45f) {
-                    g.input_src->enqueue_pulse(nxrt::hid::btn(nxrt::hid::kBtnR));
-                } else if (lclick.norm_x > 0.78f) {
+        } else if (root != 0 && lclick.norm_y < 0.14f) {
+            // Direct hit-test against MenuMapRoot's header tab widgets (mc_IconTop01..03).
+            const int32_t hit_tab = companion_hit_test_header_tabs(c, root, lclick.norm_x, lclick.norm_y);
+            if (hit_tab >= 0) {
+                companion_select_map_tab(c, root, hit_tab);
+                return true;
+            }
+            if (lclick.norm_y < 0.085f) {
+                if (lclick.norm_x > 0.78f && g.input_src) {
                     g.input_src->enqueue_pulse(nxrt::hid::btn(nxrt::hid::kBtnY));
                 }
+                return true;
             }
+        } else if (lclick.norm_y < 0.085f) {
+            if (lclick.norm_x > 0.78f && g.input_src) {
+                g.input_src->enqueue_pulse(nxrt::hid::btn(nxrt::hid::kBtnY));
+            }
+            return true;
         } else if (have_cam) {
+            float cur_nx = 0.5f, cur_ny = 0.5f;
+            guest_read(inner + 0x110ULL, &cur_nx);
+            guest_read(inner + 0x114ULL, &cur_ny);
+
+            // Mira <-> New LA click navigation:
+            //   - On Mira: clicking inside NLA (~ X: -4.55, Y: 1.00) swaps into the NLA map.
+            //   - On New LA: clicking outside NLA (and off any selectable NLA pin) returns to Mira.
+            if ((active_cat == static_cast<int32_t>(MapCategory::Mira) ||
+                 active_cat == static_cast<int32_t>(MapCategory::NewLA)) &&
+                root != 0) {
+                float map_span_x = 0.f, map_span_y = 0.f, world_span_x = 0.f, world_span_z = 0.f;
+                float world_off_x = 0.f, world_off_z = 0.f;
+                MenuMapClickWorldCoords click_world{};
+                if (guest_read(menu_map + 0x90ULL, &map_span_x) &&
+                    guest_read(menu_map + 0x94ULL, &map_span_y) &&
+                    guest_read(menu_map + 0xa0ULL, &world_span_x) &&
+                    guest_read(menu_map + 0xa4ULL, &world_span_z) &&
+                    guest_read(menu_map + 0xb0ULL, &world_off_x) &&
+                    guest_read(menu_map + 0xb4ULL, &world_off_z) &&
+                    compute_menu_map_click_world_coords(
+                        lclick.norm_x, lclick.norm_y, canvas_w, canvas_h, span_x, span_y,
+                        cur_nx, cur_ny, zoom, map_span_x, map_span_y,
+                        world_span_x, world_span_z, world_off_x, world_off_z, &click_world)) {
+                    uint32_t hit_zone = 0;
+                    const ::Ctx saved = *c;
+                    const uint64_t scratch = (c->x[31] - 32ULL) & ~15ULL;
+                    if (nxrt::mem::is_mapped(scratch, 16)) {
+                        const float world_pos[3] = {click_world.world_x, 0.f, click_world.world_z};
+                        guest_write_bytes(scratch, world_pos, sizeof world_pos);
+                        c->x[31] = scratch;
+                        c->x[0] = scratch;
+                        nxrt::dispatch_call(c, kFnGetWorldZoneId);
+                        hit_zone = static_cast<uint32_t>(c->x[0] & 0xffULL);
+                    }
+                    *c = saved;
+
+                    if (active_cat == static_cast<int32_t>(MapCategory::Mira)) {
+                        if (is_mira_click_inside_nla(hit_zone, click_world.world_x, click_world.world_z)) {
+                            const uint32_t nla_zone_hint = is_nla_zone_id(hit_zone) ? hit_zone : 13u;
+                            if (companion_switch_menu_map_category(
+                                    g, c, root, static_cast<int32_t>(MapCategory::NewLA),
+                                    nla_zone_hint, /*zoom_idx=*/0)) {
+                                NXLOG_I(kTag,
+                                        "Companion clicked NLA on Mira (world=(%.1f,%.1f) zone=%u) -> switched to New LA map",
+                                        click_world.world_x, click_world.world_z, nla_zone_hint);
+                                return true;
+                            }
+                        }
+                    } else {
+                        const bool hits_pin = companion_click_hits_selectable_pin(
+                            menu_map, span_x, span_y, click_world.map_x, click_world.map_y, zoom);
+                        if (is_nla_map_click_outside_nla(
+                                hit_zone, click_world.world_x, click_world.world_z, hits_pin)) {
+                            if (companion_switch_menu_map_category(
+                                    g, c, root, static_cast<int32_t>(MapCategory::Mira),
+                                    /*zone_hint=*/2u, /*zoom_idx=*/0)) {
+                                NXLOG_I(kTag,
+                                        "Companion clicked outside NLA (world=(%.1f,%.1f) zone=%u) -> returned to Mira map",
+                                        click_world.world_x, click_world.world_z, hit_zone);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            g.follow_tracker.note_manual_camera_interaction(now_ms);
             const float click_sx = lclick.norm_x * canvas_w;
             const float click_sy = lclick.norm_y * canvas_h;
             const float off_sx = click_sx - 0.5f * canvas_w;
             const float off_sy = click_sy - 0.5f * canvas_h;
             const float dist_px = std::hypot(off_sx, off_sy);
 
-            float cur_nx = 0.5f, cur_ny = 0.5f;
-            guest_read(inner + 0x110ULL, &cur_nx);
-            guest_read(inner + 0x114ULL, &cur_ny);
             float new_nx = cur_nx + off_sx / (span_x * zoom);
             float new_ny = cur_ny + off_sy / (span_y * zoom);
             clamp_cam_norm(new_nx, new_ny);
@@ -1196,6 +1647,77 @@ void companion_apply_mouse_inputs(StateBridge& g, ::Ctx* c, uint64_t menu_map, b
             }
         }
     }
+    return false;
+}
+
+void companion_apply_player_follow(StateBridge& g, ::Ctx* c, uint64_t menu_map, int32_t active_cat,
+                                   bool submodal_open, bool have_player_pin_coords,
+                                   const MenuMapPinCoords& player_coords,
+                                   const CompanionTelemetry& t, uint64_t now_ms) {
+    const uint64_t cam = menu_map + 0x4f0ULL;
+    const uint64_t inner = menu_map + 0x500ULL;
+
+    int32_t zoom_idx = 0;
+    float min_zoom = 1.f, max_zoom = 1.f, target_zoom = 1.f;
+    guest_read(menu_map + 0x140ULL, &zoom_idx);
+    guest_read(menu_map + 0x4e8ULL, &min_zoom);
+    guest_read(menu_map + 0x4ecULL, &max_zoom);
+    guest_read(inner + 0x60ULL, &target_zoom);
+
+    const bool fully_zoomed_out = is_menu_map_fully_zoomed_out(zoom_idx, target_zoom, min_zoom, max_zoom);
+    const bool mouse_dragging = g.mouse_dragging.load(std::memory_order_acquire);
+    const bool active_cat_matches = have_player_pin_coords && (active_cat == t.target_map_category);
+
+    if (!g.follow_tracker.should_follow(active_cat_matches, submodal_open, fully_zoomed_out,
+                                        mouse_dragging, now_ms)) {
+        return;
+    }
+
+    float canvas_w = 0.f, canvas_h = 0.f, span_x = 0.f, span_y = 0.f;
+    float min_x = 0.f, min_y = 0.f, margin_x = 0.f, margin_y = 0.f;
+    if (!guest_read(inner + 0x10ULL, &canvas_w) ||
+        !guest_read(inner + 0x14ULL, &canvas_h) ||
+        !guest_read(inner + 0x20ULL, &span_x) ||
+        !guest_read(inner + 0x24ULL, &span_y) ||
+        !guest_read(inner + 0x30ULL, &min_x) ||
+        !guest_read(inner + 0x34ULL, &min_y) ||
+        canvas_w <= 64.f || canvas_h <= 64.f || span_x <= 1.f || span_y <= 1.f) {
+        return;
+    }
+    guest_read(inner + 0x200ULL, &margin_x);
+    guest_read(inner + 0x204ULL, &margin_y);
+
+    float target_nx = player_coords.norm_x;
+    float target_ny = player_coords.norm_y;
+    if (!std::isfinite(target_nx) || !std::isfinite(target_ny)) return;
+    clamp_menu_map_camera_norm(target_nx, target_ny, min_x, min_y, margin_x, margin_y);
+
+    // Dismiss any previously snapped pin tooltip cleanly via MapCamera2D::setSnapEnabled(0, 1)
+    // and re-enable snap eligibility (cam + 0x223) without triggering magnetic pull (inner + 0x211 = 0).
+    int32_t snapped_pin_idx = -1;
+    if (guest_read(inner + 0x140ULL, &snapped_pin_idx) && snapped_pin_idx >= 0) {
+        uint8_t prev_snap_enabled = 1u;
+        guest_read(cam + 0x223ULL, &prev_snap_enabled);
+        const ::Ctx saved = *c;
+        c->x[0] = cam;
+        c->x[1] = 0ULL;
+        c->x[2] = 1ULL;
+        nxrt::dispatch_call(c, kFnMapCamSetSnapEnabled);
+        *c = saved;
+        if (prev_snap_enabled != 0u) {
+            guest_write<uint8_t>(cam + 0x223ULL, prev_snap_enabled);
+        }
+    }
+
+    guest_write(inner + 0xb0ULL, target_nx);
+    guest_write(inner + 0xb4ULL, target_ny);
+    guest_write(inner + 0xc0ULL, target_nx);
+    guest_write(inner + 0xc4ULL, target_ny);
+    guest_write(inner + 0xd0ULL, 1.0f);
+    guest_write(inner + 0x110ULL, target_nx);
+    guest_write(inner + 0x114ULL, target_ny);
+    guest_write<uint8_t>(inner + 0x211ULL, 0u);
+    guest_write<uint8_t>(inner + 0x212ULL, 0u);
 }
 
 void companion_on_menu_map_move(StateBridge& g, ::Ctx* c, uint64_t menu_map) {
@@ -1205,6 +1727,9 @@ void companion_on_menu_map_move(StateBridge& g, ::Ctx* c, uint64_t menu_map) {
     uint64_t root = 0;
     guest_read(menu_map + 0xc0ULL, &root);
     g.active_menu_map_root = root;
+    if (root != 0) {
+        companion_hide_header_lr_prompts(c, root);
+    }
     if (first_open) {
         int32_t cat = 0, mode = 0;
         if (root != 0) guest_read(root + 0x144ULL, &cat);
@@ -1226,6 +1751,7 @@ void companion_on_menu_map_move(StateBridge& g, ::Ctx* c, uint64_t menu_map) {
         if (t.save_epoch != g.last_seen_save_epoch) {
             g.last_seen_save_epoch = t.save_epoch;
             g.last_primary_map_cat = t.target_map_category;
+            g.initial_map_cat_synced = false;
         }
         // Keep Companion's Credits, Miranium, and FrontierNav unlock stage live for ProbeMenu & header UI.
         guest_write(gd + 0x1b5ccULL, t.credits);
@@ -1286,43 +1812,60 @@ void companion_on_menu_map_move(StateBridge& g, ::Ctx* c, uint64_t menu_map) {
     if (have_telemetry && cfg.auto_switch_map != 0 && root != 0 && !submodal_open &&
         t.target_map_category >= 1 && t.target_map_category <= 4) {
         if (g.last_primary_map_cat == 0) g.last_primary_map_cat = t.target_map_category;
+        if (active_cat == t.target_map_category) {
+            g.initial_map_cat_synced = true;
+        }
         if (t.target_map_category != g.last_primary_map_cat ||
-            (g.companion_frames < 600u && active_cat != t.target_map_category)) {
-            uint8_t root_ready = 0, root_busy = 1;
-            guest_read(root + 0x139ULL, &root_ready);
-            guest_read(root + 0x13aULL, &root_busy);
-            if (root_ready != 0 && root_busy == 0 && active_cat != t.target_map_category) {
-                uint64_t vtbl_base = 0;
-                if (guest_read(kAddrGotMapSwitchVtbl, &vtbl_base) && vtbl_base != 0) {
-                    const ::Ctx saved = *c;
-                    const uint64_t scratch = (c->x[31] - 64ULL) & ~15ULL;
-                    if (nxrt::mem::is_mapped(scratch, 48)) {
-                        uint8_t zero[48]{};
-                        guest_write_bytes(scratch, zero, sizeof zero);
-                        guest_write<uint64_t>(scratch + 0x00ULL, vtbl_base + 0x10ULL);
-                        guest_write<int32_t>(scratch + 0x08ULL, t.target_map_category);
-                        c->x[31] = scratch;
-                        c->x[0] = root;
-                        c->x[1] = scratch;
-                        nxrt::dispatch_call(c, kFnMenuMapSwitchCat);
-                        active_cat = t.target_map_category;
-                        g.need_icon_refresh = true;
-                        NXLOG_I(kTag, "Companion auto-switched MenuMapRoot to category %d", active_cat);
-                    }
-                    *c = saved;
+            (!g.initial_map_cat_synced && active_cat != t.target_map_category)) {
+            if (active_cat != t.target_map_category) {
+                int32_t cur_zoom_idx = 0;
+                guest_read(menu_map + 0x140ULL, &cur_zoom_idx);
+                cur_zoom_idx = std::clamp(cur_zoom_idx, 0, 1);
+                if (companion_switch_menu_map_category(
+                        g, c, root, t.target_map_category, /*zone_hint=*/0u, cur_zoom_idx)) {
+                    g.last_primary_map_cat = t.target_map_category;
+                    NXLOG_I(kTag, "Companion auto-switched MenuMapRoot to category %d (zoom=%d)",
+                            t.target_map_category, cur_zoom_idx);
+                    // kFnMenuMapSwitchCat destroys the old MenuMap synchronously; wait for the new instance.
+                    return;
                 }
             }
-            g.last_primary_map_cat = t.target_map_category;
+            if (t.target_map_category != g.last_primary_map_cat) {
+                // Keep trying on subsequent frames if MenuMapRoot was temporarily busy during transition.
+                if (active_cat == t.target_map_category) {
+                    g.last_primary_map_cat = t.target_map_category;
+                }
+            }
         }
     }
 
+    const uint64_t now_ms = steady_ms();
+    g.follow_tracker.update(have_telemetry && t.have_player != 0,
+                            have_telemetry && t.in_cutscene != 0,
+                            t.save_epoch,
+                            t.target_map_category,
+                            t.player_x,
+                            t.player_z,
+                            now_ms);
+
     // Update player pin position, arrow yaw, and camera view cone every frame.
+    MenuMapPinCoords player_pin_coords{};
+    bool have_player_pin_coords = false;
     if (have_telemetry) {
-        companion_update_player_pin(g, c, menu_map, active_cat, t);
+        have_player_pin_coords =
+            companion_update_player_pin(g, c, menu_map, active_cat, t, &player_pin_coords);
     }
 
-    // Apply Win32 mouse pan, zoom, left-click, and right-click.
-    companion_apply_mouse_inputs(g, c, menu_map, submodal_open);
+    // Apply Win32 mouse pan, zoom, left-click (may swap Mira -> NLA), and right-click.
+    if (companion_apply_mouse_inputs(g, c, menu_map, root, active_cat, submodal_open, now_ms)) {
+        return;
+    }
+
+    // Keep the player arrow centered automatically while the player is moving (except when fully zoomed out).
+    if (have_telemetry) {
+        companion_apply_player_follow(g, c, menu_map, active_cat, submodal_open,
+                                      have_player_pin_coords, player_pin_coords, t, now_ms);
+    }
 }
 
 void companion_on_frame(StateBridge& g, ::Ctx* c) {
@@ -1365,6 +1908,7 @@ void companion_on_frame(StateBridge& g, ::Ctx* c) {
         g.active_menu_map = 0;
         g.active_menu_map_root = 0;
         g.field_ready_frames = 0;
+        g.initial_map_cat_synced = false;
         // Auto-advance Title Screen ("Press Any Button" -> "Continue") using gentle BtnA pulses.
         if (g.input_src && !g.input_src->busy() &&
             g.companion_frames - g.last_auto_pulse_frame >= 45u) {
@@ -1470,7 +2014,10 @@ void on_menu_map_root_closing(uint64_t root_ptr) {
     if (root_ptr == 0 || g.active_menu_map_root == 0 || root_ptr == g.active_menu_map_root) {
         g.active_menu_map = 0;
         g.active_menu_map_root = 0;
+        g.initial_map_cat_synced = false;
         g.player_pin_hidden = false;
+        g.follow_tracker.reset();
+        g.mouse_dragging.store(false, std::memory_order_release);
 #ifdef NXRT_WITH_GFX
         nxrt::nvn::set_companion_ui_only(false);
 #endif
@@ -1531,6 +2078,209 @@ void hook_probe_menu_move(::Ctx* c) {
             g.need_icon_refresh = true;
             NXLOG_I(kTag, "Companion forwarded InstallProbe(vein=%u, dp=%d, seq=%llu) to Primary",
                     vein_id, static_cast<int>(after_dp), static_cast<unsigned long long>(seq));
+        }
+    }
+}
+
+void hook_footer_guide_move(::Ctx* c) {
+    StateBridge& g = sb();
+    if (g.active.load(std::memory_order_relaxed) && g.is_companion && c->x[0] != 0) {
+        // Force FooterGuideMenu's visible flag (+0x2c) to 0 so orig_footer_guide_move routes
+        // through its native hide path (f_71006541cc) and hides the entire bottom overlay bar
+        // (Related Tips + controller button prompts) in Companion without mutating System Options.
+        guest_write<uint8_t>(c->x[0] + 0x2cULL, 0u);
+    }
+    if (g.orig_footer_guide_move) {
+        g.orig_footer_guide_move(c);
+    }
+}
+
+void companion_hide_balloon_a_icon(::Ctx* c, uint64_t balloon) {
+    if (balloon == 0) return;
+    const uint64_t mc_btn2 = balloon + 0x78ULL;  // Same offset in BalloonSkipTravel and BalloonBarracks.
+    const ::Ctx saved = *c;
+
+    // Hide "rect_Btn" inside mc_Btn2 while keeping "rect_Text" ("Skip Travel") visible.
+    c->x[0] = mc_btn2;
+    c->x[1] = kAddrStrRectBtn;
+    c->x[2] = 0ULL;
+    nxrt::dispatch_call(c, kFnUiHandleSetChildVisible);
+
+    // Also hide the embedded "rect_Btn" sub-component root and its "mc_Btn" child so
+    // timeline animations on mc_Btn2 cannot re-show the (A) icon.
+    c->x[0] = mc_btn2;
+    c->x[1] = kAddrStrRectBtn;
+    nxrt::dispatch_call(c, kFnUiHandleFindSubComp);
+    const uint64_t btn_sub = c->x[0];
+    if (btn_sub != 0) {
+        const uint64_t scratch = (saved.x[31] - 32ULL) & ~15ULL;
+        if (nxrt::mem::is_mapped(scratch, 16)) {
+            c->x[31] = scratch;
+            c->x[0] = scratch;
+            c->x[1] = btn_sub;
+            c->x[2] = 0ULL;
+            c->x[3] = 0ULL;
+            nxrt::dispatch_call(c, kFnUiHandleCtor);
+
+            c->x[31] = scratch;
+            c->x[0] = scratch;
+            c->x[1] = kAddrStrMcBtn;
+            c->x[2] = 0ULL;
+            nxrt::dispatch_call(c, kFnUiHandleSetChildVisible);
+
+            c->x[31] = scratch;
+            c->x[0] = scratch;
+            c->x[1] = 0ULL;
+            nxrt::dispatch_call(c, kFnUiHandleSetVisible);
+
+            c->x[31] = scratch;
+            c->x[0] = scratch;
+            nxrt::dispatch_call(c, kFnUiHandleDtor);
+        }
+    }
+
+    // Center "rect_Text" ("Skip Travel" / "Enter") horizontally now that (A) is hidden.
+    c->x[31] = saved.x[31];
+    c->x[0] = mc_btn2;
+    nxrt::dispatch_call(c, kFnUiHandleGetPane);
+    const uint64_t mc_btn2_pane = c->x[0];
+
+    c->x[31] = saved.x[31];
+    c->x[0] = mc_btn2;
+    c->x[1] = kAddrStrRectText;
+    nxrt::dispatch_call(c, kFnUiHandleFindSubComp);
+    const uint64_t text_sub = c->x[0];
+
+    uint64_t btn_pane = 0;
+    uint64_t text_pane = 0;
+    if (mc_btn2_pane != 0) {
+        c->x[31] = saved.x[31];
+        c->x[0] = mc_btn2_pane;
+        c->x[1] = kAddrStrRectBtn;
+        nxrt::dispatch_call(c, kFnUiPaneFindChild);
+        btn_pane = c->x[0];
+
+        c->x[31] = saved.x[31];
+        c->x[0] = mc_btn2_pane;
+        c->x[1] = kAddrStrRectText;
+        nxrt::dispatch_call(c, kFnUiPaneFindChild);
+        text_pane = c->x[0];
+    }
+    if (btn_pane == 0 && btn_sub != 0) {
+        guest_read(btn_sub + 56ULL, &btn_pane);
+    }
+    if (text_pane == 0 && text_sub != 0) {
+        guest_read(text_sub + 56ULL, &text_pane);
+    }
+
+    if (text_pane != 0) {
+        const uint64_t pos_scratch = (saved.x[31] - 32ULL) & ~15ULL;
+        if (nxrt::mem::is_mapped(pos_scratch, 16)) {
+            auto read_pane_pos = [&](uint64_t pane, float* out_x, float* out_y) -> bool {
+                c->x[31] = pos_scratch;
+                c->x[0] = pane;
+                c->x[1] = pos_scratch;
+                c->x[2] = pos_scratch + 4ULL;
+                nxrt::dispatch_call(c, kFnUiPaneGetPos);
+                return guest_read(pos_scratch, out_x) && guest_read(pos_scratch + 4ULL, out_y);
+            };
+
+            float text_x = 0.f, text_y = 0.f;
+            if (read_pane_pos(text_pane, &text_x, &text_y)) {
+                int16_t text_w = 0;
+                uint8_t text_pivot = 0;
+                guest_read(text_pane + 484ULL, &text_w);
+                if (text_w <= 0 && text_sub != 0) {
+                    uint64_t sub_root = 0;
+                    if (guest_read(text_sub + 56ULL, &sub_root) && sub_root != 0) {
+                        guest_read(sub_root + 484ULL, &text_w);
+                    }
+                }
+                guest_read(text_pane + 488ULL, &text_pivot);
+
+                float btn_x = 0.f, btn_y = 0.f;
+                int16_t btn_w = 0;
+                uint8_t btn_pivot = 0;
+                bool have_btn = false;
+                if (btn_pane != 0) {
+                    have_btn = read_pane_pos(btn_pane, &btn_x, &btn_y);
+                    guest_read(btn_pane + 484ULL, &btn_w);
+                    if (btn_w <= 0 && btn_sub != 0) {
+                        uint64_t sub_root = 0;
+                        if (guest_read(btn_sub + 56ULL, &sub_root) && sub_root != 0) {
+                            guest_read(sub_root + 484ULL, &btn_w);
+                        }
+                    }
+                    guest_read(btn_pane + 488ULL, &btn_pivot);
+                }
+
+                // Pivot 2 is center-anchored; pivots 0/1 are left-anchored (c_0029.cpp:44402).
+                const float btn_left = (btn_pivot == 2u)
+                                           ? (btn_x - 0.5f * static_cast<float>(btn_w))
+                                           : btn_x;
+                const float text_left = (text_pivot == 2u)
+                                            ? (text_x - 0.5f * static_cast<float>(text_w))
+                                            : text_x;
+                float delta_x = -17.25f;  // Fallback: exact 1080p shift measured from screenshot.
+                const float span = text_left - btn_left;
+                if (have_btn && std::isfinite(btn_left) && std::isfinite(text_left) &&
+                    span >= 16.0f && span <= 80.0f) {
+                    delta_x = -0.5f * span;
+                } else if (btn_w >= 12 && btn_w <= 64) {
+                    delta_x = -0.5f * (static_cast<float>(btn_w) + 6.0f);
+                }
+
+                const float new_text_x = text_x + delta_x;
+                c->x[31] = pos_scratch;
+                c->x[0] = text_pane;
+                std::memset(&c->v[0], 0, sizeof c->v[0]);
+                std::memcpy(&c->v[0], &new_text_x, sizeof(float));
+                std::memset(&c->v[1], 0, sizeof c->v[1]);
+                std::memcpy(&c->v[1], &text_y, sizeof(float));
+                nxrt::dispatch_call(c, kFnUiPaneSetPos);
+
+                static int s_center_logs = 0;
+                if (s_center_logs < 4) {
+                    ++s_center_logs;
+                    NXLOG_I(kTag,
+                            "Balloon text centered: btn_pane=0x%llx text_pane=0x%llx "
+                            "btn=(x=%.2f w=%d piv=%u) text=(x=%.2f w=%d piv=%u) dx=%.2f",
+                            static_cast<unsigned long long>(btn_pane),
+                            static_cast<unsigned long long>(text_pane),
+                            btn_x, static_cast<int>(btn_w), static_cast<unsigned>(btn_pivot),
+                            text_x, static_cast<int>(text_w), static_cast<unsigned>(text_pivot),
+                            delta_x);
+                }
+            }
+        }
+    }
+    *c = saved;
+}
+
+void hook_skip_travel_balloon_loaded(::Ctx* c) {
+    StateBridge& g = sb();
+    const uint64_t self = c->x[0];
+    if (g.orig_skip_balloon_loaded) {
+        g.orig_skip_balloon_loaded(c);
+    }
+    if (g.active.load(std::memory_order_relaxed) && g.is_companion && self != 0) {
+        uint64_t balloon = 0;
+        if (guest_read(self + 0x188ULL, &balloon) && balloon != 0) {
+            companion_hide_balloon_a_icon(c, balloon);
+        }
+    }
+}
+
+void hook_barracks_balloon_loaded(::Ctx* c) {
+    StateBridge& g = sb();
+    const uint64_t self = c->x[0];
+    if (g.orig_barracks_balloon_loaded) {
+        g.orig_barracks_balloon_loaded(c);
+    }
+    if (g.active.load(std::memory_order_relaxed) && g.is_companion && self != 0) {
+        uint64_t balloon = 0;
+        if (guest_read(self + 0x180ULL, &balloon) && balloon != 0) {
+            companion_hide_balloon_a_icon(c, balloon);
         }
     }
 }
@@ -1624,10 +2374,16 @@ void live_state_shutdown() {
     restore_fn_hook(kFnMenuMapRootDtorDel, &hook_menu_map_root_dtor_del, &g.orig_map_root_dtor_del);
     restore_fn_hook(kFnSkipTravelConfirmUI, &hook_skip_travel_confirm, &g.orig_skip_confirm);
     restore_fn_hook(kFnProbeMenuMove, &hook_probe_menu_move, &g.orig_probe_menu_move);
+    restore_fn_hook(kFnFooterGuideMove, &hook_footer_guide_move, &g.orig_footer_guide_move);
+    restore_fn_hook(kFnSkipTravelBalloonLoaded, &hook_skip_travel_balloon_loaded, &g.orig_skip_balloon_loaded);
+    restore_fn_hook(kFnBarracksBalloonLoaded, &hook_barracks_balloon_loaded, &g.orig_barracks_balloon_loaded);
     g.dyn_hooks_installed.store(false, std::memory_order_release);
 
     g.active_menu_map = 0;
     g.active_menu_map_root = 0;
+    g.initial_map_cat_synced = false;
+    g.follow_tracker.reset();
+    g.mouse_dragging.store(false, std::memory_order_release);
     g.shm = nullptr;
 }
 
@@ -1639,6 +2395,12 @@ void state_companion_mouse_pan(float dx_px, float dy_px, int client_w, int clien
     g.pan_dy_px += dy_px;
     if (client_w > 0) g.pan_client_w = client_w;
     if (client_h > 0) g.pan_client_h = client_h;
+}
+
+void state_companion_mouse_drag_state(bool dragging) {
+    StateBridge& g = sb();
+    if (!g.is_companion) return;
+    g.mouse_dragging.store(dragging, std::memory_order_release);
 }
 
 void state_companion_mouse_click(float norm_x, float norm_y) {

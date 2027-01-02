@@ -58,6 +58,7 @@ void stop() {}
 bool running() { return false; }
 
 void companion_on_mouse_pan(float, float, int, int) {}
+void companion_on_mouse_drag_state(bool) {}
 void companion_on_mouse_click(float, float) {}
 void companion_on_mouse_right_click() {}
 void companion_on_mouse_wheel(int) {}
@@ -399,6 +400,14 @@ void cleanup_temp_dir(const stdfs::path& dir) {
 
 // ---- Primary child process lifecycle ---------------------------------------------------------------
 
+void set_primary_game_mouse_disabled(bool disabled) {
+#ifdef NXRT_WITH_GFX
+    nxrt::play::set_game_mouse_disabled(disabled);
+#else
+    (void)disabled;
+#endif
+}
+
 void primary_terminate_child_locked(RuntimeController& r) {
     if (!r.child_process) return;
     if (r.shm) {
@@ -414,6 +423,7 @@ void primary_terminate_child_locked(RuntimeController& r) {
     r.child_process = nullptr;
     r.child_pid = 0;
     cleanup_temp_dir(r.temp_dir);
+    set_primary_game_mouse_disabled(false);
 
     if (r.shm) {
         const CompanionWindowConfig idle_cfg = to_shm_config(r.last_cfg, r.game_hwnd, /*want_quit=*/false);
@@ -432,6 +442,7 @@ bool primary_is_child_alive_locked(RuntimeController& r) {
     r.child_process = nullptr;
     r.child_pid = 0;
     cleanup_temp_dir(r.temp_dir);
+    set_primary_game_mouse_disabled(false);
     return false;
 }
 
@@ -537,6 +548,7 @@ bool primary_spawn_child_locked(RuntimeController& r) {
     CloseHandle(pi.hThread);
     r.child_process = pi.hProcess;
     r.child_pid = pi.dwProcessId;
+    set_primary_game_mouse_disabled(true);
     NXLOG_I(kTag, "Spawned FrontierNav companion process (pid=%lu, save=%s)",
             static_cast<unsigned long>(r.child_pid), path_to_utf8(temp_save_dir).c_str());
     return true;
@@ -647,11 +659,13 @@ LRESULT CALLBACK companion_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
             r.dragging = false;
             r.down_pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             r.last_pt = r.down_pt;
+            companion_on_mouse_drag_state(false);
             return 0;
         }
         case WM_MOUSEMOVE: {
             if (r.lbutton_down) {
                 if ((wparam & MK_LBUTTON) == 0) {
+                    if (r.dragging) companion_on_mouse_drag_state(false);
                     r.lbutton_down = false;
                     r.dragging = false;
                     return 0;
@@ -663,6 +677,7 @@ LRESULT CALLBACK companion_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
                     if (dist >= kDragThresholdPx) {
                         r.dragging = true;
                         r.last_pt = r.down_pt;
+                        companion_on_mouse_drag_state(true);
                     }
                 }
                 if (r.dragging) {
@@ -687,7 +702,9 @@ LRESULT CALLBACK companion_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
                 const bool was_drag = r.dragging;
                 r.lbutton_down = false;
                 r.dragging = false;
-                if (!was_drag) {
+                if (was_drag) {
+                    companion_on_mouse_drag_state(false);
+                } else {
                     const POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
                     RECT cr{};
                     GetClientRect(hwnd, &cr);
@@ -702,6 +719,12 @@ LRESULT CALLBACK companion_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
                 }
                 return 0;
             }
+            break;
+        }
+        case WM_CAPTURECHANGED: {
+            if (r.dragging) companion_on_mouse_drag_state(false);
+            r.lbutton_down = false;
+            r.dragging = false;
             break;
         }
         case WM_RBUTTONDOWN:
@@ -979,6 +1002,10 @@ bool running() {
 
 void companion_on_mouse_pan(float dx_px, float dy_px, int client_w, int client_h) {
     state_companion_mouse_pan(dx_px, dy_px, client_w, client_h);
+}
+
+void companion_on_mouse_drag_state(bool dragging) {
+    state_companion_mouse_drag_state(dragging);
 }
 
 void companion_on_mouse_click(float norm_x, float norm_y) {

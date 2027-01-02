@@ -160,23 +160,24 @@ impl HostDirs {
         }
         #[cfg(windows)]
         {
-            let known = windows_known::known_folders();
-            let appdata = std::env::var_os("APPDATA");
-            let local_appdata = std::env::var_os("LOCALAPPDATA");
-            let user_profile = std::env::var_os("USERPROFILE");
+            let portable_root = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(crate::proton_manager::PORTABLE_DIR);
+            let portable_config = portable_root.join("config").into_os_string();
+            let portable_data = portable_root.join("data").into_os_string();
+            let portable_home = portable_root.into_os_string();
             let config_override = std::env::var_os(CONFIG_DIR_ENV);
             let data_override = std::env::var_os(DATA_DIR_ENV);
             let cache_override = std::env::var_os(CACHE_DIR_ENV);
             let state_override = std::env::var_os(STATE_DIR_ENV);
             let env = HostEnv {
-                appdata: appdata.as_deref(),
-                local_appdata: local_appdata.as_deref(),
-                user_profile: user_profile.as_deref(),
-                known: KnownFolders {
-                    roaming_app_data: known.roaming.as_deref(),
-                    local_app_data: known.local.as_deref(),
-                    profile: known.profile.as_deref(),
-                },
+                appdata: Some(portable_config.as_os_str()),
+                local_appdata: Some(portable_data.as_os_str()),
+                user_profile: Some(portable_home.as_os_str()),
+                known: KnownFolders::default(),
                 overrides: HostOverrides {
                     config_dir: config_override.as_deref(),
                     data_dir: data_override.as_deref(),

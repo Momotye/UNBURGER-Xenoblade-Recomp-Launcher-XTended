@@ -62,6 +62,8 @@ pub const LAUNCHER_DIR: &str = "xenoblade-launcher";
 /// Earlier launcher directory names. Read-only migration sources; never deleted or rewritten.
 pub const LEGACY_LAUNCHER_DIRS: &[&str] = &["xc2-launcher", "fefw-recomp"];
 pub const PROTON_DIR: &str = "proton";
+/// Portable directory created next to the launcher executable on Windows.
+pub const PORTABLE_DIR: &str = "launcher-data";
 
 /// XDG roots plus the optional managed-runner override.
 ///
@@ -79,25 +81,57 @@ pub struct XdgRoots {
 }
 
 impl XdgRoots {
-    /// Resolve roots from `HOME` and the XDG environment variables. Empty values are ignored and
-    /// relative values are rejected, matching the XDG base-directory specification.
+    /// Resolve roots from the environment.
+    ///
+    /// On Windows, the launcher is portable: all config, data, cache, and state directories live
+    /// under `<exe_dir>\launcher-data` next to the launcher executable rather than under
+    /// `%APPDATA%`, `%LOCALAPPDATA%`, `%USERPROFILE%`, or `C:\.config`.
+    ///
+    /// On Unix, resolves from `HOME` and the XDG environment variables. Empty values are ignored
+    /// and relative values are rejected, matching the XDG base-directory specification.
     pub fn from_environment() -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let env_path = |name: &str| {
-            std::env::var_os(name)
+        #[cfg(windows)]
+        {
+            let base = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(PORTABLE_DIR);
+            return Self::portable(&base);
+        }
+        #[cfg(not(windows))]
+        {
+            let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
-        };
-        Self::resolve(
-            &home,
-            env_path("XDG_CONFIG_HOME").as_deref(),
-            env_path("XDG_DATA_HOME").as_deref(),
-            env_path("XDG_CACHE_HOME").as_deref(),
-            env_path("XDG_STATE_HOME").as_deref(),
-        )
+                .unwrap_or_else(|| PathBuf::from("/"));
+            let env_path = |name: &str| {
+                std::env::var_os(name)
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+            };
+            Self::resolve(
+                &home,
+                env_path("XDG_CONFIG_HOME").as_deref(),
+                env_path("XDG_DATA_HOME").as_deref(),
+                env_path("XDG_CACHE_HOME").as_deref(),
+                env_path("XDG_STATE_HOME").as_deref(),
+            )
+        }
+    }
+
+    /// Portable root layout rooted at `base`.
+    ///
+    /// Config, data, cache, and state subdirectories all live inside `base`.
+    pub fn portable(base: &Path) -> Self {
+        Self {
+            home: base.to_path_buf(),
+            config: base.join("config"),
+            data: base.join("data"),
+            cache: base.join("cache"),
+            state: base.join("state"),
+        }
     }
 
     /// Deterministic resolver used by tests and by the GUI composition root.

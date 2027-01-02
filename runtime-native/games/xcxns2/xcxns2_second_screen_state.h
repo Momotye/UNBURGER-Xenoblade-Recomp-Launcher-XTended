@@ -35,6 +35,7 @@ bool verify_main_build_id(const char* exefs_dir);
 
 // Companion mouse input entry points (safe from the Win32 window thread).
 void state_companion_mouse_pan(float dx_px, float dy_px, int client_w, int client_h);
+void state_companion_mouse_drag_state(bool dragging);
 void state_companion_mouse_click(float norm_x, float norm_y);
 void state_companion_mouse_right_click();
 void state_companion_mouse_wheel(int steps);

@@ -84,6 +84,12 @@ uint64_t act_activations(int act);
 // counts for its own aim, so the two never fight over the same deltas.
 void set_external_mouse_capture(bool on);
 
+// Disables game-bound mouse controls and mouse capture on the main window (e.g. while a companion second screen
+// owns mouse navigation). Thread-safe; the window thread releases capture and keeps the OS cursor visible on the
+// next pump. Overlay UI mouse interaction (such as the F1 settings menu) remains active.
+void set_game_mouse_disabled(bool on);
+bool game_mouse_disabled();
+
 // Live gamepad tuning read by external input sources (e.g. xc2_boot's LiveInput). Lock-free snapshot.
 struct LivePadConfig {
     bool label_abxy = false;
